@@ -16,6 +16,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use self::linux::*;
 
+/// Brings our window to the front, given the activation token of the program
+/// that asked for it.
+pub type Raiser = Box<dyn Fn(Option<&str>) + Send + Sync>;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SourceId {
     /// Windows monitor handle.

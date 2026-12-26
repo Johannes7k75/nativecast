@@ -4,6 +4,7 @@ use crate::{
     audio_select::{self, AudioSelection, CHAT, Mode},
     config::Config,
     grab::Grab,
+    instance::{self, Call, Claim},
     net::{self, Node},
     platform::{self, Source},
     profile::{self, Profile},
@@ -65,8 +66,6 @@ pub struct App {
     rt: tokio::runtime::Runtime,
     cfg: Config,
     node: SharedNode,
-    /// Code from the command line, opened once the network is up.
-    autostart: Option<ShareCode>,
     name: String,
     sources: Vec<Source>,
     source: usize,
@@ -104,10 +103,38 @@ pub struct App {
     last_motion: Instant,
     awake: bool,
     position: Option<egui::Pos2>,
+    requests: Arc<Mutex<Requests>>,
 }
 
-pub fn run(autostart: Option<ShareCode>) -> eframe::Result {
-    let cfg = Config::load();
+/// What this and later starts of the program have asked for.
+struct Requests {
+    closing: bool,
+    /// From the command line, opened once the network is up.
+    codes: Vec<ShareCode>,
+}
+
+/// Everything `App::new` needs besides the window.
+struct Start {
+    rt: tokio::runtime::Runtime,
+    cfg: Config,
+    identity: (iroh::SecretKey, crate::proto::Token),
+    listener: Option<platform::Listener>,
+    code: Option<ShareCode>,
+}
+
+pub fn run(code: Option<ShareCode>) -> eframe::Result {
+    let mut cfg = Config::load();
+    let identity = net::load_identity(&mut cfg);
+    let rt = crate::runtime();
+    let call = Call { code, token: std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()) };
+    let listener = match rt.block_on(instance::claim(&instance::name(&identity.0.public()), &call)) {
+        Claim::Ours(listener) => Some(listener),
+        Claim::Theirs => {
+            println!("nativecast ist schon offen, das Fenster kommt nach vorne.");
+            return Ok(());
+        }
+        Claim::Unclear => None,
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("nativecast")
@@ -118,8 +145,9 @@ pub fn run(autostart: Option<ShareCode>) -> eframe::Result {
     if let Some(pos) = cfg.get("pos").and_then(parse_pos).filter(|p| platform::is_on_screen(p.x as i32, p.y as i32)) {
         viewport = viewport.with_position(pos);
     }
+    let start = Start { rt, cfg, identity, listener, code };
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("nativecast", options, Box::new(|cc| Ok(Box::new(App::new(cc, cfg, autostart)))))
+    eframe::run_native("nativecast", options, Box::new(|cc| Ok(Box::new(App::new(cc, start)))))
 }
 
 fn parse_pos(s: &str) -> Option<egui::Pos2> {
@@ -128,15 +156,19 @@ fn parse_pos(s: &str) -> Option<egui::Pos2> {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, autostart: Option<ShareCode>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.all_styles_mut(|s| {
             s.spacing.item_spacing = Vec2::new(8.0, 8.0);
             s.spacing.button_padding = Vec2::new(12.0, 6.0);
             s.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
         });
-        let (secret, token) = net::load_identity(&mut cfg);
-        let mut app = Self::offline(cfg, autostart);
+        let (secret, token) = start.identity;
+        let mut app = Self::offline(start.rt, start.cfg, start.code);
+        if let Some(listener) = start.listener {
+            let take = app.later_starts(cc.egui_ctx.clone(), platform::window_raiser(cc));
+            app.rt.spawn(instance::serve(listener, take));
+        }
         platform::set_parent_window(app.rt.handle(), cc);
         app.sources = platform::list_sources();
         app.select_profile(app.cfg.get("last_profile").and_then(|name| profile::find(&app.profiles, name)));
@@ -150,12 +182,11 @@ impl App {
         app
     }
 
-    fn offline(cfg: Config, autostart: Option<ShareCode>) -> Self {
+    fn offline(rt: tokio::runtime::Runtime, cfg: Config, code: Option<ShareCode>) -> Self {
         let profiles = profile::load(&cfg);
         Self {
-            rt: crate::runtime(),
+            rt,
             node: Default::default(),
-            autostart,
             name: cfg.get("name").map(str::to_owned).unwrap_or_else(crate::default_name),
             sources: Vec::new(),
             source: 0,
@@ -189,6 +220,30 @@ impl App {
             last_motion: Instant::now(),
             awake: false,
             position: None,
+            requests: Arc::new(Mutex::new(Requests { closing: false, codes: code.into_iter().collect() })),
+        }
+    }
+
+    /// Takes the calls of later starts. This must not wait for the next frame,
+    /// because a hidden window may not get one.
+    fn later_starts(&self, ctx: egui::Context, raise: Option<platform::Raiser>) -> impl Fn(Call) -> bool + use<> {
+        let requests = self.requests.clone();
+        move |call| {
+            // Also keeps the window from going away while it is raised.
+            let mut requests = requests.lock().unwrap();
+            if requests.closing {
+                return false;
+            }
+            requests.codes.extend(call.code);
+            match &raise {
+                Some(raise) => raise(call.token.as_deref()),
+                None => {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+            ctx.request_repaint();
+            true
         }
     }
 
@@ -1069,10 +1124,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.node().is_some()
-            && let Some(code) = self.autostart.take()
-        {
-            self.start_watch(&ctx, code);
+        if self.node().is_some() {
+            let codes = std::mem::take(&mut self.requests.lock().unwrap().codes);
+            codes.into_iter().for_each(|code| self.start_watch(&ctx, code));
         }
         let mut remember = Vec::new();
         for t in &mut self.tiles {
@@ -1113,6 +1167,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.requests.lock().unwrap().closing = true;
         if let Some(p) = self.position {
             self.cfg.set("pos", format!("{},{}", p.x.round(), p.y.round()));
         }
@@ -1202,7 +1257,7 @@ mod tests {
 
     impl Harness {
         fn new(tiles: u8) -> Self {
-            let mut app = App::offline(Config::in_memory(), None);
+            let mut app = App::offline(crate::runtime(), Config::in_memory(), None);
             for i in 0..tiles {
                 let code = ShareCode { id: iroh::SecretKey::from_bytes(&[i + 1; 32]).public(), token: [i; 16] };
                 app.tiles.push(Tile {
@@ -1524,5 +1579,25 @@ mod tests {
 
         h.click_text("Stream beenden");
         assert!(share.is_closed() && h.app.share.is_none());
+    }
+
+    #[test]
+    fn later_starts_leave_their_code_until_the_window_closes() {
+        let mut h = Harness::new(0);
+        let raised = Arc::new(Mutex::new(Vec::new()));
+        let seen = raised.clone();
+        let raise: platform::Raiser = Box::new(move |token| seen.lock().unwrap().push(token.map(str::to_owned)));
+        let take = h.app.later_starts(h.ctx.clone(), Some(raise));
+        let code = ShareCode { id: iroh::SecretKey::from_bytes(&[1; 32]).public(), token: [1; 16] };
+        assert!(take(Call { code: Some(code), token: Some("t".into()) }));
+        assert!(take(Call::default()));
+        assert_eq!(*raised.lock().unwrap(), [Some("t".to_owned()), None]);
+        // Kept until the network is up.
+        h.frame(vec![]);
+        assert_eq!(h.app.requests.lock().unwrap().codes, [code]);
+
+        eframe::App::on_exit(&mut h.app, None);
+        assert!(!take(Call::default()));
+        assert_eq!(raised.lock().unwrap().len(), 2);
     }
 }

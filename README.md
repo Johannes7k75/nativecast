@@ -35,6 +35,7 @@ Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung kna
 **Gut zu wissen**
 
 - Wer selbst streamt und zugleich zuschaut, wählt unter Windows beim Ton am besten nur bestimmte Programme. Sonst hören die anderen ein Echo. Unter Linux ist der eigene Ton von nativecast nur dann im Stream, wenn ein Kanal oder Ausgabegerät gewählt ist, auf dem er läuft.
+- nativecast läuft nur einmal: Ein zweiter Start holt das offene Fenster nach vorne, `nativecast CODE` öffnet den Stream dort. Versionen bis 0.2.0 werden dabei nicht erkannt, also vorher schließen. Mit zwei offenen Fenstern sehen Zuschauer sonst womöglich „Stream ist gerade offline“.
 - Mehr als 60 Bilder/s brauchen mehr Qualität (Mbit/s) und bei allen Zuschauern genug Rechenleistung.
 - Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
 
@@ -138,6 +139,7 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | `src/audio_select.rs`, `src/audio_mix.rs` | Auswahl der Programme, Mischer für Windows |
 | `src/profile.rs`, `src/config.rs` | Profile und Einstellungen |
 | `src/sync.rs` | Wiedergabeuhr, hält Bild und Ton zusammen |
+| `src/instance.rs` | Findet ein schon offenes Fenster |
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
 | `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI, SendInput |
 | `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire, virtuelle Eingabegeräte |
