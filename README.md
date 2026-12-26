@@ -1,30 +1,49 @@
 # nativecast
 
-Desktop-Streaming unter Freunden in nativer Auflösung, bis 60 fps, mit Ton. Für Windows und Linux.
+[![build](https://github.com/gingerthighs/nativecast/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/gingerthighs/nativecast/actions/workflows/build.yml)
 
-- **Direkt**: Bild und Ton gehen verschlüsselt von PC zu PC (QUIC über [iroh](https://iroh.computer)). Kein Account, kein Port-Forwarding, kein eigener Server. Kommt keine direkte Verbindung zustande, läuft der Stream über öffentliche Relays; das zeigt die App an („über Relay“) und kann langsamer sein.
-- **Sparsam**: Aufnahme, Farbumwandlung und H.264-Encoding laufen auf der Grafikkarte. Der Encoder arbeitet nur, solange jemand zuschaut.
-- **Ohne Discord-Echo**: Übertragen wird der Ton aller Programme außer Discord, oder nur der eines einzelnen Programms. Wie laut deine eigenen Lautsprecher gestellt sind, spielt für die Zuschauer keine Rolle.
+**Bildschirm mit Freunden teilen: native Auflösung, bis 60 fps, mit Ton. Für Windows und Linux.**
+
+*Lightweight peer-to-peer desktop streaming for Windows and Linux, written in Rust. The app and this page are in German.*
+
+<p align="center">
+  <img src="docs/start.png" height="330" alt="Startfenster: Bild, Ton, Bildrate und Qualität wählen, Stream starten oder einen Code eingeben">
+  <img src="docs/stream.png" height="330" alt="Laufender Stream mit Bedienleiste: Lautstärke, Auflösung, Bildrate, Bitrate und Verbindung">
+</p>
+
+- **Direkt von PC zu PC**: Ende-zu-Ende verschlüsselt, ohne Account, Port-Forwarding oder eigenen Server.
+- **Sparsam**: Aufnahme und H.264-Encoding laufen auf der Grafikkarte, und nur solange jemand zuschaut. Beim Testen brauchte der Host für 1080p60 rund 12 % eines CPU-Kerns und 85 MB RAM (Windows, AMD-Grafikkarte).
+- **Ohne Discord im Ton**: Übertragen wird alles außer Discord, oder nur ein einzelnes Programm.
+- **Beides gleichzeitig**: selbst streamen und einen oder mehrere Streams anschauen.
 
 ## Benutzen
 
-1. `nativecast` starten, Bild und Ton auswählen, **Stream starten**.
-2. Code kopieren und verschicken. Er bleibt immer gleich. Wer ihn hat, kann zuschauen, solange du streamst.
-3. Zuschauer fügen den Code ein und klicken **Verbinden**. Danach steht der Host unter „Zuletzt“.
+1. **Streamen**: Bild und Ton auswählen, **Stream starten**, **Code kopieren** und verschicken.
+2. **Zuschauen**: Code einfügen, **Verbinden**. Danach steht der Host unter „Zuletzt“.
 
-Man kann gleichzeitig streamen und einen oder mehrere Streams anschauen. F11 oder Doppelklick schaltet auf Vollbild.
+F11 oder Doppelklick schaltet auf Vollbild.
 
-Upload-Bedarf beim Host: eingestellte Qualität × Zuschauer. 15 Mbit/s sehen bei 1080p60 gut aus, für Serien reichen meist 8. Bei Engpässen senkt die App die Bitrate selbst.
+| Qualität | Passt für |
+| --- | --- |
+| 8 Mbit/s | Filme und Serien |
+| 15 Mbit/s | 1080p mit 60 fps |
 
-Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
+Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung knapp, senkt die App die Bitrate selbst.
+
+**Gut zu wissen**
+
+- Wer selbst streamt und zugleich zuschaut, wählt beim Ton am besten ein einzelnes Programm. Sonst hören die anderen ein Echo.
+- Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
 
 ## Installieren
 
-Fertige Programme hängen an jedem Lauf unter **Actions → build → Artifacts**, bei Versionen unter **Releases**.
+Fertige Programme gibt es unter [Releases](https://github.com/gingerthighs/nativecast/releases).
 
-**Windows 10 (2004) oder neuer**: `nativecast.exe` starten, sonst nichts.
+### Windows 10 (2004) oder neuer
 
-**Arch / CachyOS**:
+`nativecast.exe` starten, mehr ist nicht nötig. Das Programm ist nicht signiert, deshalb kann Windows beim ersten Start warnen.
+
+### Arch Linux und CachyOS
 
 ```sh
 sudo pacman -S --needed gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav gst-plugin-pipewire gst-plugin-va pipewire-alsa xdg-desktop-portal
@@ -32,22 +51,44 @@ chmod +x nativecast
 ./nativecast
 ```
 
-Dazu gehört das Portal des Desktops, unter KDE `xdg-desktop-portal-kde`. Encoder werden in dieser Reihenfolge probiert: VA-API (AMD, Intel), NVENC (NVIDIA), x264 (CPU).
+Dazu gehört das Portal des Desktops, unter KDE zum Beispiel `xdg-desktop-portal-kde`. Andere Distributionen brauchen PipeWire und GStreamer 1.20 oder neuer; dort am besten selbst bauen.
+
+### Getestet
+
+| System | Grafik | Stand |
+| --- | --- | --- |
+| Windows 11 | AMD | läuft |
+| Arch Linux mit niri (Wayland) | AMD | läuft |
+| NVIDIA, Intel, KDE, GNOME | | vorgesehen, noch nicht ausprobiert |
+
+Findet die App keinen Encoder auf der Grafikkarte, rechnet der Prozessor. Das kostet deutlich mehr Leistung.
+
+## Verbindung und Privatsphäre
+
+- Die Verbindung läuft über [iroh](https://iroh.computer) (QUIC). Klappt der direkte Weg nicht, geht der Stream über öffentliche Relays des iroh-Projekts. Die App zeigt dann „über Relay“ an.
+- Relays können nicht mitlesen. Sie sind aber gedrosselt und werden mit vielen anderen geteilt, der Stream kann dort also langsamer sein.
+- Wie bei jeder direkten Verbindung sehen Host und Zuschauer gegenseitig ihre IP-Adresse.
+- **Der Code ist der Schlüssel zu deinem Stream.** Er bleibt immer gleich, und wer ihn hat, kann zuschauen, solange du streamst. Für einen neuen Code nativecast schließen und diese Datei löschen. Das setzt auch Einstellungen und „Zuletzt“ zurück:
+  - Windows: `%APPDATA%\nativecast\config`
+  - Linux: `~/.config/nativecast/config`
 
 ## Selbst bauen
 
-Rust 1.96 oder neuer und CMake.
+Nötig sind Rust 1.96 oder neuer und CMake, dazu:
 
-- Windows: zusätzlich Visual Studio Build Tools mit C++.
-- Arch: `sudo pacman -S --needed base-devel rust clang cmake pipewire alsa-lib gstreamer gst-plugins-base gst-plugins-bad`
+- **Windows**: Visual Studio Build Tools mit C++
+- **Arch**: `sudo pacman -S --needed base-devel rust clang cmake pipewire alsa-lib gstreamer gst-plugins-base gst-plugins-bad`
 
 ```sh
+git clone https://github.com/gingerthighs/nativecast
+cd nativecast
 cargo build --release
 ```
 
-Ohne Fenster, zum Testen: `nativecast --help`.
+Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch bedienen, siehe `nativecast --help`.
 
-## Aufbau
+<details>
+<summary>Aufbau des Codes</summary>
 
 | Datei | Aufgabe |
 | --- | --- |
@@ -58,3 +99,7 @@ Ohne Fenster, zum Testen: `nativecast --help`.
 | `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI |
 | `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire |
 | `src/ui.rs`, `src/render.rs` | Fenster (egui) und Videoausgabe (OpenGL) |
+
+Encoder unter Linux, in dieser Reihenfolge: VA-API (AMD, Intel), NVENC (NVIDIA), x264 und OpenH264 (Prozessor).
+
+</details>
