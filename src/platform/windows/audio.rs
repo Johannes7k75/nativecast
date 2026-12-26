@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -303,8 +303,8 @@ fn capture_all(
                 }
             }
             for &pid in &wanted {
-                if !recordings.contains_key(&pid) {
-                    recordings.insert(pid, Recording::start(pid, tx.clone())?);
+                if let Entry::Vacant(e) = recordings.entry(pid) {
+                    e.insert(Recording::start(pid, tx.clone())?);
                 }
             }
         }
@@ -392,16 +392,7 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Child, Command};
-
-    struct Player(Child);
-
-    impl Drop for Player {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
+    use std::process::Command;
 
     /// Left channel of two seconds of captured sound.
     fn record(run: impl FnOnce(&AtomicBool, &mut dyn FnMut(&[f32], u64)) -> Result<()>) -> Vec<f32> {
@@ -428,23 +419,46 @@ mod tests {
         (2.0 * re.hypot(im) / part.len() as f64) as f32
     }
 
-    /// Plays a tone with a copy of ffplay, so that every tone is an application of its own.
-    fn play(name: &str, hz: u32, amplitude: f32) -> Player {
-        let ffplay = std::env::var("NATIVECAST_FFPLAY").expect("NATIVECAST_FFPLAY: path of ffplay.exe");
-        let exe = std::path::Path::new(&ffplay).with_file_name(format!("{name}.exe"));
-        std::fs::copy(&ffplay, &exe).unwrap();
-        // The generator itself has an amplitude of 1/8.
-        let sine = format!("sine=frequency={hz}:sample_rate=48000,aformat=sample_fmts=flt,volume={}", amplitude * 8.0);
-        let child = Command::new(exe).args(["-nodisp", "-loglevel", "error", "-f", "lavfi", "-i", &sine]).spawn();
-        Player(child.unwrap())
+    const LEVEL: f32 = 0.002;
+
+    /// Plays the tone given in the environment. Started by the test below.
+    #[test]
+    #[ignore = "helper"]
+    fn tone_player() {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let Ok(hz) = std::env::var("TONE_HZ").unwrap_or_default().parse::<f32>() else { return };
+        let device = cpal::default_host().default_output_device().unwrap();
+        let config: cpal::StreamConfig = device.default_output_config().unwrap().into();
+        let step = std::f32::consts::TAU * hz / config.sample_rate as f32;
+        let (channels, mut phase) = (config.channels as usize, 0f32);
+        let fill = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            for frame in out.chunks_mut(channels) {
+                phase = (phase + step) % std::f32::consts::TAU;
+                frame.fill(phase.sin() * LEVEL);
+            }
+        };
+        let stream = device.build_output_stream(config, fill, |e| eprintln!("{e}"), None).unwrap();
+        stream.play().unwrap();
+        std::thread::sleep(Duration::from_secs(45));
+    }
+
+    /// Starts a copy of this program, so that every tone is an application of its
+    /// own. The shell in between keeps it out of our own process tree.
+    fn play(name: &str, hz: u32) {
+        let exe = std::env::temp_dir().join(format!("{name}.exe"));
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut shell = Command::new("cmd");
+        shell.args(["/c", "start", "/b", ""]).arg(exe).args(["tone_player", "--ignored"]);
+        assert!(shell.env("TONE_HZ", hz.to_string()).status().unwrap().success());
     }
 
     /// Plays tones too quiet to be noticed.
     #[test]
-    #[ignore = "needs ffplay and a sound device"]
+    #[ignore = "needs a sound device"]
     fn apps_can_be_recorded_or_left_out() {
-        let _players = [play("tone-a", 1000, 0.002), play("tone-b", 1700, 0.002), play("tone-c", 2300, 0.002)];
-        std::thread::sleep(Duration::from_millis(2500));
+        let tones = [("tone-a", 1000), ("tone-b", 1700), ("tone-c", 2300)];
+        tones.iter().for_each(|(name, hz)| play(name, *hz));
+        std::thread::sleep(Duration::from_millis(4000));
         let apps = list_audio_apps();
         assert!(["tone-a", "tone-b", "tone-c"].iter().all(|t| apps.iter().any(|a| a == t)), "{apps:?}");
 
@@ -460,7 +474,7 @@ mod tests {
             let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
             let selection = AudioSelection { enabled: true, include: list(include), exclude: list(exclude) };
             let sound = record(|stop, sink| run_audio(&selection, stop, sink));
-            let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / 0.002);
+            let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("nur {include:?}, ohne {exclude:?}: {levels:.3?}");
             for (level, expected) in levels.into_iter().zip(expected) {
                 // The master volume must not change the stream either.
