@@ -71,6 +71,7 @@ Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://ca
 2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Beim Streamen gibt es dann **Link für den Browser kopieren**.
 
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
+- Niemand muss sich anmelden oder einen Namen eingeben. Zuschauer heißen zuerst zum Beispiel „Gast 123“ und können ihren Namen unten links ändern, auch während des Streams.
 - Der Link enthält den Code, und der bleibt immer gleich: Wer ihn hat, kann jeden Stream sehen. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
 - Zum Verbindungsaufbau nutzen beide Seiten die öffentlichen Server von [iroh](https://www.iroh.computer) sowie STUN-Server von Cloudflare und Google. Diese sehen IP-Adressen, aber keine Inhalte.
 - Gehen unterwegs Pakete verloren, etwa im WLAN, sinkt die Qualität. Im Test blieben bei 0,1 % Verlust noch etwa 5 bis 10 Mbit/s. Das gilt dann für alle, denn es gibt nur eine Bitrate für alle Zuschauer.

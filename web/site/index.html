@@ -14,13 +14,9 @@
 <main id="home" hidden>
   <form id="join">
     <h1>nativecast</h1>
-    <p id="intro">Füge den Code ein, den du bekommen hast.</p>
-    <div id="code-field">
-      <label for="code">Code oder Link</label>
-      <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false">
-    </div>
-    <label for="name">Dein Name</label>
-    <input id="name" maxlength="30" autocomplete="nickname" placeholder="Sieht nur, wer streamt" required>
+    <p>Füge den Code ein, den du bekommen hast.</p>
+    <label for="code">Code oder Link</label>
+    <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false">
     <p id="join-error" role="alert"></p>
     <button class="primary">Zuschauen</button>
   </form>
@@ -34,13 +30,16 @@
     <button class="primary" id="retry" hidden>Erneut versuchen</button>
   </div>
   <p id="notice" role="status" hidden><span id="notice-text"></span> <button id="dismiss">Verstanden</button></p>
-  <button class="primary" id="unmute" hidden>Ton einschalten</button>
-  <div id="bar">
-    <strong id="host"></strong>
-    <span id="path"></span>
-    <span id="stats"></span>
-    <label id="sound">Ton <input id="volume" type="range" min="0" max="100" value="100"></label>
-    <button id="fullscreen">Vollbild</button>
+  <div id="bottom">
+    <button class="primary" id="unmute" hidden>Ton einschalten</button>
+    <div id="bar" hidden>
+      <label id="me" title="Sieht nur, wer streamt">Dein Name <input id="name" maxlength="30" autocomplete="off" spellcheck="false" enterkeyhint="done"></label>
+      <span id="from" hidden>Stream von <strong id="host"></strong></span>
+      <span id="path"></span>
+      <span id="stats"></span>
+      <label id="sound">Ton <input id="volume" type="range" min="0" max="100" value="100"></label>
+      <button id="fullscreen">Vollbild</button>
+    </div>
   </div>
 </main>
 <noscript>Zum Zuschauen wird JavaScript benötigt.</noscript>

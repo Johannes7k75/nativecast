@@ -1,5 +1,5 @@
 //! The part of the web viewer that needs iroh: finds the host by its share code
-//! and carries messages between it and the page. the TypeScript in `web/src` does the rest.
+//! and carries messages between it and the page. The TypeScript in `web/src` does the rest.
 
 #[path = "../../../src/proto.rs"]
 #[allow(dead_code)]
@@ -201,6 +201,8 @@ async fn read_stream(mut stream: RecvStream, kind: u8, on_packet: Function) {
     }
 }
 
+const MIN_DELAY: i64 = 150_000;
+
 /// Decides when to present what, like the desktop viewer. Times are in µs.
 #[wasm_bindgen]
 pub struct Clock(sync::PlayClock);
@@ -210,7 +212,12 @@ impl Clock {
     #[wasm_bindgen(constructor)]
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self(sync::PlayClock::new(150_000))
+        Self(sync::PlayClock::new(MIN_DELAY))
+    }
+
+    /// Starts over, which gives up a delay that is not needed any more.
+    pub fn reset(&mut self) {
+        self.0 = sync::PlayClock::new(MIN_DELAY);
     }
 
     pub fn arrived(&self, pts_us: f64, now_us: f64) {

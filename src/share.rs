@@ -89,8 +89,11 @@ pub enum Path {
     WebRelay,
 }
 
+/// Viewers in the browser may change theirs at any time.
+pub type Name = Arc<Mutex<String>>;
+
 pub struct Viewer {
-    name: String,
+    name: Name,
     conn: Connection,
     path: Path,
     /// Round-trip time in ms on a direct web path.
@@ -235,7 +238,7 @@ impl Share {
                 } else {
                     crate::net::path_info(&v.conn)
                 };
-                ViewerInfo { name: v.name.clone(), relay, rtt_ms }
+                ViewerInfo { name: v.name.lock().unwrap().clone(), relay, rtt_ms }
             })
             .collect()
     }
@@ -250,16 +253,18 @@ impl Share {
                 }
             }
         };
-        self.serve_streams(&conn, name, Path::Iroh, control_loop).await;
+        self.serve_streams(&conn, Arc::new(Mutex::new(name)), Path::Iroh, control_loop).await;
         conn.close(VarInt::from_u32(0), b"");
     }
 
     /// Sends video and sound over the connection until `control` or the connection ends.
-    pub async fn serve_streams(&self, conn: &Connection, name: String, path: Path, control: impl Future<Output = ()>) {
+    pub async fn serve_streams(&self, conn: &Connection, name: Name, path: Path, control: impl Future<Output = ()>) {
         let (viewer, video_rx, audio_rx) = self.join(conn, name, path);
         tokio::select! {
-            _ = write_video(&viewer, video_rx) => {}
+            // Browsers read the streams in this order, and one of video may never end.
+            biased;
             _ = write_audio(conn, audio_rx) => {}
+            _ = write_video(&viewer, video_rx) => {}
             _ = control => {}
             _ = conn.closed() => {}
         }
@@ -270,7 +275,7 @@ impl Share {
     pub fn join(
         &self,
         conn: &Connection,
-        name: String,
+        name: Name,
         path: Path,
     ) -> (Arc<Viewer>, mpsc::Receiver<(VideoPacket, bool)>, mpsc::Receiver<AudioPacket>) {
         // Room for the highest frame rate, `queue_limit` stops earlier.
@@ -299,6 +304,11 @@ impl Share {
 
     pub fn leave(&self, viewer: &Arc<Viewer>) {
         self.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, viewer));
+        (self.repaint)();
+    }
+
+    pub fn rename(&self, viewer: &Name, name: String) {
+        *viewer.lock().unwrap() = name;
         (self.repaint)();
     }
 

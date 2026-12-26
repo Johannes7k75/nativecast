@@ -112,8 +112,12 @@ pub async fn read_name(r: &mut RecvStream) -> Result<String> {
     r.read_exact(&mut len).await?;
     let mut buf = vec![0; len[0] as usize];
     r.read_exact(&mut buf).await?;
-    let name = String::from_utf8_lossy(&buf);
-    Ok(name.chars().filter(|c| !c.is_control()).take(40).collect())
+    Ok(clean_name(&buf))
+}
+
+/// Names come from strangers and are shown in one line.
+pub fn clean_name(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
 fn put_name(b: &mut BytesMut, name: &str) {

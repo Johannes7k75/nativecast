@@ -21,6 +21,11 @@ function $(id: string): HTMLElement {
 
 const RETRY = 3000;
 const OWN_RELAY_TIMEOUT = 4000;
+const PING_TIMEOUT = 3000;
+/** Skip ahead if the stream lags by more than this (ms) for no reason … */
+const MAX_LAG = 500;
+/** … which is the case after so many seconds without late packets. */
+const CALM = 10;
 
 const REASONS = {
   offline: ["Der Stream ist gerade offline", "Es geht von selbst los, sobald er startet."],
@@ -32,6 +37,7 @@ const REASONS = {
   outdated: ["Der Streamer nutzt eine ältere Version", "Zum Zuschauen im Browser braucht er eine neuere von nativecast."],
   network: ["Keine Verbindung zum Netzwerk", "Ich versuche es weiter."],
   unsupported: ["Dieser Browser kann den Stream nicht abspielen", "Nimm eine aktuelle Version von Chrome, Edge, Firefox oder Safari."],
+  unloaded: ["Die Seite konnte nicht vollständig laden", "Prüfe deine Internetverbindung."],
   insecure: ["Diese Seite braucht HTTPS", "Ohne verschlüsselte Verbindung sperrt der Browser das Abspielen von Video."],
 } satisfies Record<string, [text: string, hint: string]>;
 type Reason = keyof typeof REASONS;
@@ -44,6 +50,7 @@ declare global {
 }
 
 const NOTICES = {
+  silent: "Dein Browser kann den Ton nicht abspielen. Aktualisiere ihn oder nimm einen anderen. ",
   blocked: "Dein Browser oder ein VPN sperrt direkte Verbindungen (WebRTC). Der Stream nimmt deshalb einen Umweg. ",
   relay: "Das Bild kommt über ein langsames öffentliches Relay und ist deshalb unscharf. In einem anderen Netz oder mit der nativecast-App klappt es meist besser. ",
 };
@@ -52,7 +59,7 @@ const PATHS: Record<Path, string> = {
   "own-relay": "über eigenes Relay",
   relay: "über öffentliches Relay",
 };
-const FINAL: Reason[] = ["denied", "invalid", "outdated", "unsupported", "insecure"];
+const FINAL: Reason[] = ["denied", "invalid", "outdated", "unsupported", "unloaded", "insecure"];
 
 // Everything after /t/ or #, so the code can also be kept from the server.
 function codeFrom(text: string): string | null {
@@ -83,48 +90,62 @@ function say(text: string | null, hint = "", { busy = false, retry = false } = {
   $("retry").hidden = !retry;
 }
 
-let viewer = load("name")?.trim() ?? "";
+/** Nobody has to enter a name. The number tells guests apart. */
+function guest(): string {
+  const name = `Gast ${100 + Math.floor(Math.random() * 900)}`;
+  save("name", name);
+  return name;
+}
 
-/** Shows the form and calls `next` with the name saved. */
-function showForm(next: () => void): void {
-  $("home").hidden = false;
-  $("name").value = viewer;
-  $("join").onsubmit = (e) => {
-    e.preventDefault();
-    const name = $("name").value.trim();
-    if (!name) return void ($("join-error").textContent = "Gib einen Namen ein.");
-    viewer = name;
-    save("name", name);
-    next();
+let viewer = load("name")?.trim() || guest();
+/** Tells the host about a new name while connected. */
+let rename: ((name: string) => void) | null = null;
+
+function setUpName(): void {
+  const input = $("name");
+  input.value = viewer;
+  input.onfocus = () => input.select();
+  input.onchange = () => {
+    viewer = input.value.trim() || guest();
+    input.value = viewer;
+    save("name", viewer);
+    rename?.(viewer);
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "Escape") input.value = viewer;
+    if (e.key === "Escape" || e.key === "Enter") input.blur();
   };
 }
 
 function showHome(): void {
-  showForm(() => {
+  $("home").hidden = false;
+  $("join").onsubmit = async (e) => {
+    e.preventDefault();
     const code = codeFrom($("code").value);
-    if (!code || !isValidCode(code)) {
+    // If the check could not be loaded, the next page tells about it.
+    if (!code || !(await loaded.then(() => isValidCode(code), () => true))) {
       $("join-error").textContent = "Dieser Code ist unvollständig. Kopiere ihn noch einmal ganz.";
       return;
     }
     location.href = "/t/" + code;
-  });
+  };
   $("code").focus();
 }
 
-/** Asks somebody who opened a link for the first time. */
-function askName(): Promise<void> {
-  $("intro").textContent = "Wie heißt du? Der Name wird dem Streamer angezeigt.";
-  $("code-field").hidden = true;
-  return new Promise((resolve) => {
-    showForm(() => {
-      $("home").hidden = true;
-      resolve();
-    });
-    $("name").focus();
-  });
+let idle: number | undefined;
+
+/** Shows the bar and hides it again after a while. */
+function wake(): void {
+  $("watch").classList.remove("idle");
+  clearTimeout(idle);
+  idle = setTimeout(() => {
+    if (playing) $("watch").classList.add("idle");
+  }, 3000);
 }
 
 function setUpControls(speaker: Speaker): void {
+  $("bar").hidden = false;
+  setUpName();
   $("volume").value = load("volume") ?? "100";
   const apply = () => (speaker.volume.gain.value = ($("volume").valueAsNumber / 100) ** 2);
   apply();
@@ -132,35 +153,41 @@ function setUpControls(speaker: Speaker): void {
     apply();
     save("volume", $("volume").value);
   };
-  const refresh = () => ($("unmute").hidden = !speaker.blocked || !playing);
+  const refresh = () => ($("unmute").hidden = !speaker.blocked || !playing || !AudioPlayer.supported);
   speaker.context.onstatechange = refresh;
   setInterval(refresh, 500);
   $("dismiss").onclick = () => {
     dismissed = $("notice").hidden = true;
-    if ($("notice-text").textContent.startsWith(NOTICES.blocked)) save("blocked-known", "1");
+    if ($("notice-text").textContent.includes(NOTICES.blocked)) save("blocked-known", "1");
   };
-  $("unmute").onclick = () => speaker.context.resume();
+  // Browsers want some click before the first sound, the button only says so.
+  for (const event of ["click", "keydown"]) {
+    document.addEventListener(event, () => speaker.blocked && speaker.context.resume().catch(() => {}));
+  }
 
   const watch = $("watch");
-  const toggle = () => (document.fullscreenElement ? document.exitFullscreen() : watch.requestFullscreen?.());
+  const toggle = () => {
+    if (!document.fullscreenEnabled) return;
+    (document.fullscreenElement ? document.exitFullscreen() : watch.requestFullscreen()).catch(() => {});
+  };
+  $("fullscreen").hidden = !document.fullscreenEnabled;
   $("fullscreen").onclick = toggle;
   $("picture").ondblclick = toggle;
   document.onfullscreenchange = () => {
     $("fullscreen").textContent = document.fullscreenElement ? "Vollbild beenden" : "Vollbild";
   };
-  let idle: number | undefined;
-  const wake = () => {
-    watch.classList.remove("idle");
-    clearTimeout(idle);
-    idle = setTimeout(() => {
-      if (playing) watch.classList.add("idle");
-    }, 3000);
-  };
   for (const event of ["pointermove", "pointerdown", "keydown"]) watch.addEventListener(event, wake);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "f" && !e.ctrlKey && !e.metaKey) toggle();
+    if (e.key === "f" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && e.target !== $("name")) toggle();
   });
-  wake();
+}
+
+let awake: WakeLockSentinel | null = null;
+
+/** Keeps the screen on. Browsers only do that by themselves for <video>. */
+async function keepAwake(): Promise<void> {
+  if (!playing || document.hidden || (awake && !awake.released)) return;
+  awake = (await navigator.wakeLock?.request("screen").catch(() => null)) ?? null;
 }
 
 let playing = false;
@@ -170,7 +197,7 @@ const clients: { own?: Client; public?: Client } = {};
 
 /** Reaches the host over the relay next to this page (true), or else over a public one. */
 async function connect(code: string): Promise<[Session, ownRelay: boolean]> {
-  const own = await fetch("/ping", { cache: "no-store" }).then((r) => r.ok, () => false);
+  const own = await fetch("/ping", { cache: "no-store", signal: AbortSignal.timeout(PING_TIMEOUT) }).then((r) => r.ok, () => false);
   if (own && !new URLSearchParams(location.search).has("public")) {
     clients.own ??= await Client.start(location.origin);
     const attempt = clients.own.connect(code, viewer);
@@ -189,12 +216,19 @@ async function connect(code: string): Promise<[Session, ownRelay: boolean]> {
 
 /** Plays until the connection ends and returns the reason. */
 async function play(code: string, speaker: Speaker): Promise<string> {
+  const introduced = viewer;
   const [session, ownRelay] = await connect(code);
   $("host").textContent = session.hostName;
+  $("from").hidden = !session.hostName;
   say("Verbinde direkt…", "", { busy: true });
 
   const clock = new Clock();
-  const video = new VideoPlayer($("picture"), clock, () => connection.send("K"));
+  const video = new VideoPlayer(
+    $("picture"),
+    clock,
+    () => connection.send("K"),
+    () => connection.end("unsupported"),
+  );
   const audio = new AudioPlayer(speaker, clock);
   let bytes = 0;
   const connection: Connection = new Connection(session, ownRelay, (packet) => {
@@ -202,8 +236,12 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     clock.arrived(packet.pts, now());
     (packet.video ? video : audio).push(packet);
   });
+  rename = (name) => connection.send("M", name);
+  if (viewer !== introduced) rename(viewer);
   const visible = () => {
-    if (!document.hidden) video.restart();
+    if (document.hidden) return;
+    video.restart();
+    keepAwake();
   };
   document.addEventListener("visibilitychange", visible);
   // Otherwise the host keeps sending for a while and lowers the quality for all.
@@ -212,6 +250,10 @@ async function play(code: string, speaker: Speaker): Promise<string> {
 
   let last = now();
   let hadPicture = false;
+  let over = false;
+  let lag = 0;
+  let calm = 0;
+  let patience = CALM;
   const measure = setInterval(async () => {
     const seconds = (now() - last) / 1e6;
     last = now();
@@ -219,7 +261,19 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     const mbps = (bytes * 8e-6) / seconds;
     video.shown = bytes = 0;
     if (!connection.path) return;
+    // One hiccup makes the clock wait longer, and it would take minutes to get
+    // back. Where they happen again and again, the delay is needed.
+    calm = clock.delayMs > lag ? 0 : calm + 1;
+    lag = clock.delayMs;
+    if (lag > MAX_LAG && calm >= patience) {
+      patience *= 2;
+      lag = calm = 0;
+      clock.reset();
+      video.restart();
+      audio.skip();
+    }
     const rtt = await connection.roundTrip().catch(() => null);
+    if (over) return;
     const relay = connection.path !== "direct";
     $("path").className = connection.path;
     $("path").textContent = PATHS[connection.path] + (rtt == null ? "" : `, ${Math.round(rtt)} ms`);
@@ -237,24 +291,32 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     if (!video.shown || hadPicture) return;
     hadPicture = playing = true;
     say(null);
+    wake();
+    keepAwake();
   }, 50);
 
   try {
     const opened = connection.open(!new URLSearchParams(location.search).has("relay"));
     opened.then((path) => {
+      if (over || !path) return;
       const blocked = connection.blocked && !load("blocked-known");
-      const text = (blocked ? NOTICES.blocked : "") + (path === "relay" ? NOTICES.relay : "");
+      const silent = !AudioPlayer.supported;
+      const text = (silent ? NOTICES.silent : "") + (blocked ? NOTICES.blocked : "") + (path === "relay" ? NOTICES.relay : "");
       $("notice-text").textContent = text;
       $("notice").hidden = !text || dismissed;
+      if (!hadPicture) say("Warte auf das Bild…", "", { busy: true });
     });
-    opened.then(() => hadPicture || say("Warte auf das Bild…", "", { busy: true })).catch(() => {});
     return await connection.ended;
   } finally {
+    over = true;
+    rename = null;
     clearInterval(measure);
     clearInterval(waiting);
     document.removeEventListener("visibilitychange", visible);
     window.removeEventListener("pagehide", leave);
     playing = false;
+    wake();
+    awake?.release().catch(() => {});
     $("notice").hidden = true;
     connection.close();
     video.close();
@@ -268,18 +330,24 @@ function known(reason: string): Reason {
   return reason in REASONS ? (reason as Reason) : "lost";
 }
 
+/** The last word: nothing changes until the page is loaded again. */
+function fail(reason: Reason, retry = false): void {
+  say(...REASONS[reason], { retry });
+}
+
 async function watch(code: string | null): Promise<void> {
-  const fail = (reason: Reason) => {
-    $("watch").hidden = false;
-    const [text, hint] = REASONS[reason];
-    say(text, hint);
-  };
+  $("watch").hidden = false;
+  $("retry").onclick = () => location.reload();
   if (!window.isSecureContext) return fail("insecure");
   if (!("VideoDecoder" in window)) return fail("unsupported");
+  say("Lädt…", "", { busy: true });
+  try {
+    await loaded;
+  } catch (e) {
+    console.error(e);
+    return fail("unloaded", true);
+  }
   if (!code || !isValidCode(code)) return fail("invalid");
-  $("retry").onclick = () => location.reload();
-  if (!viewer) await askName();
-  $("watch").hidden = false;
   const speaker = new Speaker();
   setUpControls(speaker);
   say("Verbinde…", "", { busy: true });
@@ -291,15 +359,15 @@ async function watch(code: string | null): Promise<void> {
       if (typeof e !== "string") console.error(e);
       reason = typeof e === "string" ? known(e) : "network";
     }
-    const [text, hint] = REASONS[reason];
-    const final = FINAL.includes(reason);
-    say(text, hint, { busy: !final, retry: final && reason !== "invalid" });
-    if (final) return;
+    if (FINAL.includes(reason)) return fail(reason, true);
+    say(...REASONS[reason], { busy: true });
     await new Promise((resolve) => setTimeout(resolve, RETRY));
   }
 }
 
-await init({ module_or_path: "/nativecast_web_bg.wasm" });
-const path = location.pathname + location.hash;
-if (path === "/" || path === "/t/") showHome();
-else await watch(codeFrom(path));
+const loaded = init({ module_or_path: "/nativecast_web_bg.wasm" });
+loaded.catch(() => {});
+// Only this part changes when somebody opens another link of this kind.
+window.addEventListener("hashchange", () => location.reload());
+if (/^\/(t\/?)?$/.test(location.pathname) && location.hash.length < 2) showHome();
+else await watch(codeFrom(location.pathname + location.hash));

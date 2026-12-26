@@ -11,13 +11,13 @@
 use crate::{
     media::{AudioPacket, VideoPacket},
     proto,
-    share::{Path, Share, Viewer},
+    share::{Name, Path, Share, Viewer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use str0m::{
@@ -39,6 +39,7 @@ const OFFER: u8 = b'O';
 const CANDIDATE: u8 = b'C';
 const USE_RELAY: u8 = b'R';
 const ROUND_TRIP: u8 = b'T';
+const NAME: u8 = b'M';
 // Messages to the browser.
 const ANSWER: u8 = b'A';
 const NO_DIRECT: u8 = b'N';
@@ -81,42 +82,47 @@ pub async fn serve(
     fallback: Path,
 ) {
     let (tx, mut messages) = mpsc::channel(32);
+    let name: Name = Arc::new(Mutex::new(or_guest(name)));
     let direct = async {
         let peer = tokio::select! {
             peer = negotiate(&mut send, &mut messages) => peer?,
             _ = conn.closed() => return Ok(()),
         };
-        match peer {
-            Some(peer) => {
-                let (viewer, video, audio) = share.join(&conn, name, Path::WebDirect);
-                let result = tokio::select! {
-                    r = peer.run(&share, &viewer, video, audio, &mut messages) => r,
-                    _ = conn.closed() => Ok(()),
-                };
-                share.leave(&viewer);
-                result
-            }
-            None => {
-                let control = async {
-                    while let Some((kind, _)) = messages.recv().await {
-                        if kind == proto::CTRL_KEYFRAME {
-                            share.request_key();
-                        }
-                    }
-                };
-                share.serve_streams(&conn, name, fallback, control).await;
-                Ok(())
+        if let Some(peer) = peer {
+            let (viewer, video, audio) = share.join(&conn, name.clone(), Path::WebDirect);
+            let result = tokio::select! {
+                r = peer.run(&share, &viewer, video, audio, &mut messages) => r,
+                _ = conn.closed() => Ok(Ended::Done),
+            };
+            share.leave(&viewer);
+            if let Ended::Done = result? {
+                return Ok(());
             }
         }
+        let control = async {
+            while let Some((kind, _)) = messages.recv().await {
+                if kind == proto::CTRL_KEYFRAME {
+                    share.request_key();
+                }
+            }
+        };
+        share.serve_streams(&conn, name.clone(), fallback, control).await;
+        anyhow::Ok(())
     };
+    // Can come at any time, also while the way for the stream is not clear yet.
+    let rename = |new: &[u8]| share.rename(&name, or_guest(proto::clean_name(new)));
     tokio::select! {
         r = direct => if let Err(e) = r { eprintln!("Web-Zuschauer: {e:#}") },
-        _ = read_messages(recv, tx) => {}
+        _ = read_messages(recv, tx, rename) => {}
     }
     conn.close(0u32.into(), b"");
 }
 
-async fn read_messages(mut recv: RecvStream, out: mpsc::Sender<Message>) -> Result<()> {
+fn or_guest(name: String) -> String {
+    if name.trim().is_empty() { "Gast".into() } else { name }
+}
+
+async fn read_messages(mut recv: RecvStream, out: mpsc::Sender<Message>, rename: impl Fn(&[u8])) -> Result<()> {
     loop {
         let mut head = [0u8; 5];
         recv.read_exact(&mut head).await?;
@@ -124,6 +130,10 @@ async fn read_messages(mut recv: RecvStream, out: mpsc::Sender<Message>) -> Resu
         ensure!(len <= MAX_MESSAGE, "Nachricht zu groß");
         let mut body = vec![0; len];
         recv.read_exact(&mut body).await?;
+        if head[0] == NAME {
+            rename(&body);
+            continue;
+        }
         out.send((head[0], body)).await?;
     }
 }
@@ -159,8 +169,7 @@ async fn negotiate(send: &mut SendStream, messages: &mut mpsc::Receiver<Message>
         let text = String::from_utf8_lossy(&body);
         match (kind, &mut peer) {
             (USE_RELAY, _) => {
-                let reason = if text.is_empty() { "ohne Angabe" } else { &text };
-                eprintln!("Web-Zuschauer, keine direkte Verbindung: {reason}");
+                log_relay(&text);
                 return Ok(None);
             }
             (OFFER, None) => match Peer::new(&text).await {
@@ -183,6 +192,18 @@ async fn negotiate(send: &mut SendStream, messages: &mut mpsc::Receiver<Message>
             _ => {}
         }
     }
+}
+
+fn log_relay(reason: &str) {
+    let reason = if reason.is_empty() { "ohne Angabe" } else { reason };
+    eprintln!("Web-Zuschauer, keine direkte Verbindung: {reason}");
+}
+
+/// Why a direct connection is not used any more.
+enum Ended {
+    Done,
+    /// The browser gave up on it just before it was ready.
+    WantsRelay,
 }
 
 struct Datagram {
@@ -306,7 +327,7 @@ impl Peer {
         mut video: mpsc::Receiver<(VideoPacket, bool)>,
         mut audio: mpsc::Receiver<AudioPacket>,
         messages: &mut mpsc::Receiver<Message>,
-    ) -> Result<()> {
+    ) -> Result<Ended> {
         let (video_channel, audio_channel) = (self.video.context("Kanal fehlt")?, self.audio.context("Kanal fehlt")?);
         let mut video_out = Outgoing::default();
         let mut audio_out = Outgoing::default();
@@ -343,8 +364,10 @@ impl Peer {
                         let ms = String::from_utf8_lossy(&body).parse().unwrap_or(0);
                         viewer.direct_rtt.store(ms, Relaxed);
                     }
-                    // It gave up just before the connection was ready. It will call again.
-                    (USE_RELAY, _) => bail!("zu spät verbunden"),
+                    (USE_RELAY, reason) => {
+                        log_relay(&String::from_utf8_lossy(&reason));
+                        return Ok(Ended::WantsRelay);
+                    }
                     _ => {}
                 },
             }
@@ -539,6 +562,54 @@ mod tests {
             _ = peer.connect() => panic!("nobody answered"),
             r = timeout(Duration::from_secs(3), browser.recv_from(&mut buf)) => assert!(r.is_ok()),
         }
+    }
+
+    /// Without a page: speaks the protocol of the browser over the relay path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn viewers_change_their_name_while_watching() {
+        use crate::{audio_select::*, config::Config, net, platform::SourceId, share::*};
+        let rt = crate::runtime();
+        let (secret, token) = net::load_identity(&mut Config::in_memory());
+        let host = rt.block_on(net::Node::start(secret, token, "host".into(), String::new())).unwrap();
+        let audio = AudioSelection { mode: Mode::Off, include: vec![], exclude: vec![] };
+        let settings = Settings { fps: 30, bitrate: 1_000_000, audio };
+        let source = SourceId::TestPattern(360);
+        let share = Share::start(rt.handle(), ShareConfig { source, settings, remember: None }, || {});
+        host.set_share(Some(share.clone()));
+        let named = async |name: &str| {
+            let shown = || share.viewers().iter().map(|v| v.name.clone()).collect::<Vec<_>>();
+            let start = Instant::now();
+            while shown() != [name] {
+                assert!(start.elapsed() < Duration::from_secs(10), "{:?} instead of {name}", shown());
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        rt.block_on(async {
+            let ep = iroh::Endpoint::bind(iroh::endpoint::presets::Minimal).await.unwrap();
+            let conn = ep.connect(host.ep.addr(), ALPN).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            proto::write_hello(&mut send, &token, "").await.unwrap();
+            assert_eq!(proto::read_name(&mut recv).await.unwrap(), "host");
+            // This one comes before the way for the stream is clear.
+            write_message(&mut send, NAME, "Früh".as_bytes()).await.unwrap();
+            write_message(&mut send, USE_RELAY, b"Test").await.unwrap();
+            named("Früh").await;
+            write_message(&mut send, NAME, "Kim\n".as_bytes()).await.unwrap();
+            named("Kim").await;
+            write_message(&mut send, NAME, b" ").await.unwrap();
+            named("Gast").await;
+            conn.close(0u32.into(), b"");
+            ep.close().await;
+        });
+        host.set_share(None);
+        // See `main` for what happens if the process ends too early.
+        let start = Instant::now();
+        while Arc::strong_count(&share) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     #[test]

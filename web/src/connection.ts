@@ -7,6 +7,8 @@ import { ICE_SERVERS } from "./config.ts";
 const DIRECT_TIMEOUT = 8000;
 // With a fast relay of our own, waiting is not worth it.
 const DIRECT_TIMEOUT_OWN_RELAY = 4000;
+/** If the host is ready just then, it has to hear about the relay before its end closes. */
+const CLOSE_DELAY = 5000;
 const MEDIA_HEADER = 13;
 
 /** An encoded picture or piece of sound. `pts` is in µs. */
@@ -24,9 +26,9 @@ export type Path = "direct" | "own-relay" | "relay";
 
 /**
  * Messages to the host: offer, address, use the relay (with a report for its
- * log), send a keyframe, round-trip time.
+ * log), send a keyframe, round-trip time, new name of the viewer.
  */
-type Kind = "O" | "C" | "R" | "K" | "T";
+type Kind = "O" | "C" | "R" | "K" | "T" | "M";
 
 export class Connection {
   path: Path | null = null;
@@ -34,7 +36,8 @@ export class Connection {
   blocked = false;
   /** Resolves with a keyword that tells why the connection ended. */
   readonly ended: Promise<string>;
-  private end!: (reason: string) => void;
+  end!: (reason: string) => void;
+  private over = false;
   private pc: RTCPeerConnection | null = null;
   private own: string[] = [];
   private theirs: string[] = [];
@@ -46,6 +49,7 @@ export class Connection {
     private readonly onPacket: (packet: MediaPacket) => void,
   ) {
     this.ended = new Promise((resolve) => (this.end = resolve));
+    this.ended.then(() => (this.over = true));
     session.closed().then(this.end);
   }
 
@@ -53,11 +57,13 @@ export class Connection {
     this.sending = this.sending.then(() => this.session.send(kind, body)).catch(() => {});
   }
 
-  async open(allowDirect = true): Promise<Path> {
-    const direct = allowDirect && (await this.openDirect().catch((e) => console.warn("WebRTC:", e?.message ?? e)));
+  /** Finds a way for the media. Returns `null` if the connection ended before that. */
+  async open(allowDirect = true): Promise<Path | null> {
+    const ended = this.ended.then(() => false);
+    const direct = allowDirect && (await Promise.race([this.openDirect(), ended]).catch((e) => console.warn("WebRTC:", e?.message ?? e)));
+    if (this.over) return null;
     if (!direct) {
-      this.pc?.close();
-      this.pc = null;
+      setTimeout(() => this.pc?.close(), CLOSE_DELAY);
       this.session.receive((video: boolean, pts: number, key: boolean, data: Uint8Array<ArrayBuffer>) => this.onPacket({ video, pts, key, data }));
       this.send("R", this.report());
     }
@@ -72,6 +78,10 @@ export class Connection {
   }
 
   private async openDirect(): Promise<true> {
+    if (!("RTCPeerConnection" in window)) {
+      this.blocked = true;
+      throw new Error("vom Browser abgeschaltet");
+    }
     const pc = (this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS }));
     let blocked!: (reason: Error) => void;
     const failed = new Promise<never>((_, reject) => {
@@ -136,6 +146,7 @@ export class Connection {
   }
 
   close(): void {
+    this.end("lost");
     this.pc?.close();
     this.session.close();
   }

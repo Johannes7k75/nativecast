@@ -6,6 +6,10 @@ import type { Packet } from "./connection.ts";
 
 const DECODE_LEAD = 40_000;
 const MAX_QUEUED = 30;
+/** Every keyframe costs all viewers quality, so ask for one at most this often. */
+const KEY_INTERVAL = 1_000_000;
+/** The decoder is given up after failing this often without a single picture. */
+const MAX_FAILURES = 3;
 
 export const now = () => performance.now() * 1000;
 
@@ -20,13 +24,15 @@ export class VideoPlayer {
   private readonly frames: VideoFrame[] = [];
   private decoder: VideoDecoder | null = null;
   private needKey = true;
-  private asked = 0;
+  private asked = -KEY_INTERVAL;
+  private failures = 0;
   private closed = false;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly clock: Clock,
     private readonly requestKey: () => void,
+    private readonly giveUp: () => void,
   ) {
     this.context = canvas.getContext("2d", { alpha: false, desynchronized: true })!;
     this.timer = setInterval(() => this.decodeDue(), 8);
@@ -49,7 +55,7 @@ export class VideoPlayer {
   restart(ask = true): void {
     this.packets.length = 0;
     this.needKey = true;
-    if (ask) this.requestKey();
+    if (ask) this.askKey();
   }
 
   private decodeDue(): void {
@@ -63,7 +69,7 @@ export class VideoPlayer {
 
   private decode(packet: Packet): void {
     if (this.needKey) {
-      if (!packet.key) return this.askAgain();
+      if (!packet.key) return this.askKey();
       const codec = codecOf(packet.data);
       if (!codec) return;
       this.configure(codec);
@@ -83,8 +89,9 @@ export class VideoPlayer {
     }
   }
 
-  private askAgain(): void {
-    if (this.asked && now() - this.asked < 1e6) return;
+  /** If this is too early, the next packet that cannot be used asks again. */
+  private askKey(): void {
+    if (now() - this.asked < KEY_INTERVAL) return;
     this.asked = now();
     this.requestKey();
   }
@@ -111,6 +118,7 @@ export class VideoPlayer {
     this.error = e.message;
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
+    if (++this.failures >= MAX_FAILURES) return this.giveUp();
     this.restart();
   }
 
@@ -132,6 +140,7 @@ export class VideoPlayer {
     this.context.drawImage(current, 0, 0);
     current.close();
     this.shown++;
+    this.failures = 0;
     this.error = null;
   }
 
@@ -169,6 +178,7 @@ export class Speaker {
 }
 
 export class AudioPlayer {
+  static readonly supported = "AudioDecoder" in window;
   /** When the next piece of sound starts, or 0. */
   next = 0;
   /** How far sound and picture are apart, in seconds. */
@@ -176,13 +186,14 @@ export class AudioPlayer {
   packets = 0;
   peak = 0;
   private decoder: AudioDecoder | null = null;
-  private supported = "AudioDecoder" in window;
+  private closed = !AudioPlayer.supported;
+  private readonly scheduled = new Set<AudioBufferSourceNode>();
 
   constructor(
     private readonly speaker: Speaker,
     private readonly clock: Clock,
   ) {
-    if (this.supported) this.decoder = this.configure();
+    if (!this.closed) this.decoder = this.configure();
   }
 
   private configure(): AudioDecoder {
@@ -199,7 +210,7 @@ export class AudioPlayer {
 
   push(packet: Packet): void {
     this.packets++;
-    if (!this.supported) return;
+    if (this.closed) return;
     this.decoder ??= this.configure();
     this.decoder.decode(new EncodedAudioChunk({ type: "key", timestamp: packet.pts, data: packet.data }));
   }
@@ -231,12 +242,21 @@ export class AudioPlayer {
     source.playbackRate.value = rate;
     source.connect(volume);
     source.start(this.next);
+    this.scheduled.add(source);
+    source.onended = () => this.scheduled.delete(source);
     this.next += buffer.duration / rate;
   }
 
+  /** Forgets the sound that is waiting, after the clock was set forward. */
+  skip(): void {
+    this.scheduled.forEach((source) => source.stop());
+    this.next = 0;
+  }
+
   close(): void {
+    this.skip();
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
-    this.supported = false;
+    this.closed = true;
   }
 }
