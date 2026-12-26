@@ -79,7 +79,9 @@ struct Candidate {
     settings: &'static [(&'static str, &'static str)],
 }
 
-const VA: &str = "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709";
+/// BT.709 matrix and range, but the sRGB curve (7) that the picture already has.
+/// With plain "bt709" the driver converts the curve and brightens dark scenes.
+const VA: &str = "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=2:3:7:1";
 const VA_SETTINGS: &[(&str, &str)] =
     &[("rate-control", "vbr"), ("b-frames", "0"), ("ref-frames", "1"), ("target-usage", "4")];
 const NV_SETTINGS: &[(&str, &str)] = &[
