@@ -3,18 +3,19 @@
 use crate::{
     config::Config,
     proto::{self, ALPN, ShareCode, Token},
-    share::Share,
+    share::{Path, Share},
     web,
 };
 use anyhow::{Context, Result};
 use iroh::{
-    Endpoint, SecretKey,
+    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{Connection, Incoming, QuicTransportConfig, VarInt, presets},
 };
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::watch;
 
 pub const CLOSE_DENIED: VarInt = VarInt::from_u32(1);
 pub const CLOSE_OFFLINE: VarInt = VarInt::from_u32(2);
@@ -24,6 +25,7 @@ pub struct Node {
     pub code: ShareCode,
     pub name: Mutex<String>,
     share: Mutex<Option<Arc<Share>>>,
+    web_url: watch::Sender<String>,
 }
 
 /// Loads the persistent identity so the share code stays the same.
@@ -49,17 +51,12 @@ fn new_identity() -> [u8; 48] {
 }
 
 impl Node {
-    pub async fn start(secret: SecretKey, token: Token, name: String) -> Result<Arc<Self>> {
-        let transport = QuicTransportConfig::builder()
-            // Bounds how much stale video can pile up below our own queue.
-            .send_window(1_500_000)
-            .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
-            .keep_alive_interval(Duration::from_secs(2))
-            .build();
+    /// `web_url` is the address of the page for viewers in the browser, or empty.
+    pub async fn start(secret: SecretKey, token: Token, name: String, web_url: String) -> Result<Arc<Self>> {
         let ep = Endpoint::builder(presets::N0)
             .secret_key(secret)
             .alpns(vec![ALPN.to_vec(), web::ALPN.to_vec()])
-            .transport_config(transport)
+            .transport_config(transport()?)
             .bind()
             .await
             .context("Netzwerk konnte nicht gestartet werden")?;
@@ -68,9 +65,20 @@ impl Node {
             ep,
             name: Mutex::new(name),
             share: Mutex::new(None),
+            web_url: watch::Sender::new(web_url),
         });
-        tokio::spawn(accept_loop(node.clone()));
+        tokio::spawn(accept_loop(node.clone(), node.ep.clone(), false));
+        tokio::spawn(own_relay_loop(node.clone()));
         Ok(node)
+    }
+
+    pub fn set_web_url(&self, url: &str) {
+        self.web_url.send_if_modified(|old| {
+            old != url && {
+                *old = url.to_owned();
+                true
+            }
+        });
     }
 
     /// Replaces the active share; the previous one is stopped.
@@ -85,16 +93,65 @@ impl Node {
     }
 }
 
-async fn accept_loop(node: Arc<Node>) {
-    while let Some(incoming) = node.ep.accept().await {
+fn transport() -> Result<QuicTransportConfig> {
+    Ok(QuicTransportConfig::builder()
+        // Bounds how much stale video can pile up below our own queue.
+        .send_window(1_500_000)
+        .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
+        .keep_alive_interval(Duration::from_secs(2))
+        .build())
+}
+
+/// Where the page from `web/compose.yml` is reachable if it runs on this computer.
+const LOCAL_PAGE: &str = "http://localhost:8080";
+
+/// Listens on the relay that belongs to the user's page, for browsers without a
+/// direct path. It has an endpoint of its own, because the main one only stays
+/// connected to a single relay, and other viewers do not know this one.
+async fn own_relay_loop(node: Arc<Node>) {
+    let mut urls = node.web_url.subscribe();
+    loop {
+        let page = web::page_url(&urls.borrow_and_update());
+        let listen = async {
+            let Some(page) = page else { return std::future::pending().await };
+            match own_relay_endpoint(&node, &page).await {
+                Ok(ep) => accept_loop(node.clone(), ep, true).await,
+                Err(e) => eprintln!("Eigenes Relay: {e:#}"),
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            () = listen => {}
+            r = urls.changed() => if r.is_err() { return },
+        }
+    }
+}
+
+async fn own_relay_endpoint(node: &Node, page: &str) -> Result<Endpoint> {
+    // The nearest one wins. The way through the internet and back would take the
+    // stream through our own line twice.
+    let relays = [LOCAL_PAGE, page].into_iter().map(|url| Ok(RelayConfig::new(url.parse::<RelayUrl>()?, None)));
+    let relays: RelayMap = relays.collect::<Result<Vec<_>>>()?.into_iter().collect();
+    Endpoint::builder(presets::Minimal)
+        .secret_key(node.ep.secret_key().clone())
+        .alpns(vec![web::ALPN.to_vec()])
+        .transport_config(transport()?)
+        .relay_mode(RelayMode::Custom(relays))
+        .bind()
+        .await
+        .context("konnte nicht gestartet werden")
+}
+
+async fn accept_loop(node: Arc<Node>, ep: Endpoint, own_relay: bool) {
+    while let Some(incoming) = ep.accept().await {
         let node = node.clone();
         tokio::spawn(async move {
-            let _ = handle_incoming(node, incoming).await;
+            let _ = handle_incoming(node, incoming, own_relay).await;
         });
     }
 }
 
-async fn handle_incoming(node: Arc<Node>, incoming: Incoming) -> Result<()> {
+async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -> Result<()> {
     let conn = incoming.await?;
     let handshake = async {
         let (send, mut recv) = conn.accept_bi().await?;
@@ -113,7 +170,8 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming) -> Result<()> {
     let own_name = node.name.lock().unwrap().clone();
     proto::write_welcome(&mut send, &own_name).await?;
     if conn.alpn() == web::ALPN {
-        web::serve(share, conn, name, send, recv).await;
+        let fallback = if own_relay { Path::Iroh } else { Path::WebRelay };
+        web::serve(share, conn, name, send, recv, fallback).await;
     } else {
         share.serve(conn, name, recv).await;
     }

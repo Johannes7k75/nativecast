@@ -9,7 +9,7 @@ mod proto;
 mod sync;
 
 use iroh::{
-    Endpoint,
+    Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl,
     endpoint::{ApplicationClose, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 use js_sys::{Function, Uint8Array};
@@ -20,9 +20,10 @@ use wasm_bindgen_futures::spawn_local;
 const ALPN: &[u8] = b"nativecast-web/1";
 const MAX_MESSAGE: usize = 64 << 10;
 
-/// Data on its way through the relay. The public ones carry a few hundred kbit/s,
+/// Data on its way through a relay. The public ones carry a few hundred kbit/s,
 /// so more than this would only pile up and delay the stream by seconds.
-const RELAY_WINDOW: u32 = 60_000;
+const PUBLIC_WINDOW: u32 = 60_000;
+const OWN_WINDOW: u32 = 4_000_000;
 
 /// Errors are keywords, `player.js` has the texts for them.
 fn reason(conn: &Connection) -> &'static str {
@@ -49,28 +50,40 @@ pub fn is_valid_code(code: &str) -> bool {
 
 /// This browser's end of all connections.
 #[wasm_bindgen]
-pub struct Client(Endpoint);
+pub struct Client {
+    ep: Endpoint,
+    /// The relay to use, or none to look the host up.
+    relay: Option<RelayUrl>,
+}
 
 #[wasm_bindgen]
 impl Client {
-    pub async fn start() -> Result<Client, JsError> {
+    /// Uses the relay with the given address, or the public ones.
+    pub async fn start(relay: Option<String>) -> Result<Client, JsError> {
+        let relay = relay.map(|url| url.parse::<RelayUrl>()).transpose()?;
+        let window = if relay.is_some() { OWN_WINDOW } else { PUBLIC_WINDOW };
         let transport = QuicTransportConfig::builder()
-            .receive_window(RELAY_WINDOW.into())
+            .receive_window(window.into())
             .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
             .keep_alive_interval(Duration::from_secs(2))
             .build();
-        let ep = Endpoint::builder(presets::N0)
-            .transport_config(transport)
-            .bind()
-            .await
-            .map_err(|e| JsError::new(&format!("{e:#}")))?;
-        Ok(Self(ep))
+        let builder = match &relay {
+            Some(url) => Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(RelayMap::from_iter([RelayConfig::new(url.clone(), None)]))),
+            None => Endpoint::builder(presets::N0),
+        };
+        let ep = builder.transport_config(transport).bind().await.map_err(|e| JsError::new(&format!("{e:#}")))?;
+        Ok(Self { ep, relay })
     }
 
     /// Calls the host and introduces itself.
     pub async fn connect(&self, code: &str, name: &str) -> Result<Session, JsValue> {
         let code: proto::ShareCode = code.parse().map_err(|_| "invalid")?;
-        let conn = self.0.connect(code.id, ALPN).await.map_err(|e| {
+        let mut address = EndpointAddr::new(code.id);
+        if let Some(relay) = &self.relay {
+            address = address.with_relay_url(relay.clone());
+        }
+        let conn = self.ep.connect(address, ALPN).await.map_err(|e| {
             web_sys::console::warn_1(&format!("{e:?}").into());
             if is_outdated(&e) { "outdated" } else { "unreachable" }
         })?;

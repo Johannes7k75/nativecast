@@ -120,7 +120,8 @@ fn start_node(rt: &tokio::runtime::Runtime) -> Result<std::sync::Arc<net::Node>>
     let mut cfg = config::Config::load();
     let (secret, token) = net::load_identity(&mut cfg);
     let name = cfg.get("name").map(str::to_owned).unwrap_or_else(default_name);
-    rt.block_on(net::Node::start(secret, token, name))
+    let web_url = cfg.get("web_url").unwrap_or_default().to_owned();
+    rt.block_on(net::Node::start(secret, token, name, web_url))
 }
 
 fn cli_share(mut args: Args) -> Result<()> {

@@ -63,11 +63,11 @@ pub struct ViewerInfo {
 /// How packets reach a viewer.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Path {
-    /// Desktop viewer.
+    /// Desktop viewer, or browser on the user's own relay.
     Iroh,
     /// Browser that is connected directly, bypassing iroh.
     WebDirect,
-    /// Browser without a direct path. Relays are slow, so it must not decide
+    /// Browser on a public relay. Those are slow, so it must not decide
     /// about the quality for the others.
     WebRelay,
 }

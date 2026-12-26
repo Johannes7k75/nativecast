@@ -53,9 +53,9 @@ Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel di
 
 ### Zuschauen im Browser
 
-Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
+Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft wenn möglich nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
 
-1. Seite bauen und starten, zusammen mit einem Tunnel über den eigenen [Pangolin](https://github.com/fosrl/pangolin)-Server. Nötig sind Docker, der Quelltext von `pangolin-route` und dessen Einrichtung mit `pangolin-route setup`:
+1. Seite und Relay starten, zusammen mit einem Tunnel über den eigenen [Pangolin](https://github.com/fosrl/pangolin)-Server. Nötig sind Docker, der Quelltext von `pangolin-route` und dessen Einrichtung mit `pangolin-route setup`:
 
    ```sh
    cd web
@@ -64,14 +64,16 @@ Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://ca
 
    Die Adresse steht danach in der Ausgabe. Sie ist ohne Anmeldung erreichbar, solange die Container laufen. Name, Port und Pfade lassen sich in `web/.env` ändern, siehe `web/.env.example`.
 
-   Ohne Tunnel startet `docker compose up --build web` nur die Seite unter `http://localhost:8080`. Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Ohne Docker baut `web/build.sh` die Dateien nach `web/dist`. Jeder Webserver geht, wenn er für `/t/…` die `index.html` liefert.
+   Ohne Tunnel startet `docker compose up --build web relay` beides unter `http://localhost:8080`. Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Ohne Docker baut `web/build.sh` die Dateien nach `web/dist`. Jeder Webserver geht, wenn er für `/t/…` die `index.html` liefert.
 2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Beim Streamen gibt es dann **Link für den Browser kopieren**.
 
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
 - Der Link enthält den Code, und der bleibt immer gleich: Wer ihn hat, kann jeden Stream sehen. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
 - Zum Verbindungsaufbau nutzen beide Seiten die öffentlichen Server von [iroh](https://www.iroh.computer) sowie STUN-Server von Cloudflare und Google. Diese sehen IP-Adressen, aber keine Inhalte.
 - Gehen unterwegs Pakete verloren, etwa im WLAN, sinkt die Qualität. Im Test blieben bei 0,1 % Verlust noch etwa 5 bis 10 Mbit/s. Das gilt dann für alle, denn es gibt nur eine Bitrate für alle Zuschauer.
-- Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann bleibt nur das iroh-Relay, und das ist für Video meist zu langsam. Abhilfe schafft ein eigener TURN-Server, einzutragen in `web/site/config.js`. Er überträgt dann allerdings den Stream.
+- Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann läuft der Stream über das Relay neben der Webseite, weiterhin Ende zu Ende verschlüsselt. Seine Geschwindigkeit hängt vom Pangolin-Server ab. nativecast findet es über die eingetragene Adresse; am besten läuft beides auf demselben Rechner.
+- Ohne eigenes Relay bleibt nur ein öffentliches von iroh. Das reicht für etwa 0,3 Mbit/s, das Bild ist dann sehr unscharf.
+- Das Relay ist nicht auf nativecast beschränkt: Wer die Adresse kennt, könnte auch andere iroh-Verbindungen darüber leiten.
 
 ### Profile
 

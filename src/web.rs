@@ -60,16 +60,26 @@ type Message = (u8, Vec<u8>);
 
 /// Address that opens a stream in the browser, for a page made by `web/build.sh`.
 pub fn link(page: &str, code: &proto::ShareCode) -> Option<String> {
+    page_url(page).map(|page| format!("{page}/t/{code}"))
+}
+
+/// Completes an address as typed by the user.
+pub fn page_url(page: &str) -> Option<String> {
     let page = page.trim().trim_end_matches('/');
-    if page.is_empty() {
-        return None;
-    }
     let scheme = if page.contains("://") { "" } else { "https://" };
-    Some(format!("{scheme}{page}/t/{code}"))
+    (!page.is_empty()).then(|| format!("{scheme}{page}"))
 }
 
 /// Serves one authenticated browser until it disconnects.
-pub async fn serve(share: Arc<Share>, conn: Connection, name: String, mut send: SendStream, recv: RecvStream) {
+/// `fallback` is used without a direct path.
+pub async fn serve(
+    share: Arc<Share>,
+    conn: Connection,
+    name: String,
+    mut send: SendStream,
+    recv: RecvStream,
+    fallback: Path,
+) {
     let (tx, mut messages) = mpsc::channel(32);
     let direct = async {
         let peer = tokio::select! {
@@ -94,7 +104,7 @@ pub async fn serve(share: Arc<Share>, conn: Connection, name: String, mut send: 
                         }
                     }
                 };
-                share.serve_streams(&conn, name, Path::WebRelay, control).await;
+                share.serve_streams(&conn, name, fallback, control).await;
                 Ok(())
             }
         }

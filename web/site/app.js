@@ -4,6 +4,7 @@ import { AudioPlayer, Speaker, VideoPlayer, now } from "/player.js";
 
 const $ = (id) => document.getElementById(id);
 const RETRY = 3000;
+const OWN_RELAY_TIMEOUT = 4000;
 
 const REASONS = {
   offline: ["Der Stream ist gerade offline", "Es geht von selbst los, sobald er startet."],
@@ -48,20 +49,45 @@ function say(text, hint = "", { busy = false, retry = false } = {}) {
   $("retry").hidden = !retry;
 }
 
-function showHome() {
+let viewer = load("name")?.trim() ?? "";
+
+/** Shows the form and calls `next` with the name saved. */
+function showForm(next) {
   $("home").hidden = false;
-  $("name").value = load("name") ?? "";
-  $("code").focus();
+  $("name").value = viewer;
   $("join").onsubmit = (e) => {
     e.preventDefault();
+    const name = $("name").value.trim();
+    if (!name) return void ($("join-error").textContent = "Gib einen Namen ein.");
+    viewer = name;
+    save("name", name);
+    next();
+  };
+}
+
+function showHome() {
+  showForm(() => {
     const code = codeFrom($("code").value);
     if (!code || !isValidCode(code)) {
       $("join-error").textContent = "Dieser Code ist unvollständig. Kopiere ihn noch einmal ganz.";
       return;
     }
-    save("name", $("name").value.trim());
     location.href = "/t/" + code;
-  };
+  });
+  $("code").focus();
+}
+
+/** Asks somebody who opened a link for the first time. */
+function askName() {
+  $("intro").textContent = "Wie heißt du? Der Name wird dem Streamer angezeigt.";
+  $("code-field").hidden = true;
+  return new Promise((resolve) => {
+    showForm(() => {
+      $("home").hidden = true;
+      resolve();
+    });
+    $("name").focus();
+  });
 }
 
 function setUpControls(speaker) {
@@ -101,9 +127,30 @@ function setUpControls(speaker) {
 let playing = false;
 let dismissed = false;
 
+const clients = {};
+
+/** Reaches the host over the relay next to this page, or else over a public one. */
+async function connect(code) {
+  const own = await fetch("/ping", { cache: "no-store" }).then((r) => r.ok, () => false);
+  if (own && !new URLSearchParams(location.search).has("public")) {
+    clients.own ??= await Client.start(location.origin);
+    const attempt = clients.own.connect(code, viewer);
+    const late = new Promise((_, reject) => setTimeout(reject, OWN_RELAY_TIMEOUT, "unreachable"));
+    try {
+      return [await Promise.race([attempt, late]), true];
+    } catch (e) {
+      attempt.then((session) => session.close(), () => {});
+      // Hosts without the address of this page in their settings are not there.
+      if (e !== "unreachable") throw e;
+    }
+  }
+  clients.public ??= await Client.start();
+  return [await clients.public.connect(code, viewer), false];
+}
+
 /** Plays until the connection ends and returns the reason. */
-async function play(client, code, speaker) {
-  const session = await client.connect(code, load("name") || "Web-Zuschauer");
+async function play(code, speaker) {
+  const [session, ownRelay] = await connect(code);
   $("host").textContent = session.hostName;
   say("Verbinde direkt…", "", { busy: true });
 
@@ -112,7 +159,7 @@ async function play(client, code, speaker) {
   const video = new VideoPlayer($("picture"), clock, () => connection.send("K"));
   const audio = new AudioPlayer(speaker, clock);
   let bytes = 0;
-  connection = new Connection(session, (packet) => {
+  connection = new Connection(session, ownRelay, (packet) => {
     bytes += packet.data.length;
     clock.arrived(packet.pts, now());
     (packet.video ? video : audio).push(packet);
@@ -130,9 +177,9 @@ async function play(client, code, speaker) {
     video.shown = bytes = 0;
     if (!connection.path) return;
     const rtt = await connection.roundTrip().catch(() => null);
-    const relay = connection.path === "relay";
+    const relay = connection.path !== "direct";
     $("path").className = connection.path;
-    $("path").textContent = (relay ? "über Relay" : "direkt") + (rtt == null ? "" : `, ${Math.round(rtt)} ms`);
+    $("path").textContent = { direct: "direkt", "own-relay": "über eigenes Relay", relay: "über öffentliches Relay" }[connection.path] + (rtt == null ? "" : `, ${Math.round(rtt)} ms`);
     $("path").title = relay ? "Es gibt keinen direkten Weg zum Streamer. Bild und Ton sind trotzdem Ende zu Ende verschlüsselt." : "";
     const { width, height } = $("picture");
     $("stats").textContent = hadPicture ? `${width}×${height}, ${fps.toFixed(0)} fps, ${mbps.toFixed(1)} Mbit/s` : "";
@@ -151,7 +198,7 @@ async function play(client, code, speaker) {
 
   try {
     const opened = connection.open(!new URLSearchParams(location.search).has("relay"));
-    opened.then((path) => ($("notice").hidden = path === "direct" || dismissed));
+    opened.then((path) => ($("notice").hidden = path !== "relay" || dismissed));
     opened.then(() => hadPicture || say("Warte auf das Bild…", "", { busy: true })).catch(() => {});
     return await connection.ended;
   } finally {
@@ -169,21 +216,23 @@ async function play(client, code, speaker) {
 }
 
 async function watch(code) {
-  $("watch").hidden = false;
-  const fail = (reason) => say(...REASONS[reason]);
+  const fail = (reason) => {
+    $("watch").hidden = false;
+    say(...REASONS[reason]);
+  };
   if (!window.isSecureContext) return fail("insecure");
   if (!("VideoDecoder" in window)) return fail("unsupported");
   if (!code || !isValidCode(code)) return fail("invalid");
   $("retry").onclick = () => location.reload();
+  if (!viewer) await askName();
+  $("watch").hidden = false;
   const speaker = new Speaker();
   setUpControls(speaker);
   say("Verbinde…", "", { busy: true });
-  let client;
   for (;;) {
     let reason;
     try {
-      client ??= await Client.start();
-      reason = await play(client, code, speaker);
+      reason = await play(code, speaker);
     } catch (e) {
       if (typeof e !== "string") console.error(e);
       reason = typeof e === "string" ? e : "network";

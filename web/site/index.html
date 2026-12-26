@@ -14,11 +14,13 @@
 <main id="home" hidden>
   <form id="join">
     <h1>nativecast</h1>
-    <p>Füge den Code ein, den du bekommen hast.</p>
-    <label for="code">Code oder Link</label>
-    <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    <p id="intro">Füge den Code ein, den du bekommen hast.</p>
+    <div id="code-field">
+      <label for="code">Code oder Link</label>
+      <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </div>
     <label for="name">Dein Name</label>
-    <input id="name" maxlength="30" autocomplete="nickname" placeholder="Sieht nur, wer streamt">
+    <input id="name" maxlength="30" autocomplete="nickname" placeholder="Sieht nur, wer streamt" required>
     <p id="join-error" role="alert"></p>
     <button class="primary">Zuschauen</button>
   </form>
@@ -31,7 +33,7 @@
     <p id="hint"></p>
     <button class="primary" id="retry" hidden>Erneut versuchen</button>
   </div>
-  <p id="notice" role="status" hidden>Zum Streamer gibt es keinen direkten Weg. Das Bild kommt über ein langsames Relay und kann stehen bleiben. In einem anderen Netz oder mit der nativecast-App klappt es meist besser. <button id="dismiss">Verstanden</button></p>
+  <p id="notice" role="status" hidden>Zum Streamer gibt es keinen direkten Weg. Das Bild kommt über ein langsames öffentliches Relay und kann stehen bleiben. In einem anderen Netz oder mit der nativecast-App klappt es meist besser. <button id="dismiss">Verstanden</button></p>
   <button class="primary" id="unmute" hidden>Ton einschalten</button>
   <div id="bar">
     <strong id="host"></strong>

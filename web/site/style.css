@@ -14,6 +14,7 @@ button.primary:hover { background: #4274ec; }
 #join { width: min(26rem, 100%); display: flex; flex-direction: column; }
 #join h1 { margin: 0; font-size: 1.6rem; }
 #join p { margin: .25rem 0 1.25rem; color: #b0b0b0; }
+#code-field { display: flex; flex-direction: column; }
 #join label { margin-bottom: .25rem; }
 #join input { margin-bottom: 1rem; padding: .6em .75em; border: 1px solid #4a4a4a; border-radius: 6px; background: #0c0c0c; color: inherit; font: inherit; }
 #join #join-error { margin: 0 0 .75rem; color: #ff8a80; }
@@ -38,6 +39,7 @@ button.primary:hover { background: #4274ec; }
 #stats { color: #b0b0b0; font-variant-numeric: tabular-nums; margin-right: auto; }
 #host { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #path.direct { color: var(--good); }
+#path.own-relay { color: var(--accent); }
 #path.relay { color: var(--warn); }
 #sound { display: flex; align-items: center; gap: .5rem; }
 #volume { width: 7rem; accent-color: var(--accent); }

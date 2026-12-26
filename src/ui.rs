@@ -120,8 +120,9 @@ impl App {
         app.select_profile(app.cfg.get("last_profile").and_then(|name| profile::find(&app.profiles, name)));
         app.audio_sources = platform::list_audio_sources();
         let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
+        let web_url = app.web_url.clone();
         app.rt.spawn(async move {
-            let result = Node::start(secret, token, name).await.map_err(|e| format!("{e:#}"));
+            let result = Node::start(secret, token, name, web_url).await.map_err(|e| format!("{e:#}"));
             *node.lock().unwrap() = Some(result);
             ctx.request_repaint();
         });
@@ -265,6 +266,9 @@ impl App {
                     .desired_width(f32::INFINITY);
                 if ui.add(edit).lost_focus() {
                     self.cfg.set("web_url", self.web_url.trim());
+                    if let Some(Ok(n)) = &*self.node.lock().unwrap() {
+                        n.set_web_url(self.web_url.trim());
+                    }
                 }
             });
         });

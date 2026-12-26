@@ -4,12 +4,15 @@
 import { ICE_SERVERS } from "/config.js";
 
 const DIRECT_TIMEOUT = 8000;
+// With a fast relay of our own, waiting is not worth it.
+const DIRECT_TIMEOUT_OWN_RELAY = 4000;
 const MEDIA_HEADER = 13;
 
 export class Connection {
   /** `onPacket({ video, pts, key, data })` is called for every packet. */
-  constructor(session, onPacket) {
+  constructor(session, ownRelay, onPacket) {
     this.session = session;
+    this.ownRelay = ownRelay;
     this.onPacket = onPacket;
     this.path = null;
     this.own = [];
@@ -24,7 +27,7 @@ export class Connection {
     this.sending = this.sending.then(() => this.session.send(kind, body)).catch(() => {});
   }
 
-  /** Resolves with "direct" or "relay". */
+  /** Resolves with "direct", "own-relay" or "relay". */
   async open(allowDirect = true) {
     const direct = allowDirect && (await this.openDirect().catch((e) => console.warn("WebRTC:", e.message ?? e)));
     if (!direct) {
@@ -33,7 +36,7 @@ export class Connection {
       this.session.receive((video, pts, key, data) => this.onPacket({ video, pts, key, data }));
       this.send("R", this.report());
     }
-    this.path = direct ? "direct" : "relay";
+    this.path = direct ? "direct" : this.ownRelay ? "own-relay" : "relay";
     return this.path;
   }
 
@@ -46,7 +49,7 @@ export class Connection {
   async openDirect() {
     const pc = (this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS }));
     const failed = new Promise((_, reject) => {
-      setTimeout(() => reject(new Error("keine direkte Verbindung")), DIRECT_TIMEOUT);
+      setTimeout(() => reject(new Error("keine direkte Verbindung")), this.ownRelay ? DIRECT_TIMEOUT_OWN_RELAY : DIRECT_TIMEOUT);
       pc.addEventListener("connectionstatechange", () => {
         if (pc.connectionState === "failed") {
           reject(new Error("keine direkte Verbindung"));
