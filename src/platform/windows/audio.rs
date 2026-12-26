@@ -7,7 +7,7 @@ use super::init_thread;
 use crate::platform::{AudioSource, CHAT_APPS};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
@@ -17,7 +17,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::CloseHandle,
-        Media::Audio::*,
+        Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         System::{
             Com::{BLOB, CLSCTX_ALL, CoCreateInstance, StructuredStorage::*},
             Diagnostics::ToolHelp::*,
@@ -65,11 +65,12 @@ fn tree_root(map: &HashMap<u32, Process>, mut pid: u32) -> u32 {
     pid
 }
 
-/// Root process of the running Discord client, if any.
+/// Root process of the running Discord client, if any. Windows can only leave
+/// out one process tree, so with several clients it is always the same one.
 fn chat_app() -> Option<u32> {
     let map = processes();
-    let pid = *map.iter().find(|(_, p)| CHAT_APPS.contains(&p.name.to_lowercase().as_str()))?.0;
-    Some(tree_root(&map, pid))
+    let chat = map.iter().filter(|(_, p)| CHAT_APPS.contains(&p.name.to_lowercase().as_str()));
+    chat.map(|(&pid, _)| tree_root(&map, pid)).min()
 }
 
 /// Applications that currently own an audio session.
@@ -151,6 +152,73 @@ fn activate(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient> {
     }
 }
 
+/// Sound that would come out this far above full scale was never turned down.
+const IMPOSSIBLE_PEAK: f32 = 3.0;
+
+/// Largest amplification, reached when Windows is turned down to -60 dB.
+const MAX_GAIN: f32 = 1000.0;
+
+/// Takes the Windows master volume back out of the captured sound. Otherwise
+/// viewers would hear less whenever the host turns down their own speakers.
+/// Not documented, and possibly up to the driver, so `Gain` checks the result.
+struct MasterVolume {
+    endpoint: Option<IAudioEndpointVolume>,
+    gain: Gain,
+}
+
+impl MasterVolume {
+    fn new() -> Self {
+        let mut volume = Self { endpoint: None, gain: Gain::default() };
+        volume.refresh();
+        volume
+    }
+
+    /// Follows a change of the default output device.
+    fn refresh(&mut self) {
+        self.endpoint = (|| unsafe {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+            let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+            Some(volume)
+        })();
+    }
+
+    fn undo<'a>(&'a mut self, samples: &[f32]) -> &'a [f32] {
+        let level = self.endpoint.as_ref().and_then(|e| unsafe { e.GetMasterVolumeLevel() }.ok());
+        self.gain.apply(level.map_or(1.0, |db| 10f32.powf(-db / 20.0).clamp(0.0, MAX_GAIN)), samples)
+    }
+}
+
+#[derive(Default)]
+struct Gain {
+    recent: VecDeque<f32>,
+    current: Option<f32>,
+    /// This device is captured at full volume already.
+    unneeded: bool,
+    out: Vec<f32>,
+}
+
+impl Gain {
+    /// Amplifies one packet (10 ms). A higher gain is used only once it has been
+    /// wanted for a few packets, because the sound follows the volume with a
+    /// delay and would be far too loud until then.
+    fn apply(&mut self, wanted: f32, samples: &[f32]) -> &[f32] {
+        self.recent.push_back(wanted);
+        if self.recent.len() > 8 {
+            self.recent.pop_front();
+        }
+        let steady = self.recent.len() == 8 && self.recent.iter().all(|&g| g == wanted);
+        let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+        self.unneeded |= steady && peak * wanted > IMPOSSIBLE_PEAK;
+        let target = if self.unneeded { 1.0 } else { self.recent.iter().copied().fold(wanted, f32::min) };
+        let start = self.current.replace(target).unwrap_or(target);
+        let step = (target - start) / samples.len().max(1) as f32;
+        self.out.clear();
+        self.out.extend(samples.iter().enumerate().map(|(i, s)| (s * (start + step * i as f32)).clamp(-1.0, 1.0)));
+        &self.out
+    }
+}
+
 /// Captures 48 kHz stereo until stopped. Blocks the calling thread.
 pub fn run_audio(source: &AudioSource, stop: &AtomicBool, sink: &mut dyn FnMut(&[f32], u64)) -> Result<()> {
     init_thread()?;
@@ -212,6 +280,7 @@ fn capture(
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let result = (|| {
+            let mut volume = MasterVolume::new();
             let mut silence = Vec::new();
             let mut last_check = Instant::now();
             while !stop.load(Relaxed) {
@@ -224,12 +293,13 @@ fn capture(
                         silence.resize(len, 0.0);
                         sink(&silence, qpc / 10);
                     } else {
-                        sink(std::slice::from_raw_parts(data as *const f32, len), qpc / 10);
+                        sink(volume.undo(std::slice::from_raw_parts(data as *const f32, len)), qpc / 10);
                     }
                     capture.ReleaseBuffer(frames)?;
                 }
                 if last_check.elapsed() > Duration::from_secs(5) {
                     last_check = Instant::now();
+                    volume.refresh();
                     if outdated() {
                         break;
                     }
@@ -240,5 +310,99 @@ fn capture(
         let _ = client.Stop();
         let _ = CloseHandle(event);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command};
+
+    struct Player(Child);
+
+    impl Drop for Player {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Strength of the test tone in two seconds of captured sound.
+    fn tone_level(hz: u32, run: impl FnOnce(&AtomicBool, &mut dyn FnMut(&[f32], u64)) -> Result<()>) -> f32 {
+        let stop = AtomicBool::new(false);
+        let mut left: Vec<f32> = Vec::new();
+        run(&stop, &mut |samples, _| {
+            left.extend(samples.iter().step_by(2));
+            stop.store(left.len() >= RATE as usize * 5 / 2, Relaxed);
+        })
+        .unwrap();
+        // The first half second may contain the start-up of the stream.
+        let part = &left[RATE as usize / 2..][..RATE as usize * 2];
+        let (mut re, mut im) = (0f64, 0f64);
+        for (i, &s) in part.iter().enumerate() {
+            let phase = std::f64::consts::TAU * hz as f64 * i as f64 / RATE as f64;
+            // A Hann window keeps other sounds out of the result.
+            let window = 1.0 - (std::f64::consts::TAU * i as f64 / part.len() as f64).cos();
+            re += s as f64 * window * phase.cos();
+            im += s as f64 * window * phase.sin();
+        }
+        (2.0 * re.hypot(im) / part.len() as f64) as f32
+    }
+
+    fn play(hz: u32, amplitude: f32) -> (Player, AudioSource) {
+        // The generator itself has an amplitude of 1/8.
+        let sine = format!("sine=frequency={hz}:sample_rate=48000,aformat=sample_fmts=flt,volume={}", amplitude * 8.0);
+        let child = Command::new("ffplay").args(["-nodisp", "-loglevel", "error", "-f", "lavfi", "-i", &sine]).spawn();
+        let player = Player(child.unwrap());
+        std::thread::sleep(Duration::from_millis(1500));
+        let app = AudioSource::App { pid: player.0.id(), name: "ffplay".into() };
+        (player, app)
+    }
+
+    /// Plays tones too low or too quiet to be noticed.
+    #[test]
+    #[ignore = "needs ffplay and a sound device"]
+    fn one_app_can_be_recorded_or_left_out() {
+        let (player, app) = play(25, 0.01);
+        let pid = player.0.id();
+        assert!(list_audio_apps().iter().any(|a| matches!(a, AudioSource::App { pid: p, .. } if *p == pid)));
+        let only = tone_level(25, |stop, sink| run_audio(&app, stop, sink));
+        let system = tone_level(25, |stop, sink| run_audio(&AudioSource::System, stop, sink));
+        let exclude = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+        let without = tone_level(25, |stop, sink| capture(pid, exclude, stop, sink, || false));
+        drop(player);
+
+        let (_player, app) = play(1000, 0.001);
+        let level = tone_level(1000, |stop, sink| run_audio(&app, stop, sink)) / 0.001;
+        println!("nur App {only:.5}, System {system:.5}, ohne App {without:.5}, Lautstärke {level:.2}");
+        assert!(only > 0.0005 && system > only * 0.7 && without < only * 0.1);
+        assert!((0.7..1.4).contains(&level), "the master volume must not change the stream");
+    }
+
+    #[test]
+    fn volume_changes_never_make_the_stream_louder() {
+        let mut gain = Gain::default();
+        // Turned down to a tenth. The captured sound follows three packets later.
+        for packet in 0..40 {
+            let wanted = if packet < 10 { 1.0 } else { 10.0 };
+            let captured = if packet < 13 { 0.5 } else { 0.05 };
+            let out = gain.apply(wanted, &[captured; 960]);
+            assert!(out.iter().all(|&s| s <= 0.5001), "packet {packet}");
+            if packet > 20 {
+                assert!((out[959] - 0.5).abs() < 0.001);
+            }
+        }
+        // Turned up again: the lower gain counts at once.
+        assert!((gain.apply(1.0, &[0.05; 960])[959] - 0.05).abs() < 0.001);
+        assert!((gain.apply(1.0, &[0.5; 960])[0] - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn sound_that_was_not_turned_down_is_left_alone() {
+        let mut gain = Gain::default();
+        for _ in 0..20 {
+            gain.apply(10.0, &[0.5; 960]);
+        }
+        assert_eq!(gain.apply(10.0, &[0.5; 960]), [0.5; 960]);
     }
 }
