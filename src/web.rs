@@ -51,6 +51,8 @@ const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:
 /// Unacknowledged data. More allows a higher bitrate over long distances, but
 /// also makes congestion noticeable later.
 const SEND_BUFFER: usize = 1 << 20;
+/// Each address costs both sides time to try.
+const MAX_ADDRESSES: usize = 8;
 /// All browsers accept messages of this size.
 const CHUNK: usize = 32 << 10;
 
@@ -146,7 +148,11 @@ async fn negotiate(send: &mut SendStream, messages: &mut mpsc::Receiver<Message>
         let Some((kind, body)) = message else { bail!("Verbindung getrennt") };
         let text = String::from_utf8_lossy(&body);
         match (kind, &mut peer) {
-            (USE_RELAY, _) => return Ok(None),
+            (USE_RELAY, _) => {
+                let reason = if text.is_empty() { "ohne Angabe" } else { &text };
+                eprintln!("Web-Zuschauer, keine direkte Verbindung: {reason}");
+                return Ok(None);
+            }
             (OFFER, None) => match Peer::new(&text).await {
                 Ok((p, answer)) => {
                     write_message(send, ANSWER, answer.as_bytes()).await?;
@@ -161,7 +167,7 @@ async fn negotiate(send: &mut SendStream, messages: &mut mpsc::Receiver<Message>
             // Those connections still work, because the browser calls first.
             (CANDIDATE, Some(p)) => {
                 if let Ok(c) = Candidate::from_sdp_string(&text) {
-                    p.rtc.add_remote_candidate(c);
+                    p.call(c)?;
                 }
             }
             _ => {}
@@ -225,6 +231,14 @@ impl Peer {
             });
         }
         Ok((Self { rtc, sockets, incoming, _readers: readers, video: None, audio: None }, answer))
+    }
+
+    /// Starts trying an address of the browser. Routers only let its packets in
+    /// after we sent some there.
+    fn call(&mut self, address: Candidate) -> Result<()> {
+        self.rtc.add_remote_candidate(address);
+        self.rtc.handle_input(Input::Timeout(Instant::now()))?;
+        Ok(())
     }
 
     /// Sends what is due and returns when to call again.
@@ -366,14 +380,22 @@ impl Outgoing {
     }
 }
 
-/// One socket for each address of this computer.
+/// One socket for each address that a viewer might reach.
 async fn local_sockets() -> Vec<Socket> {
-    let mut sockets = Vec::new();
-    let link_local = |ip: IpAddr| matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
-    for ip in if_addrs::get_if_addrs().unwrap_or_default().iter().map(|i| i.ip()) {
-        if ip.is_loopback() || link_local(ip) {
-            continue;
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    // The ones that lead to the internet come first.
+    for target in ["1.1.1.1:53", "[2606:4700:4700::1111]:53"] {
+        addresses.extend(route_source(target.parse().unwrap()));
+    }
+    for i in if_addrs::get_if_addrs().unwrap_or_default() {
+        let ip = i.ip();
+        let link_local = matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
+        if !ip.is_loopback() && !link_local && !is_virtual(&i.name) && !addresses.contains(&ip) {
+            addresses.push(ip);
         }
+    }
+    let mut sockets = Vec::new();
+    for ip in addresses.into_iter().take(MAX_ADDRESSES) {
         // Fails for addresses that are not usable right now.
         if let Ok(udp) = UdpSocket::bind((ip, 0)).await
             && let Ok(addr) = udp.local_addr()
@@ -382,6 +404,22 @@ async fn local_sockets() -> Vec<Socket> {
         }
     }
     sockets
+}
+
+/// Own address for packets to `target`. Sends nothing.
+fn route_source(target: SocketAddr) -> Option<IpAddr> {
+    let any: IpAddr = if target.is_ipv4() { [0; 4].into() } else { [0; 16].into() };
+    let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
+    socket.connect(target).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Networks of containers and virtual machines on this computer. There can be
+/// dozens, and trying them all takes longer than viewers wait.
+fn is_virtual(interface: &str) -> bool {
+    let known = ["docker", "br-", "veth", "virbr", "vEthernet", "VMware", "VirtualBox"];
+    known.iter().any(|n| interface.starts_with(n))
+        || (cfg!(target_os = "linux") && std::path::Path::new("/sys/class/net").join(interface).join("bridge").exists())
 }
 
 /// Asks how the sockets appear on the internet: (public address, own address).
@@ -474,6 +512,23 @@ mod tests {
         assert_eq!(link(" cast.example.com/ ", &code), expected);
         assert_eq!(link("https://cast.example.com", &code), expected);
         assert_eq!(link("  ", &code), None);
+    }
+
+    #[tokio::test]
+    async fn host_calls_the_browser_first() {
+        let Some(own) = local_sockets().await.first().map(|s| s.addr.ip()) else { return };
+        let browser = UdpSocket::bind((own, 0)).await.unwrap();
+        let mut rtc = Rtc::new(Instant::now());
+        let mut api = rtc.sdp_api();
+        api.add_channel("video".into());
+        let (offer, _pending) = api.apply().unwrap();
+        let (mut peer, _) = Peer::new(&offer.to_sdp_string()).await.unwrap();
+        peer.call(Candidate::host(browser.local_addr().unwrap(), "udp").unwrap()).unwrap();
+        let mut buf = [0; 2048];
+        tokio::select! {
+            _ = peer.connect() => panic!("nobody answered"),
+            r = timeout(Duration::from_secs(3), browser.recv_from(&mut buf)) => assert!(r.is_ok()),
+        }
     }
 
     #[test]

@@ -20,9 +20,9 @@ use wasm_bindgen_futures::spawn_local;
 const ALPN: &[u8] = b"nativecast-web/1";
 const MAX_MESSAGE: usize = 64 << 10;
 
-/// Data on its way through the relay. The public ones carry about 1 to 2 Mbit/s,
-/// so more than this would only pile up and delay the stream by many seconds.
-const RELAY_WINDOW: u32 = 150_000;
+/// Data on its way through the relay. The public ones carry a few hundred kbit/s,
+/// so more than this would only pile up and delay the stream by seconds.
+const RELAY_WINDOW: u32 = 60_000;
 
 /// Errors are keywords, `player.js` has the texts for them.
 fn reason(conn: &Connection) -> &'static str {

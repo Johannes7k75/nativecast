@@ -22,6 +22,8 @@ use tokio::sync::{Notify, mpsc};
 
 pub const CLOSE_ENDED: VarInt = VarInt::from_u32(3);
 const MIN_BITRATE: u32 = 1_500_000;
+/// Public relays carry a few hundred kbit/s, and the sound needs 160 of them.
+const RELAY_BITRATE: u32 = 300_000;
 
 /// Frame rates and qualities (Mbit/s) that can be chosen.
 pub const FPS: RangeInclusive<u32> = 5..=240;
@@ -213,6 +215,13 @@ impl Share {
         (self.repaint)();
     }
 
+    /// Lowers the bitrate if nobody could receive more anyway.
+    fn limit(&self, bitrate: u32) -> u32 {
+        let viewers = self.viewers.lock().unwrap();
+        let only_relays = !viewers.is_empty() && viewers.iter().all(|v| v.path == Path::WebRelay);
+        if only_relays { bitrate.min(RELAY_BITRATE) } else { bitrate }
+    }
+
     pub fn request_key(&self) {
         self.ctl.lock().unwrap().want_key.store(true, Relaxed);
     }
@@ -243,9 +252,9 @@ impl VideoSink for Share {
             let new_epoch = v.skipping.load(Relaxed);
             let slow = v.path == Path::WebRelay;
             if new_epoch && !joinable {
-                // Slow relays overflow often. One keyframe a second costs the others little.
+                // Slow relays overflow often, and keyframes are large.
                 let now = now_us();
-                if slow && now > v.key_asked.load(Relaxed) + 1_000_000 {
+                if slow && now > v.key_asked.load(Relaxed) + 3_000_000 {
                     v.key_asked.store(now, Relaxed);
                     need_key = true;
                 }
@@ -363,7 +372,7 @@ async fn supervise(share: Arc<Share>) {
         }
 
         if engine.is_none() && watched && Instant::now() >= retry_at {
-            engine = Some(start_engine(&share, &capture, rate.current));
+            engine = Some(start_engine(&share, &capture, share.limit(rate.current)));
         } else if last_viewer.elapsed() > Duration::from_secs(3)
             && let Some(e) = engine.take()
         {
@@ -390,7 +399,8 @@ async fn supervise(share: Arc<Share>) {
                     backlog = backlog.max(1.0 - v.video.capacity() as f32 / v.video.max_capacity() as f32);
                 }
                 drop(viewers);
-                e.ctl.bitrate.store(rate.update(overrun, backlog), Relaxed);
+                let bitrate = rate.update(overrun, backlog);
+                e.ctl.bitrate.store(share.limit(bitrate), Relaxed);
                 (share.repaint)();
             }
         }

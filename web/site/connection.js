@@ -12,6 +12,8 @@ export class Connection {
     this.session = session;
     this.onPacket = onPacket;
     this.path = null;
+    this.own = [];
+    this.theirs = [];
     this.sending = Promise.resolve();
     // Resolves with a keyword that tells why the connection ended.
     this.ended = new Promise((resolve) => (this.end = resolve));
@@ -29,10 +31,16 @@ export class Connection {
       this.pc?.close();
       this.pc = null;
       this.session.receive((video, pts, key, data) => this.onPacket({ video, pts, key, data }));
-      this.send("R");
+      this.send("R", this.report());
     }
     this.path = direct ? "direct" : "relay";
     return this.path;
+  }
+
+  /** What was tried, for the log of the host. */
+  report() {
+    const kinds = (list) => (list.length ? [...new Set(list)].join(" ") : "keine");
+    return `Adressen Browser: ${kinds(this.own)}, Host: ${kinds(this.theirs)}`;
   }
 
   async openDirect() {
@@ -47,6 +55,7 @@ export class Connection {
         }
       });
       this.session.listen((kind, body) => {
+        if (kind === "A") this.theirs = body.split("\n").filter((l) => l.startsWith("a=candidate")).map(kindOf);
         if (kind === "A") pc.setRemoteDescription({ type: "answer", sdp: body }).catch(reject);
         if (kind === "N") reject(new Error("Host kann keine direkte Verbindung aufbauen"));
       });
@@ -64,6 +73,7 @@ export class Connection {
     let offered = false;
     pc.onicecandidate = ({ candidate }) => {
       if (!candidate?.candidate) return;
+      this.own.push(kindOf(candidate.candidate));
       if (offered) this.send("C", candidate.candidate);
       else waiting.push(candidate.candidate);
     };
@@ -92,6 +102,12 @@ export class Connection {
     this.pc?.close();
     this.session.close();
   }
+}
+
+/** For example "srflx/v4" for a public address. */
+function kindOf(candidate) {
+  const parts = candidate.trim().split(" ");
+  return `${parts[7]}/${parts[4].endsWith(".local") ? "verdeckt" : parts[4].includes(":") ? "v6" : "v4"}`;
 }
 
 /** Puts packets together again that were cut into messages. */
