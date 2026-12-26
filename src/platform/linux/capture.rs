@@ -19,7 +19,7 @@ use ashpd::{
 };
 use bytes::Bytes;
 use gstreamer::{self as gst, prelude::*};
-use gstreamer_app as gst_app;
+use gstreamer_app::{self as gst_app, gst_base, gst_base::prelude::*};
 use gstreamer_video as gst_video;
 use std::{
     os::fd::{AsRawFd, OwnedFd},
@@ -169,7 +169,7 @@ const CANDIDATES: &[Candidate] = &[
     Candidate {
         encoder: "nvh264enc",
         needs: &["glupload", "glcolorconvert", "glcolorscale"],
-        convert: "glupload ! glcolorconvert ! glcolorscale \
+        convert: "glupload ! glcolorconvert ! glcolorscale name=scale \
                   ! capsfilter name=size caps=video/x-raw(memory:GLMemory),format=RGBA ! glcolorconvert \
                   ! video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709",
         bits: false,
@@ -289,7 +289,8 @@ impl Running {
         pace(&queue.static_pad("sink").context("Queue fehlt")?, cfg.fps);
         let limit = Arc::new(Mutex::new(*ctl.limit.lock().unwrap()));
         let filter = pipeline.by_name("size").context("Skalierung fehlt")?;
-        limit_size(&queue.static_pad("src").context("Queue fehlt")?, filter, limit.clone());
+        let scale = pipeline.by_name("scale").and_downcast::<gst_base::BaseTransform>();
+        limit_size(&queue.static_pad("src").context("Queue fehlt")?, filter, scale, limit.clone());
 
         let output =
             pipeline.by_name("out").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).context("Ausgabe fehlt")?;
@@ -368,7 +369,7 @@ impl Running {
 ///
 /// Everything happens between two pictures. From another thread it could hit
 /// one that is on its way, which ends the stream.
-fn limit_size(pad: &gst::Pad, filter: gst::Element, limit: Arc<Mutex<Limit>>) {
+fn limit_size(pad: &gst::Pad, filter: gst::Element, scale: Option<gst_base::BaseTransform>, limit: Arc<Mutex<Limit>>) {
     let any_size = filter.property::<gst::Caps>("caps");
     let changing = Arc::new(AtomicBool::new(false));
     // The filter also asks the source for another format. Screen captures then
@@ -401,6 +402,10 @@ fn limit_size(pad: &gst::Pad, filter: gst::Element, limit: Arc<Mutex<Limit>>) {
                 caps.set("height", h as i32);
                 // Rounding must not turn into black borders or odd pixels.
                 caps.set("pixel-aspect-ratio", gst::Fraction::new(1, 1));
+            }
+            // While glcolorscale has nothing to do, it refuses every other size.
+            if let Some(scale) = &scale {
+                scale.set_passthrough(false);
             }
             changing.store(true, Relaxed);
             filter.set_property("caps", &caps);
