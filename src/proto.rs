@@ -6,6 +6,7 @@
 //! When a viewer falls behind, the host resets the current video stream and
 //! continues with a fresh one that starts at a keyframe.
 
+use crate::platform::Limit;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use iroh::{
@@ -17,6 +18,10 @@ pub const ALPN: &[u8] = b"nativecast/1";
 pub const STREAM_VIDEO: u8 = 1;
 pub const STREAM_AUDIO: u8 = 2;
 pub const CTRL_KEYFRAME: u8 = b'K';
+/// Followed by the largest useful width and height as u16, little endian. Hosts
+/// that do not know it read on byte by byte and find nothing, or at worst send
+/// one more keyframe.
+pub const CTRL_LIMIT: u8 = b'L';
 
 const MAX_VIDEO_PACKET: usize = 16 << 20;
 const MAX_AUDIO_PACKET: usize = 4096;
@@ -125,6 +130,20 @@ fn put_name(b: &mut BytesMut, name: &str) {
     b.put_slice(&name.as_bytes()[..end]);
 }
 
+pub fn limit_message(limit: Limit) -> [u8; 5] {
+    let mut m = [CTRL_LIMIT; 5];
+    m[1..3].copy_from_slice(&(limit.0.min(u16::MAX as u32) as u16).to_le_bytes());
+    m[3..].copy_from_slice(&(limit.1.min(u16::MAX as u32) as u16).to_le_bytes());
+    m
+}
+
+/// Reads what follows `CTRL_LIMIT`.
+pub fn parse_limit(b: [u8; 4]) -> Limit {
+    let size = |v: [u8; 2], min| (u16::from_le_bytes(v) as u32).max(min);
+    // Encoders refuse tiny pictures.
+    Limit(size([b[0], b[1]], 320), size([b[2], b[3]], 180))
+}
+
 /// Media packet header: length, timestamp, flags.
 pub fn media_header(pts_us: u64, key: bool, len: usize) -> [u8; MEDIA_HEADER] {
     let mut h = [0; MEDIA_HEADER];
@@ -161,6 +180,14 @@ mod tests {
         let code = ShareCode { id: iroh::SecretKey::from_bytes(&[7; 32]).public(), token: [0xa5; 16] };
         let text = format!(" `{}`\n", code.to_string().to_uppercase());
         assert_eq!(text.parse::<ShareCode>().unwrap(), code);
+    }
+
+    #[test]
+    fn limits_survive_the_wire() {
+        let send = |limit| parse_limit(limit_message(limit)[1..].try_into().unwrap());
+        assert_eq!(send(Limit(1920, 1080)), Limit(1920, 1080));
+        assert_eq!(send(Limit(0, 0)), Limit(320, 180));
+        assert_eq!(send(Limit::NONE).shrink(15360, 8640), None);
     }
 
     #[test]

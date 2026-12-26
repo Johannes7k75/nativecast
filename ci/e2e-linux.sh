@@ -95,6 +95,8 @@ run() {
   timeout 80 "$tests" settings_change_while --ignored --nocapture > "$out/live.txt" 2>&1
   echo "exit $?" >> "$out/live.txt"
   kill $tone_pid
+  timeout 80 "$tests" the_most_demanding --ignored --nocapture > "$out/size.txt" 2>&1
+  echo "exit $?" >> "$out/size.txt"
 }
 export -f run tone host fail peaks
 export bin out tests
@@ -120,4 +122,5 @@ between watch-included.txt 0.2 0.7 || fail "Ein gewähltes Programm fehlt oder i
 between watch-channel.txt 0.2 0.7 || fail "Ein gewählter Kanal fehlt oder ist doppelt zu hören"
 between watch-rest.txt 0 0.01 || fail "Ein ausgelassener Kanal ist im Stream zu hören"
 grep -q "1 passed" "$out/live.txt" && grep -q "^exit 0" "$out/live.txt" || fail "Änderungen im laufenden Stream"
+grep -q "1 passed" "$out/size.txt" && grep -q "^exit 0" "$out/size.txt" || fail "Auflösung bei mehreren Zuschauern"
 echo "OK: ${fps} fps, Musik übertragen, Discord und gewählte Programme ausgelassen"

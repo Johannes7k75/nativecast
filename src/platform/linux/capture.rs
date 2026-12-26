@@ -7,7 +7,7 @@
 use super::{Target, has_elements, pipeline_error, set_property};
 use crate::{
     media::VideoPacket,
-    platform::{Source, SourceId, VideoConfig, VideoCtl, VideoSink},
+    platform::{Limit, Source, SourceId, VideoConfig, VideoCtl, VideoSink},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ashpd::{
@@ -19,12 +19,12 @@ use ashpd::{
 };
 use bytes::Bytes;
 use gstreamer::{self as gst, prelude::*};
-use gstreamer_app as gst_app;
+use gstreamer_app::{self as gst_app, gst_base, gst_base::prelude::*};
 use gstreamer_video as gst_video;
 use std::{
     os::fd::{AsRawFd, OwnedFd},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -151,7 +151,7 @@ struct Candidate {
 
 /// BT.709 matrix and range, but the sRGB curve (7) that the picture already has.
 /// With plain "bt709" the driver converts the curve and brightens dark scenes.
-const VA: &str = "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=2:3:7:1";
+const VA: &str = "vapostproc ! capsfilter name=size caps=video/x-raw(memory:VAMemory),format=NV12,colorimetry=2:3:7:1";
 const VA_SETTINGS: &[(&str, &str)] =
     &[("rate-control", "vbr"), ("b-frames", "0"), ("ref-frames", "1"), ("target-usage", "4")];
 const NV_SETTINGS: &[(&str, &str)] = &[
@@ -168,29 +168,34 @@ const CANDIDATES: &[Candidate] = &[
     Candidate { encoder: "vah264lpenc", needs: &["vapostproc"], convert: VA, bits: false, settings: VA_SETTINGS },
     Candidate {
         encoder: "nvh264enc",
-        needs: &["glupload", "glcolorconvert"],
-        convert: "glupload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709",
+        needs: &["glupload", "glcolorconvert", "glcolorscale"],
+        convert: "glupload ! glcolorconvert ! glcolorscale name=scale \
+                  ! capsfilter name=size caps=video/x-raw(memory:GLMemory),format=RGBA ! glcolorconvert \
+                  ! video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709",
         bits: false,
         settings: NV_SETTINGS,
     },
     Candidate {
         encoder: "nvh264enc",
-        needs: &["videoconvert"],
-        convert: "videoconvert n-threads=2 ! video/x-raw,format=NV12,colorimetry=bt709",
+        needs: &["videoconvert", "videoscale"],
+        convert: "videoscale n-threads=2 add-borders=false ! videoconvert n-threads=2 \
+                  ! capsfilter name=size caps=video/x-raw,format=NV12,colorimetry=bt709",
         bits: false,
         settings: NV_SETTINGS,
     },
     Candidate {
         encoder: "x264enc",
-        needs: &["videoconvert"],
-        convert: "videoconvert n-threads=2 ! video/x-raw,format=NV12,colorimetry=bt709",
+        needs: &["videoconvert", "videoscale"],
+        convert: "videoscale n-threads=2 add-borders=false ! videoconvert n-threads=2 \
+                  ! capsfilter name=size caps=video/x-raw,format=NV12,colorimetry=bt709",
         bits: false,
         settings: &[("tune", "zerolatency"), ("speed-preset", "veryfast"), ("bframes", "0")],
     },
     Candidate {
         encoder: "openh264enc",
-        needs: &["videoconvert"],
-        convert: "videoconvert n-threads=2 ! video/x-raw,format=I420,colorimetry=bt709",
+        needs: &["videoconvert", "videoscale"],
+        convert: "videoscale n-threads=2 add-borders=false ! videoconvert n-threads=2 \
+                  ! capsfilter name=size caps=video/x-raw,format=I420,colorimetry=bt709",
         bits: true,
         settings: &[("complexity", "low"), ("rate-control", "bitrate")],
     },
@@ -221,6 +226,7 @@ struct Running {
     pipeline: gst::Pipeline,
     encoder: gst::Element,
     output: gst_app::AppSink,
+    limit: Arc<Mutex<Limit>>,
     bits: bool,
     /// The portal connection has to outlive the pipeline.
     _remote: Option<OwnedFd>,
@@ -281,6 +287,10 @@ impl Running {
 
         let queue = pipeline.by_name("q").context("Queue fehlt")?;
         pace(&queue.static_pad("sink").context("Queue fehlt")?, cfg.fps);
+        let limit = Arc::new(Mutex::new(*ctl.limit.lock().unwrap()));
+        let filter = pipeline.by_name("size").context("Skalierung fehlt")?;
+        let scale = pipeline.by_name("scale").and_downcast::<gst_base::BaseTransform>();
+        limit_size(&queue.static_pad("src").context("Queue fehlt")?, filter, scale, limit.clone());
 
         let output =
             pipeline.by_name("out").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).context("Ausgabe fehlt")?;
@@ -291,11 +301,14 @@ impl Running {
                     let delivered = delivered.clone();
                     let name = candidate.encoder;
                     let weak = pipeline.downgrade();
+                    let mut size = None;
                     move |out| {
                         let sample = out.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let pipeline = weak.upgrade().ok_or(gst::FlowError::Eos)?;
-                        if !delivered.swap(true, Relaxed) {
-                            let (w, h) = picture_size(&sample).unwrap_or_default();
+                        let now = sample.caps().and_then(|c| size_of_picture(c.structure(0)?));
+                        if !delivered.swap(true, Relaxed) || size != now {
+                            size = now;
+                            let (w, h) = now.unwrap_or_default();
                             sink.started(w, h, name);
                         }
                         if let Some(packet) = to_packet(&sample, &pipeline) {
@@ -307,7 +320,7 @@ impl Running {
                 .build(),
         );
 
-        let running = Self { pipeline, encoder, output, bits: candidate.bits, _remote: remote };
+        let running = Self { pipeline, encoder, output, limit, bits: candidate.bits, _remote: remote };
         running.set_bitrate(ctl.bitrate.load(Relaxed));
         running.pipeline.set_state(gst::State::Playing).context("Pipeline startet nicht")?;
         let start = Instant::now();
@@ -333,6 +346,7 @@ impl Running {
                 let event = gst_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
                 self.output.send_event(event);
             }
+            *self.limit.lock().unwrap() = *ctl.limit.lock().unwrap();
             let wanted = ctl.bitrate.load(Relaxed);
             if wanted != bitrate {
                 bitrate = wanted;
@@ -350,13 +364,64 @@ impl Running {
     }
 }
 
+/// Scales pictures down that are larger than allowed. `pad` hands them to the
+/// scaler, and `filter` holds the caps that it has to deliver.
+///
+/// Everything happens between two pictures. From another thread it could hit
+/// one that is on its way, which ends the stream.
+fn limit_size(pad: &gst::Pad, filter: gst::Element, scale: Option<gst_base::BaseTransform>, limit: Arc<Mutex<Limit>>) {
+    let any_size = filter.property::<gst::Caps>("caps");
+    let changing = Arc::new(AtomicBool::new(false));
+    // The filter also asks the source for another format. Screen captures then
+    // connect again and stand still for seconds, although nothing changes there.
+    pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, {
+        let changing = changing.clone();
+        move |_, info| match info.event() {
+            Some(e) if e.type_() == gst::EventType::Reconfigure && changing.load(Relaxed) => gst::PadProbeReturn::Drop,
+            _ => gst::PadProbeReturn::Ok,
+        }
+    });
+    let state = Mutex::new((None, None));
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER, move |_, info| {
+        let mut state = state.lock().unwrap();
+        let (source, current) = &mut *state;
+        // The source may be a window that changes its size.
+        if let Some(event) = info.event()
+            && let gst::EventView::Caps(c) = event.view()
+        {
+            *source = c.caps().structure(0).and_then(size_of_picture);
+        }
+        let limit = *limit.lock().unwrap();
+        let wanted = source.and_then(|(w, h)| limit.shrink(w, h));
+        if wanted != *current {
+            *current = wanted;
+            let mut caps = any_size.clone();
+            if let Some((w, h)) = wanted {
+                let caps = caps.make_mut();
+                caps.set("width", w as i32);
+                caps.set("height", h as i32);
+                // Rounding must not turn into black borders or odd pixels.
+                caps.set("pixel-aspect-ratio", gst::Fraction::new(1, 1));
+            }
+            // While glcolorscale has nothing to do, it refuses every other size.
+            if let Some(scale) = &scale {
+                scale.set_passthrough(false);
+            }
+            changing.store(true, Relaxed);
+            filter.set_property("caps", &caps);
+            changing.store(false, Relaxed);
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// Limits the frame rate and announces it to the encoder.
 ///
 /// Compositors deliver frames on change with an unspecified rate, which would
 /// make encoders assume 30 fps and miss their bitrate.
 fn pace(pad: &gst::Pad, fps: u32) {
     let interval = 1_000_000_000 / fps as u64;
-    let next_due = std::sync::Mutex::new(0u64);
+    let next_due = Mutex::new(0u64);
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let Some(pts) = info.buffer().and_then(|b| b.pts()).map(|t| t.nseconds()) else {
             return gst::PadProbeReturn::Ok;
@@ -390,8 +455,7 @@ fn pace(pad: &gst::Pad, fps: u32) {
     });
 }
 
-fn picture_size(sample: &gst::Sample) -> Option<(u32, u32)> {
-    let s = sample.caps()?.structure(0)?;
+fn size_of_picture(s: &gst::StructureRef) -> Option<(u32, u32)> {
     Some((s.get::<i32>("width").ok()? as u32, s.get::<i32>("height").ok()? as u32))
 }
 
@@ -413,6 +477,54 @@ mod tests {
         rt.block_on(async { timeout(Duration::from_secs(5), open_source(SourceId::Portal, remember)).await })
             .expect("the picker must open every time")
             .unwrap()
+    }
+
+    /// Run by ci/portal-linux.sh, which provides a PipeWire source.
+    #[test]
+    #[ignore = "needs the mock portal and PipeWire"]
+    fn size_changes_without_a_pause() {
+        #[derive(Default)]
+        struct Log {
+            /// The current width, and when the last picture came.
+            now: Mutex<Option<(u32, Instant)>>,
+            longest: Mutex<Duration>,
+        }
+        impl VideoSink for Log {
+            fn started(&self, width: u32, _: u32, encoder: &str) {
+                println!("{width} {encoder}");
+                let mut now = self.now.lock().unwrap();
+                let last = now.map_or(Instant::now(), |(_, t)| t);
+                *now = Some((width, last));
+            }
+            fn packet(&self, _: VideoPacket) {
+                if let Some((_, last)) = &mut *self.now.lock().unwrap() {
+                    let mut longest = self.longest.lock().unwrap();
+                    *longest = longest.max(last.elapsed());
+                    *last = Instant::now();
+                }
+            }
+        }
+        let rt = crate::runtime();
+        let capture = open(&rt, None);
+        let (log, ctl) = (Arc::new(Log::default()), VideoCtl::default());
+        ctl.bitrate.store(3_000_000, Relaxed);
+        std::thread::scope(|s| {
+            let video = s.spawn(|| super::super::run_video(&capture, &VideoConfig { fps: 20 }, &ctl, log.clone()));
+            for (height, width) in [(0, 1280), (480, 854), (360, 640), (0, 1280), (360, 640), (1080, 1280)] {
+                *ctl.limit.lock().unwrap() = Limit::from_height(height);
+                std::thread::sleep(Duration::from_millis(if height == 0 { 3000 } else { 1500 }));
+                let now = log.now.lock().unwrap().map(|(w, _)| w);
+                if now != Some(width) {
+                    ctl.stop.store(true, Relaxed);
+                    panic!("{width} expected, not {now:?}: {:?}", video.join());
+                }
+            }
+            ctl.stop.store(true, Relaxed);
+            video.join().unwrap().unwrap();
+        });
+        let longest = *log.longest.lock().unwrap();
+        println!("longest pause: {longest:?}");
+        assert!(longest < Duration::from_millis(700));
     }
 
     /// Run by ci/portal-linux.sh, which provides ci/mock-portal.py.

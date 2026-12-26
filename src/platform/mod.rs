@@ -4,7 +4,10 @@
 //! dedicated threads and stops them through [`VideoCtl`] or a stop flag.
 
 use crate::media::VideoPacket;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU32},
+};
 
 #[cfg(windows)]
 mod windows;
@@ -65,12 +68,53 @@ pub struct VideoConfig {
     pub fps: u32,
 }
 
+/// Largest width and height that a picture may be transmitted with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Limit(pub u32, pub u32);
+
+impl Default for Limit {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Limit {
+    pub const NONE: Self = Self(u32::MAX, u32::MAX);
+
+    /// Limit for the usual 16:9 sizes. 0 stands for the original size.
+    pub fn from_height(height: u32) -> Self {
+        if height == 0 { Self::NONE } else { Self((height * 16).div_ceil(9), height) }
+    }
+
+    /// Fits into both.
+    pub fn and(self, other: Self) -> Self {
+        Self(self.0.min(other.0), self.1.min(other.1))
+    }
+
+    /// Has room for both.
+    pub fn or(self, other: Self) -> Self {
+        Self(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    /// The smaller size for a picture that does not fit. Keeps its proportions,
+    /// and 4:2:0 video needs even numbers.
+    pub fn shrink(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if width <= self.0 && height <= self.1 {
+            return None;
+        }
+        let scale = (self.0 as f64 / width as f64).min(self.1 as f64 / height as f64);
+        let even = |v: u32| ((v as f64 * scale / 2.0).round() as u32 * 2).max(2);
+        Some((even(width), even(height)))
+    }
+}
+
 /// Live controls for a running encoder.
 #[derive(Default)]
 pub struct VideoCtl {
     pub stop: AtomicBool,
     pub want_key: AtomicBool,
     pub bitrate: AtomicU32,
+    pub limit: Mutex<Limit>,
 }
 
 pub trait VideoSink: Send + Sync {
@@ -81,6 +125,20 @@ pub trait VideoSink: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_shrink_but_never_grow() {
+        let full_hd = Limit::from_height(1080);
+        assert_eq!(full_hd, Limit(1920, 1080));
+        assert_eq!(full_hd.shrink(2560, 1440), Some((1920, 1080)));
+        assert_eq!(full_hd.shrink(3440, 1440), Some((1920, 804)));
+        assert_eq!(full_hd.shrink(1080, 1920), Some((608, 1080)));
+        assert_eq!(full_hd.shrink(1920, 1080), None);
+        assert_eq!(full_hd.shrink(801, 601), None);
+        assert_eq!(Limit::from_height(0).shrink(7680, 4320), None);
+        assert_eq!(full_hd.or(Limit(1280, 1440)), Limit(1920, 1440));
+        assert_eq!(Limit::NONE.and(full_hd), full_hd);
+    }
 
     #[test]
     fn saved_sources_are_found_again_but_never_confused() {

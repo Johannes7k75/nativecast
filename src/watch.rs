@@ -4,7 +4,7 @@ use crate::{
     clock::now_us,
     media::{AudioPacket, Frame, VideoPacket},
     net::{self, CLOSE_DENIED, CLOSE_OFFLINE, Node},
-    platform::{self, Decoder},
+    platform::{self, Decoder, Limit},
     proto::{self, ALPN, ShareCode},
     remote::Controller,
     share::CLOSE_ENDED,
@@ -58,6 +58,8 @@ pub struct Watch {
     current: Mutex<Option<Arc<Frame>>>,
     stats: Mutex<WatchStats>,
     volume: AtomicU32,
+    limit: Mutex<Limit>,
+    limit_changed: Notify,
     closed: AtomicBool,
     close: Notify,
     shown: AtomicU32,
@@ -91,6 +93,8 @@ impl Watch {
             current: Default::default(),
             stats: Default::default(),
             volume: AtomicU32::new(1f32.to_bits()),
+            limit: Default::default(),
+            limit_changed: Notify::new(),
             closed: AtomicBool::new(false),
             close: Notify::new(),
             shown: AtomicU32::new(0),
@@ -101,6 +105,13 @@ impl Watch {
             repaint: Box::new(repaint),
             remote: Default::default(),
         })
+    }
+
+    /// Asks the host for a picture that is not larger than this.
+    pub fn set_limit(&self, limit: Limit) {
+        if std::mem::replace(&mut *self.limit.lock().unwrap(), limit) != limit {
+            self.limit_changed.notify_one();
+        }
     }
 
     pub fn stop(&self) {
@@ -144,7 +155,7 @@ impl Watch {
     }
 }
 
-async fn run(watch: Arc<Watch>, node: Arc<Node>) {
+pub async fn run(watch: Arc<Watch>, node: Arc<Node>) {
     loop {
         let end = tokio::select! {
             r = session(&watch, &node) => r,
@@ -214,6 +225,9 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
     let (mut control, mut recv) = conn.open_bi().await?;
     let own_name = node.name.lock().unwrap().clone();
     proto::write_hello(&mut control, &watch.code.token, &own_name).await?;
+    // Right away, so that the first picture already has the right size.
+    let limit = *watch.limit.lock().unwrap();
+    control.write_all(&proto::limit_message(limit)).await?;
     *watch.host_name.lock().unwrap() = proto::read_name(&mut recv).await?;
     watch.set_status(WatchStatus::Playing);
 
@@ -262,10 +276,15 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
             }
         }
     };
-    let request_keys = async {
+    let requests = async {
         loop {
-            want_key.notified().await;
-            control.write_all(&[proto::CTRL_KEYFRAME]).await?;
+            tokio::select! {
+                _ = want_key.notified() => control.write_all(&[proto::CTRL_KEYFRAME]).await?,
+                _ = watch.limit_changed.notified() => {
+                    let limit = *watch.limit.lock().unwrap();
+                    control.write_all(&proto::limit_message(limit)).await?;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     };
@@ -292,7 +311,7 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
     let remote_control = watch.remote.run(connect, platform::open_clipboard, set_delay, &*watch.repaint);
     tokio::select! {
         r = receive => r,
-        r = request_keys => r,
+        r = requests => r,
         r = remote_control => r,
         _ = measure => Ok(()),
         e = conn.closed() => Err(e.into()),

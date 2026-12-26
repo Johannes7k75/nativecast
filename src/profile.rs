@@ -3,7 +3,7 @@
 use crate::{
     audio_select::{AudioSelection, Mode},
     config::Config,
-    share::{FPS, MBIT},
+    share::{FPS, MBIT, check_height},
 };
 
 #[derive(Clone, PartialEq, Debug)]
@@ -15,6 +15,8 @@ pub struct Profile {
     pub audio: AudioSelection,
     pub fps: u32,
     pub mbit: u32,
+    /// Largest height that is transmitted, 0 for the original size.
+    pub height: u32,
 }
 
 const PREFIX: &str = "profile";
@@ -40,6 +42,7 @@ pub fn load(cfg: &Config) -> Vec<Profile> {
             },
             fps: number("fps", 60).clamp(*FPS.start(), *FPS.end()),
             mbit: number("mbit", 15).clamp(*MBIT.start(), *MBIT.end()),
+            height: check_height(number("height", 0)),
         })
     };
     (0..).map_while(read).collect()
@@ -63,6 +66,7 @@ pub fn save(cfg: &mut Config, profiles: &[Profile]) {
             ("exclude", list(&p.audio.exclude)),
             ("fps", p.fps.to_string()),
             ("mbit", p.mbit.to_string()),
+            ("height", p.height.to_string()),
         ]
         .map(|(field, value)| (format!("{PREFIX}{i}.{field}"), value))
     });
@@ -99,7 +103,14 @@ mod tests {
     use super::*;
 
     fn profile(name: &str) -> Profile {
-        Profile { name: name.into(), source: "a=b".into(), audio: AudioSelection::default(), fps: 60, mbit: 15 }
+        Profile {
+            name: name.into(),
+            source: "a=b".into(),
+            audio: AudioSelection::default(),
+            fps: 60,
+            mbit: 15,
+            height: 0,
+        }
     }
 
     #[test]
@@ -111,6 +122,7 @@ mod tests {
         custom.audio.include = vec!["firefox".into(), "Mein Spiel, Teil 2".into()];
         custom.audio.mode = Mode::Only;
         custom.fps = 144;
+        custom.height = 1080;
         let mut all = vec![profile("Eins"), custom];
         save(&mut cfg, &all);
         assert_eq!(load(&cfg), all);
