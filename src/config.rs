@@ -1,0 +1,80 @@
+//! Small persistent settings file (`key=value` lines).
+
+use std::{collections::BTreeMap, fs, path::PathBuf};
+
+pub struct Config {
+    path: Option<PathBuf>,
+    values: BTreeMap<String, String>,
+}
+
+fn config_path() -> Option<PathBuf> {
+    // Lets two instances with separate identities run on one machine.
+    if let Some(p) = std::env::var_os("NATIVECAST_CONFIG") {
+        return Some(PathBuf::from(p));
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    base.map(|b| b.join("nativecast").join("config"))
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let path = config_path();
+        let text = path.as_ref().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+        Self { path, values: parse(&text) }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+
+    pub fn get_num(&self, key: &str) -> Option<u32> {
+        self.get(key)?.parse().ok()
+    }
+
+    pub fn set(&mut self, key: &str, value: impl ToString) {
+        let value = value.to_string().replace(['\n', '\r'], " ");
+        if self.get(key) != Some(&value) {
+            self.values.insert(key.to_owned(), value);
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let text: String = self.values.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        // The file holds the private key that identifies this installation.
+        #[cfg(unix)]
+        {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path);
+            if let Ok(mut f) = file {
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = fs::write(path, text);
+    }
+}
+
+fn parse(text: &str) -> BTreeMap<String, String> {
+    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_lines_and_ignores_garbage() {
+        let v = super::parse("fps=60\nnonsense\n name = a=b \n");
+        assert_eq!(v["fps"], "60");
+        assert_eq!(v["name"], "a=b");
+        assert_eq!(v.len(), 2);
+    }
+}

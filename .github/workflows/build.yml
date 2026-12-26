@@ -1,0 +1,70 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --release -- -D warnings
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nativecast-windows
+          path: target/release/nativecast.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    # Same base as CachyOS, so the binary links against matching libraries.
+    container: archlinux:latest
+    steps:
+      - run: >
+          pacman -Syu --noconfirm --needed
+          git base-devel rust clang cmake
+          pipewire pipewire-alsa pipewire-pulse wireplumber alsa-lib
+          gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav
+          gst-plugin-pipewire gst-plugin-va
+          libxkbcommon libxkbcommon-x11 wayland mesa xorg-server-xvfb xorg-xauth imagemagick
+          libxcursor libxi libxrandr
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --release -- -D warnings
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Stream between two local instances
+        run: bash ci/e2e-linux.sh
+        timeout-minutes: 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-linux
+          path: dist/e2e
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nativecast-linux
+          path: target/release/nativecast
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes dist/nativecast-windows/nativecast.exe dist/nativecast-linux/nativecast
+        env:
+          GH_TOKEN: ${{ github.token }}
