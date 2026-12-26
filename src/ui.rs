@@ -1169,7 +1169,8 @@ mod tests {
         h.click_text("Ganzes System ohne Discord");
         // Opening the menu asks the real system.
         h.app.audio_sources = ["firefox", "mpv", "device:OpenXLR Music"].map(String::from).into();
-        h.frame(vec![]);
+        // It may have found nothing. The menu then grows over a few frames.
+        (0..5).for_each(|_| h.frame(vec![]));
         assert!(h.shows("Programme") && h.shows("Kanäle und Ausgabegeräte"));
         h.click_text("mpv");
         assert_eq!(h.app.audio.exclude, ["Discord", "mpv"]);
