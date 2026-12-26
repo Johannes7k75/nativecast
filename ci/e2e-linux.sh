@@ -45,6 +45,7 @@ run() {
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 14 --snapshot "$out/music.ppm" > "$out/watch-music.txt" 2>&1
   kill $tone_pid
   tone Discord
+  (sleep 6; pw-link -l; pw-dump | grep -E '"(node.name|media.class|application.name|application.process.binary)"') > "$out/graph.txt" 2>&1 &
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 10 > "$out/watch-discord.txt" 2>&1
 
   # The real window, rendered in software.

@@ -5,7 +5,7 @@ use crate::media::{BufferPool, Frame, VideoPacket};
 use anyhow::{Context, Result, anyhow, bail};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app as gst_app;
-use gstreamer_video as gst_video;
+use gstreamer_video::{self as gst_video, prelude::*};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},

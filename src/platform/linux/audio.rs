@@ -16,7 +16,7 @@ use pipewire::{
     keys,
     link::Link,
     main_loop::MainLoopRc,
-    node::{Node, NodeListener},
+    node::{Node, NodeChangeMask, NodeListener},
     properties::properties,
     registry::RegistryRc,
     spa::{
@@ -25,6 +25,7 @@ use pipewire::{
             audio::{AudioFormat, AudioInfoRaw},
         },
         pod::{Object, Pod, Value, serialize::PodSerializer},
+        sys::{SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR},
         utils::{Direction, SpaTypes, dict::DictRef},
     },
     stream::{StreamBox, StreamFlags},
@@ -65,6 +66,7 @@ struct Graph {
     bound: HashMap<u32, (Node, NodeListener)>,
     links: HashMap<(u32, u32), Link>,
     mixer: Option<u32>,
+    capture: Option<u32>,
 }
 
 fn is_chat(p: &Playback) -> bool {
@@ -78,7 +80,8 @@ fn is_self(p: &Playback) -> bool {
 fn wanted(source: &AudioSource, p: &Playback) -> bool {
     match source {
         AudioSource::Off => false,
-        AudioSource::System => !is_chat(p) && !is_self(p),
+        // Without a name nobody can tell whether it is Discord.
+        AudioSource::System => !p.name.is_empty() && !is_chat(p) && !is_self(p),
         AudioSource::App { name, .. } => p.name.eq_ignore_ascii_case(name),
     }
 }
@@ -112,7 +115,7 @@ impl Session {
     }
 
     /// Follows the PipeWire graph and calls `changed` after every update.
-    fn watch(&self, mixer: String, changed: impl Fn() + 'static) -> pw::registry::Listener {
+    fn watch(&self, mixer: String, capture: String, changed: impl Fn() + 'static) -> pw::registry::Listener {
         let changed = Rc::new(changed);
         let (graph, registry) = (self.graph.clone(), self.registry.downgrade());
         let removed = (self.graph.clone(), changed.clone());
@@ -124,6 +127,9 @@ impl Session {
                     ObjectType::Node if props.get("node.name") == Some(&mixer) => {
                         graph.borrow_mut().mixer = Some(global.id);
                     }
+                    ObjectType::Node if props.get("node.name") == Some(&capture) => {
+                        graph.borrow_mut().capture = Some(global.id);
+                    }
                     ObjectType::Node if props.get("media.class") == Some("Stream/Output/Audio") => {
                         // The registry only knows part of the properties.
                         let Some(node) = registry.upgrade().and_then(|r| r.bind::<Node, _>(global).ok()) else {
@@ -133,7 +139,10 @@ impl Session {
                         let listener = node
                             .add_listener_local()
                             .info(move |info| {
-                                if let Some(props) = info.props() {
+                                // Other changes arrive with an empty set of properties.
+                                if info.change_mask().contains(NodeChangeMask::PROPS)
+                                    && let Some(props) = info.props()
+                                {
                                     graph2.borrow_mut().playback.insert(id, describe(props));
                                     changed();
                                 }
@@ -168,13 +177,30 @@ impl Session {
     }
 }
 
-/// Creates the links that are missing between wanted streams and the mixer.
+/// Creates the links that are missing from wanted streams to the mixer and from
+/// there to our capture stream. The session manager is not asked to attach the
+/// capture, because it may choose the speakers, where Discord plays as well.
 fn relink(core: &CoreRc, graph: &RefCell<Graph>, source: &AudioSource) {
+    {
+        // An application may tell its name only after it was linked.
+        let Graph { links, ports, playback, .. } = &mut *graph.borrow_mut();
+        links.retain(|(output, _), _| {
+            let app = ports.get(output).and_then(|port| playback.get(&port.node));
+            app.is_none_or(|p| wanted(source, p))
+        });
+    }
     let mut missing = Vec::new();
     {
         let g = graph.borrow();
         let Some(mixer) = g.mixer else { return };
         let inputs: Vec<_> = g.ports.iter().filter(|(_, p)| p.node == mixer && !p.output).collect();
+        for (&output, port) in g.ports.iter().filter(|(_, p)| p.output && p.node == mixer) {
+            for (&input, target) in g.ports.iter().filter(|(_, p)| !p.output && Some(p.node) == g.capture) {
+                if port.channel == target.channel && !g.links.contains_key(&(output, input)) {
+                    missing.push((mixer, output, target.node, input));
+                }
+            }
+        }
         for (&output, port) in g.ports.iter().filter(|(_, p)| p.output) {
             if !g.playback.get(&port.node).is_some_and(|p| wanted(source, p)) {
                 continue;
@@ -209,7 +235,7 @@ fn relink(core: &CoreRc, graph: &RefCell<Graph>, source: &AudioSource) {
 pub fn list_audio_apps() -> Vec<AudioSource> {
     let result = (|| {
         let session = Session::connect()?;
-        let _listener = session.watch(String::new(), || {});
+        let _listener = session.watch(String::new(), String::new(), || {});
         // First round lists the nodes, the second one delivers their details.
         let main_loop = session.main_loop.clone();
         let core = session.core.clone();
@@ -276,6 +302,7 @@ fn pipewire_thread(
     let _quit = quit.attach(session.main_loop.loop_(), move |_| main_loop.quit());
 
     let mixer_name = format!("nativecast-mixer-{}", std::process::id());
+    let capture_name = format!("nativecast-capture-{}", std::process::id());
     let _mixer = session
         .core
         .create_object::<Node>(
@@ -294,7 +321,7 @@ fn pipewire_thread(
 
     let _listener = {
         let (core, graph) = (session.core.downgrade(), session.graph.clone());
-        session.watch(mixer_name.clone(), move || {
+        session.watch(mixer_name, capture_name.clone(), move || {
             if let Some(core) = core.upgrade() {
                 relink(&core, &graph, &source);
             }
@@ -303,15 +330,13 @@ fn pipewire_thread(
 
     let stream = StreamBox::new(
         &session.core,
-        "nativecast-capture",
+        &capture_name,
         properties! {
             *keys::MEDIA_TYPE => "Audio",
             *keys::MEDIA_CATEGORY => "Capture",
             *keys::MEDIA_ROLE => "Production",
-            "target.object" => mixer_name.as_str(),
-            "stream.capture.sink" => "true",
+            "node.name" => capture_name.as_str(),
             "node.latency" => "480/48000",
-            "node.dont-reconnect" => "true",
         },
     )?;
     let _process = stream
@@ -321,8 +346,7 @@ fn pipewire_thread(
                 let Some(d) = buffer.datas_mut().first_mut() else { continue };
                 let (offset, size) = (d.chunk().offset() as usize, d.chunk().size() as usize);
                 let Some(raw) = d.data().and_then(|raw| raw.get(offset..offset + size)) else { continue };
-                let samples: Vec<f32> =
-                    raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                let samples: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                 let duration = samples.len() as u64 / 2 * 1_000_000 / RATE as u64;
                 let _ = data.send((samples, now_us().saturating_sub(duration)));
             }
@@ -333,6 +357,9 @@ fn pipewire_thread(
     info.set_format(AudioFormat::F32LE);
     info.set_rate(RATE);
     info.set_channels(2);
+    let mut position = info.position();
+    position[..2].copy_from_slice(&[SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR]);
+    info.set_position(position);
     let object = Object {
         type_: SpaTypes::ObjectParamFormat.as_raw(),
         id: ParamType::EnumFormat.as_raw(),
@@ -343,7 +370,7 @@ fn pipewire_thread(
         .0
         .into_inner();
     let mut params = [Pod::from_bytes(&format).context("Audioformat nicht darstellbar")?];
-    stream.connect(Direction::Input, None, StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params)?;
+    stream.connect(Direction::Input, None, StreamFlags::MAP_BUFFERS, &mut params)?;
 
     session.main_loop.run();
     // Break the reference cycle between graph, nodes and listeners.

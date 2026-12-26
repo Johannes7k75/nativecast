@@ -73,7 +73,14 @@ impl Watch {
         code: ShareCode,
         repaint: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let watch = Arc::new(Self {
+        let watch = Self::new(code, repaint);
+        rt.spawn(run(watch.clone(), node));
+        watch
+    }
+
+    /// A stream that is not connected yet.
+    pub fn new(code: ShareCode, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
             code,
             status: Mutex::new(WatchStatus::Connecting),
             host_name: Default::default(),
@@ -88,9 +95,7 @@ impl Watch {
             audio_packets: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             repaint: Box::new(repaint),
-        });
-        rt.spawn(run(watch.clone(), node));
-        watch
+        })
     }
 
     pub fn stop(&self) {

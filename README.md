@@ -4,7 +4,7 @@ Desktop-Streaming unter Freunden in nativer Auflösung, bis 60 fps, mit Ton. Fü
 
 - **Direkt**: Bild und Ton gehen verschlüsselt von PC zu PC (QUIC über [iroh](https://iroh.computer)). Kein Account, kein Port-Forwarding, kein eigener Server. Kommt keine direkte Verbindung zustande, läuft der Stream über öffentliche Relays; das zeigt die App an („über Relay“) und kann langsamer sein.
 - **Sparsam**: Aufnahme, Farbumwandlung und H.264-Encoding laufen auf der Grafikkarte. Der Encoder arbeitet nur, solange jemand zuschaut.
-- **Ohne Discord-Echo**: Übertragen wird der Ton aller Programme außer Discord, oder nur der eines einzelnen Programms.
+- **Ohne Discord-Echo**: Übertragen wird der Ton aller Programme außer Discord, oder nur der eines einzelnen Programms. Wie laut deine eigenen Lautsprecher gestellt sind, spielt für die Zuschauer keine Rolle.
 
 ## Benutzen
 
@@ -36,7 +36,7 @@ Dazu gehört das Portal des Desktops, unter KDE `xdg-desktop-portal-kde`. Encode
 
 ## Selbst bauen
 
-Rust 1.95 oder neuer und CMake.
+Rust 1.96 oder neuer und CMake.
 
 - Windows: zusätzlich Visual Studio Build Tools mit C++.
 - Arch: `sudo pacman -S --needed base-devel rust clang cmake pipewire alsa-lib gstreamer gst-plugins-base gst-plugins-bad`
