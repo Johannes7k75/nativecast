@@ -24,6 +24,8 @@
 
 F11 oder Doppelklick schaltet auf Vollbild.
 
+Ohne Installation geht es im Browser, siehe [Zuschauen im Browser](#zuschauen-im-browser).
+
 | Qualität | Passt für |
 | --- | --- |
 | 8 Mbit/s | Filme und Serien |
@@ -48,6 +50,26 @@ Ein Klick auf die Zeile **Ton** öffnet das Menü mit drei Möglichkeiten:
 Die Liste zeigt Programme, die gerade Ton abspielen. Spiele unter Wine und Proton stehen dort mit ihrem eigenen Namen. Andere Programme lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
 
 Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel die Kanäle von OpenXLR. Ein gewählter Kanal enthält alles, was dort läuft, auch Discord. Mischungen wie „OpenXLR Stream“ enthalten bereits andere Kanäle; wer zusätzlich deren Programme oder Kanäle wählt, überträgt sie doppelt. Beim ganzen System lässt ein angehakter Kanal die Programme aus, die direkt in ihn spielen.
+
+### Zuschauen im Browser
+
+Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
+
+1. Seite bauen und starten. Nötig sind Rust mit dem Ziel `wasm32-unknown-unknown`, clang und `wasm-bindgen`:
+
+   ```sh
+   web/build.sh
+   docker build -t nativecast-web web
+   docker run -d -p 8080:80 nativecast-web
+   ```
+
+   Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Alternativ holt Caddy das Zertifikat selbst: `-p 80:80 -p 443:443 -e SITE_ADDRESS=cast.example.com`. Jeder andere Webserver geht auch, wenn er für `/t/…` die `web/dist/index.html` liefert.
+2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Beim Streamen gibt es dann **Link für den Browser kopieren**.
+
+- Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
+- Der Link enthält den Code, und der bleibt immer gleich: Wer ihn hat, kann jeden Stream sehen. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
+- Zum Verbindungsaufbau nutzen beide Seiten die öffentlichen Server von [iroh](https://www.iroh.computer) sowie STUN-Server von Cloudflare und Google. Diese sehen IP-Adressen, aber keine Inhalte.
+- Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann bleibt nur das iroh-Relay, und das ist für Video meist zu langsam. Abhilfe schafft ein eigener TURN-Server, einzutragen in `web/site/config.js`. Er überträgt dann allerdings den Stream.
 
 ### Profile
 
@@ -119,6 +141,7 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | `src/profile.rs`, `src/config.rs` | Profile und Einstellungen |
 | `src/sync.rs` | Wiedergabeuhr, hält Bild und Ton zusammen |
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
+| `src/web.rs`, `web/` | Zuschauer im Browser: WebRTC im Host, Webseite mit WebAssembly und WebCodecs |
 | `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI |
 | `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire |
 | `src/ui.rs`, `src/render.rs` | Fenster (egui) und Videoausgabe (OpenGL) |

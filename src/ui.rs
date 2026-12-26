@@ -10,6 +10,7 @@ use crate::{
     render::VideoRenderer,
     share::{FPS, MBIT, Share, ShareConfig},
     watch::{Watch, WatchStatus},
+    web,
 };
 use eframe::{
     egui::{
@@ -69,6 +70,9 @@ pub struct App {
     share: Option<Arc<Share>>,
     share_error: Option<String>,
     copied: Option<Instant>,
+    link_copied: Option<Instant>,
+    /// Address of the page for viewers without the app.
+    web_url: String,
     code_input: String,
     code_error: Option<String>,
     tiles: Vec<Tile>,
@@ -141,12 +145,14 @@ impl App {
             ask: None,
             name_input: String::new(),
             renew: None,
+            web_url: cfg.get("web_url").unwrap_or_default().to_owned(),
             fps: cfg.get_num("fps").unwrap_or(60).clamp(*FPS.start(), *FPS.end()),
             mbit: cfg.get_num("mbit").unwrap_or(15).clamp(*MBIT.start(), *MBIT.end()),
             cfg,
             share: None,
             share_error: None,
             copied: None,
+            link_copied: None,
             code_input: String::new(),
             code_error: None,
             tiles: Vec::new(),
@@ -249,6 +255,16 @@ impl App {
                     if let Some(n) = self.node() {
                         *n.name.lock().unwrap() = self.name.clone();
                     }
+                }
+            });
+            card(ui, "Zuschauen im Browser", |ui| {
+                ui.weak("Adresse deiner nativecast-Webseite. Damit gibt es beim Streamen auch einen Link.");
+                let edit = egui::TextEdit::singleline(&mut self.web_url)
+                    .hint_text("https://cast.example.com")
+                    .char_limit(200)
+                    .desired_width(f32::INFINITY);
+                if ui.add(edit).lost_focus() {
+                    self.cfg.set("web_url", self.web_url.trim());
                 }
             });
         });
@@ -626,6 +642,15 @@ impl App {
                 self.share = None;
             }
         });
+        if let Some(link) = web::link(&self.web_url, &node.code) {
+            let just_copied = self.link_copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            let text = if just_copied { "Kopiert" } else { "Link für den Browser kopieren" };
+            if ui.button(text).on_hover_text("Zum Zuschauen ohne nativecast").clicked() {
+                ui.ctx().copy_text(link);
+                self.link_copied = Some(Instant::now());
+                ui.ctx().request_repaint_after(Duration::from_secs(2));
+            }
+        }
         ui.separator();
         match (&status.error, &status.format) {
             (Some(e), _) => {

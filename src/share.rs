@@ -2,6 +2,7 @@
 
 use crate::{
     audio_select::{AudioSelection, Mode},
+    clock::now_us,
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
     platform::{self, SourceId, VideoConfig, VideoCtl, VideoSink},
     proto,
@@ -57,15 +58,32 @@ pub struct ViewerInfo {
     pub rtt_ms: u32,
 }
 
-struct Viewer {
+/// How packets reach a viewer.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Path {
+    /// Desktop viewer.
+    Iroh,
+    /// Browser that is connected directly, bypassing iroh.
+    WebDirect,
+    /// Browser without a direct path. Relays are slow, so it must not decide
+    /// about the quality for the others.
+    WebRelay,
+}
+
+pub struct Viewer {
     name: String,
     conn: Connection,
+    path: Path,
+    /// Round-trip time in ms on a direct web path.
+    pub direct_rtt: AtomicU32,
     video: mpsc::Sender<(VideoPacket, bool)>,
     audio: mpsc::Sender<AudioPacket>,
     /// Set while the viewer waits for the next keyframe.
     skipping: AtomicBool,
     overruns: AtomicU32,
-    abort_epoch: Notify,
+    /// When a slow viewer last caused a keyframe, in µs.
+    key_asked: AtomicU64,
+    pub abort_epoch: Notify,
 }
 
 pub struct Share {
@@ -123,33 +141,18 @@ impl Share {
         viewers
             .iter()
             .map(|v| {
-                let (relay, rtt_ms) = crate::net::path_info(&v.conn);
+                let (relay, rtt_ms) = if v.path == Path::WebDirect {
+                    (false, v.direct_rtt.load(Relaxed))
+                } else {
+                    crate::net::path_info(&v.conn)
+                };
                 ViewerInfo { name: v.name.clone(), relay, rtt_ms }
             })
             .collect()
     }
 
     /// Serves one authenticated viewer until it disconnects.
-    pub async fn serve(self: Arc<Self>, conn: Connection, name: String, mut control: RecvStream) {
-        // Half a second of video; beyond that the viewer skips to a keyframe.
-        let (video_tx, video_rx) = mpsc::channel((self.cfg.fps as usize / 2).max(10));
-        let (audio_tx, audio_rx) = mpsc::channel(100);
-        let viewer = Arc::new(Viewer {
-            name,
-            conn: conn.clone(),
-            video: video_tx,
-            audio: audio_tx,
-            skipping: AtomicBool::new(true),
-            overruns: AtomicU32::new(0),
-            abort_epoch: Notify::new(),
-        });
-        self.viewers.lock().unwrap().push(viewer.clone());
-        if self.is_closed() {
-            conn.close(CLOSE_ENDED, b"ended");
-        }
-        self.request_key();
-        (self.repaint)();
-
+    pub async fn serve(&self, conn: Connection, name: String, mut control: RecvStream) {
         let control_loop = async {
             let mut b = [0u8];
             while control.read_exact(&mut b).await.is_ok() {
@@ -158,18 +161,59 @@ impl Share {
                 }
             }
         };
+        self.serve_streams(&conn, name, Path::Iroh, control_loop).await;
+        conn.close(VarInt::from_u32(0), b"");
+    }
+
+    /// Sends video and sound over the connection until `control` or the connection ends.
+    pub async fn serve_streams(&self, conn: &Connection, name: String, path: Path, control: impl Future<Output = ()>) {
+        let (viewer, video_rx, audio_rx) = self.join(conn, name, path);
         tokio::select! {
             _ = write_video(&viewer, video_rx) => {}
-            _ = write_audio(&conn, audio_rx) => {}
-            _ = control_loop => {}
+            _ = write_audio(conn, audio_rx) => {}
+            _ = control => {}
             _ = conn.closed() => {}
         }
-        conn.close(VarInt::from_u32(0), b"");
-        self.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, &viewer));
+        self.leave(&viewer);
+    }
+
+    /// Adds a viewer. Its packets arrive in the returned queues.
+    pub fn join(
+        &self,
+        conn: &Connection,
+        name: String,
+        path: Path,
+    ) -> (Arc<Viewer>, mpsc::Receiver<(VideoPacket, bool)>, mpsc::Receiver<AudioPacket>) {
+        // Half a second of video; beyond that the viewer skips to a keyframe.
+        let (video_tx, video_rx) = mpsc::channel((self.cfg.fps as usize / 2).max(10));
+        let (audio_tx, audio_rx) = mpsc::channel(100);
+        let viewer = Arc::new(Viewer {
+            name,
+            conn: conn.clone(),
+            path,
+            direct_rtt: AtomicU32::new(0),
+            video: video_tx,
+            audio: audio_tx,
+            skipping: AtomicBool::new(true),
+            overruns: AtomicU32::new(0),
+            key_asked: AtomicU64::new(0),
+            abort_epoch: Notify::new(),
+        });
+        self.viewers.lock().unwrap().push(viewer.clone());
+        if self.is_closed() {
+            conn.close(CLOSE_ENDED, b"ended");
+        }
+        self.request_key();
+        (self.repaint)();
+        (viewer, video_rx, audio_rx)
+    }
+
+    pub fn leave(&self, viewer: &Arc<Viewer>) {
+        self.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, viewer));
         (self.repaint)();
     }
 
-    fn request_key(&self) {
+    pub fn request_key(&self) {
         self.ctl.lock().unwrap().want_key.store(true, Relaxed);
     }
 
@@ -197,7 +241,14 @@ impl VideoSink for Share {
         let mut need_key = false;
         for v in self.viewers.lock().unwrap().iter() {
             let new_epoch = v.skipping.load(Relaxed);
+            let slow = v.path == Path::WebRelay;
             if new_epoch && !joinable {
+                // Slow relays overflow often. One keyframe a second costs the others little.
+                let now = now_us();
+                if slow && now > v.key_asked.load(Relaxed) + 1_000_000 {
+                    v.key_asked.store(now, Relaxed);
+                    need_key = true;
+                }
                 continue;
             }
             if v.video.try_send((packet.clone(), new_epoch)).is_ok() {
@@ -208,7 +259,7 @@ impl VideoSink for Share {
                 }
                 v.skipping.store(true, Relaxed);
                 v.abort_epoch.notify_one();
-                need_key = true;
+                need_key |= !slow;
             }
         }
         if need_key {
@@ -332,10 +383,13 @@ async fn supervise(share: Arc<Share>) {
             drop(s);
             if let Some(e) = &engine {
                 let (mut overrun, mut backlog) = (false, 0f32);
-                for v in share.viewers.lock().unwrap().iter() {
+                let viewers = share.viewers.lock().unwrap();
+                let only_relays = viewers.iter().all(|v| v.path == Path::WebRelay);
+                for v in viewers.iter().filter(|v| only_relays || v.path != Path::WebRelay) {
                     overrun |= v.overruns.swap(0, Relaxed) > 0;
                     backlog = backlog.max(1.0 - v.video.capacity() as f32 / v.video.max_capacity() as f32);
                 }
+                drop(viewers);
                 e.ctl.bitrate.store(rate.update(overrun, backlog), Relaxed);
                 (share.repaint)();
             }

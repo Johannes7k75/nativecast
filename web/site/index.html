@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>nativecast</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<main id="home" hidden>
+  <form id="join">
+    <h1>nativecast</h1>
+    <p>Füge den Code ein, den du bekommen hast.</p>
+    <label for="code">Code oder Link</label>
+    <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    <label for="name">Dein Name</label>
+    <input id="name" maxlength="30" autocomplete="nickname" placeholder="Sieht nur, wer streamt">
+    <p id="join-error" role="alert"></p>
+    <button class="primary">Zuschauen</button>
+  </form>
+</main>
+<main id="watch" hidden>
+  <canvas id="picture" aria-label="Übertragenes Bild"></canvas>
+  <div id="message" role="status">
+    <div class="spinner" id="spinner"></div>
+    <p id="text"></p>
+    <p id="hint"></p>
+    <button class="primary" id="retry" hidden>Erneut versuchen</button>
+  </div>
+  <p id="notice" role="status" hidden>Zum Streamer gibt es keinen direkten Weg. Das Bild kommt über ein langsames Relay und kann stehen bleiben. In einem anderen Netz oder mit der nativecast-App klappt es meist besser. <button id="dismiss">Verstanden</button></p>
+  <button class="primary" id="unmute" hidden>Ton einschalten</button>
+  <div id="bar">
+    <strong id="host"></strong>
+    <span id="path"></span>
+    <span id="stats"></span>
+    <label id="sound">Ton <input id="volume" type="range" min="0" max="100" value="100"></label>
+    <button id="fullscreen">Vollbild</button>
+  </div>
+</main>
+<noscript>Zum Zuschauen wird JavaScript benötigt.</noscript>
+</body>
+</html>

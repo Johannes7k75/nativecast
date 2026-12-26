@@ -1,0 +1,30 @@
+[package]
+name = "nativecast-web"
+version = "0.1.0"
+edition = "2024"
+description = "Watches nativecast streams in a web browser"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring"] }
+js-sys = "0.3"
+# Has to match the installed wasm-bindgen program.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3.107", features = ["console"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+# Not part of the desktop program.
+[workspace]

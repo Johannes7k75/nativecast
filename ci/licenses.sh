@@ -7,6 +7,7 @@ registry=$(echo "${CARGO_HOME:-$HOME/.cargo}"/registry/src/index.crates.io-*)
 mkdir -p dist
 declare -A file users
 missing=
+cargo fetch --locked --manifest-path web/client/Cargo.toml
 
 while IFS='|' read -r crate spdx; do
   dir=$registry/${crate/ v/-}
@@ -22,9 +23,12 @@ while IFS='|' read -r crate spdx; do
     ! -name '*.rs' -print0)
   [ -n "$found" ] || missing+="  $crate ($spdx)"$'\n'
 done < <(
-  for target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu; do
-    cargo tree --locked -e normal --target "$target" --prefix none --no-dedupe -f '{p}|{l}'
-  done | sed 's/ (proc-macro)//' | grep -v '^nativecast ' | sort -u
+  {
+    for target in x86_64-pc-windows-msvc x86_64-unknown-linux-gnu; do
+      cargo tree --locked -e normal --target "$target" --prefix none --no-dedupe -f '{p}|{l}'
+    done
+    cargo tree --locked -e normal --manifest-path web/client/Cargo.toml --target wasm32-unknown-unknown --prefix none --no-dedupe -f '{p}|{l}'
+  } | sed 's/ (proc-macro)//' | grep -vE '^nativecast(-web)? ' | sort -u
 )
 
 {

@@ -1,0 +1,500 @@
+//! Viewers in a web browser.
+//!
+//! Browsers cannot send plain UDP, so their iroh connection always runs through
+//! a relay. It only carries the handshake: both sides use it to agree on a direct
+//! WebRTC connection, and video and sound then take that one. Only if no direct
+//! path exists does the relay carry them, too.
+//!
+//! After the usual hello and welcome, both directions of the control stream are
+//! sequences of messages: kind, length (u32) and content.
+
+use crate::{
+    media::{AudioPacket, VideoPacket},
+    proto,
+    share::{Path, Share, Viewer},
+};
+use anyhow::{Context, Result, bail, ensure};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::{Duration, Instant},
+};
+use str0m::{
+    Candidate, Event, IceConnectionState, Input, Output, Rtc,
+    change::SdpOffer,
+    channel::ChannelId,
+    net::{Protocol, Receive},
+};
+use tokio::{
+    net::UdpSocket,
+    sync::mpsc,
+    time::{sleep, sleep_until, timeout, timeout_at},
+};
+
+pub const ALPN: &[u8] = b"nativecast-web/1";
+
+// Messages from the browser.
+const OFFER: u8 = b'O';
+const CANDIDATE: u8 = b'C';
+const USE_RELAY: u8 = b'R';
+const ROUND_TRIP: u8 = b'T';
+// Messages to the browser.
+const ANSWER: u8 = b'A';
+const NO_DIRECT: u8 = b'N';
+
+const MAX_MESSAGE: usize = 64 << 10;
+
+/// They only tell us our own public address. The page uses the same ones.
+const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
+
+/// Unacknowledged data. More allows a higher bitrate over long distances, but
+/// also makes congestion noticeable later.
+const SEND_BUFFER: usize = 1 << 20;
+/// All browsers accept messages of this size.
+const CHUNK: usize = 32 << 10;
+
+type Message = (u8, Vec<u8>);
+
+/// Address that opens a stream in the browser, for a page made by `web/build.sh`.
+pub fn link(page: &str, code: &proto::ShareCode) -> Option<String> {
+    let page = page.trim().trim_end_matches('/');
+    if page.is_empty() {
+        return None;
+    }
+    let scheme = if page.contains("://") { "" } else { "https://" };
+    Some(format!("{scheme}{page}/t/{code}"))
+}
+
+/// Serves one authenticated browser until it disconnects.
+pub async fn serve(share: Arc<Share>, conn: Connection, name: String, mut send: SendStream, recv: RecvStream) {
+    let (tx, mut messages) = mpsc::channel(32);
+    let direct = async {
+        let peer = tokio::select! {
+            peer = negotiate(&mut send, &mut messages) => peer?,
+            _ = conn.closed() => return Ok(()),
+        };
+        match peer {
+            Some(peer) => {
+                let (viewer, video, audio) = share.join(&conn, name, Path::WebDirect);
+                let result = tokio::select! {
+                    r = peer.run(&share, &viewer, video, audio, &mut messages) => r,
+                    _ = conn.closed() => Ok(()),
+                };
+                share.leave(&viewer);
+                result
+            }
+            None => {
+                let control = async {
+                    while let Some((kind, _)) = messages.recv().await {
+                        if kind == proto::CTRL_KEYFRAME {
+                            share.request_key();
+                        }
+                    }
+                };
+                share.serve_streams(&conn, name, Path::WebRelay, control).await;
+                Ok(())
+            }
+        }
+    };
+    tokio::select! {
+        r = direct => if let Err(e) = r { eprintln!("Web-Zuschauer: {e:#}") },
+        _ = read_messages(recv, tx) => {}
+    }
+    conn.close(0u32.into(), b"");
+}
+
+async fn read_messages(mut recv: RecvStream, out: mpsc::Sender<Message>) -> Result<()> {
+    loop {
+        let mut head = [0u8; 5];
+        recv.read_exact(&mut head).await?;
+        let len = u32::from_le_bytes(head[1..].try_into().unwrap()) as usize;
+        ensure!(len <= MAX_MESSAGE, "Nachricht zu groß");
+        let mut body = vec![0; len];
+        recv.read_exact(&mut body).await?;
+        out.send((head[0], body)).await?;
+    }
+}
+
+async fn write_message(send: &mut SendStream, kind: u8, body: &[u8]) -> Result<()> {
+    let mut m = vec![kind];
+    m.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    m.extend_from_slice(body);
+    send.write_all(&m).await?;
+    Ok(())
+}
+
+/// Establishes a direct connection, or returns `None` if the browser gave up on it.
+async fn negotiate(send: &mut SendStream, messages: &mut mpsc::Receiver<Message>) -> Result<Option<Peer>> {
+    let mut peer: Option<Peer> = None;
+    loop {
+        let message = match &mut peer {
+            Some(p) => tokio::select! {
+                m = messages.recv() => m,
+                r = p.connect() => {
+                    // The browser notices a failure as well and asks for the relay.
+                    match r {
+                        Ok(()) => return Ok(peer),
+                        Err(e) => eprintln!("Web-Zuschauer, direkte Verbindung: {e:#}"),
+                    }
+                    peer = None;
+                    continue;
+                }
+            },
+            None => messages.recv().await,
+        };
+        let Some((kind, body)) = message else { bail!("Verbindung getrennt") };
+        let text = String::from_utf8_lossy(&body);
+        match (kind, &mut peer) {
+            (USE_RELAY, _) => return Ok(None),
+            (OFFER, None) => match Peer::new(&text).await {
+                Ok((p, answer)) => {
+                    write_message(send, ANSWER, answer.as_bytes()).await?;
+                    peer = Some(p);
+                }
+                Err(e) => {
+                    eprintln!("Web-Zuschauer, direkte Verbindung: {e:#}");
+                    write_message(send, NO_DIRECT, b"").await?;
+                }
+            },
+            // Browsers hide local addresses behind names that only they know.
+            // Those connections still work, because the browser calls first.
+            (CANDIDATE, Some(p)) => {
+                if let Ok(c) = Candidate::from_sdp_string(&text) {
+                    p.rtc.add_remote_candidate(c);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Datagram {
+    data: Vec<u8>,
+    source: SocketAddr,
+    destination: SocketAddr,
+}
+
+struct Socket {
+    addr: SocketAddr,
+    udp: Arc<UdpSocket>,
+}
+
+/// The host's end of a WebRTC connection with one data channel for each of
+/// video and sound.
+struct Peer {
+    rtc: Rtc,
+    sockets: Vec<Socket>,
+    incoming: mpsc::Receiver<Datagram>,
+    /// Ends the tasks that read from the sockets.
+    _readers: tokio::task::JoinSet<()>,
+    video: Option<ChannelId>,
+    audio: Option<ChannelId>,
+}
+
+impl Peer {
+    async fn new(offer: &str) -> Result<(Self, String)> {
+        let offer = SdpOffer::from_sdp_string(offer).context("Angebot unlesbar")?;
+        let mut rtc = Rtc::builder().set_sctp_max_buffered_amount(SEND_BUFFER).build(Instant::now());
+        let sockets = local_sockets().await;
+        ensure!(!sockets.is_empty(), "keine Netzwerkadresse");
+        for s in &sockets {
+            rtc.add_local_candidate(Candidate::host(s.addr, "udp")?);
+        }
+        for (public, base) in public_addresses(&sockets).await {
+            rtc.add_local_candidate(Candidate::server_reflexive(public, base, "udp")?);
+        }
+        let answer = rtc.sdp_api().accept_offer(offer)?.to_sdp_string();
+
+        let (tx, incoming) = mpsc::channel(256);
+        let mut readers = tokio::task::JoinSet::new();
+        for s in &sockets {
+            let (udp, destination, tx) = (s.udp.clone(), s.addr, tx.clone());
+            readers.spawn(async move {
+                let mut buf = [0; 2048];
+                loop {
+                    // Windows reports unreachable peers as errors here.
+                    let Ok((n, source)) = udp.recv_from(&mut buf).await else {
+                        sleep(Duration::from_millis(5)).await;
+                        continue;
+                    };
+                    if tx.send(Datagram { data: buf[..n].to_vec(), source, destination }).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok((Self { rtc, sockets, incoming, _readers: readers, video: None, audio: None }, answer))
+    }
+
+    /// Sends what is due and returns when to call again.
+    async fn poll(&mut self) -> Result<Instant> {
+        loop {
+            ensure!(self.rtc.is_alive(), "Verbindung beendet");
+            match self.rtc.poll_output()? {
+                Output::Timeout(t) => return Ok(t),
+                Output::Transmit(t) => {
+                    if let Some(s) = self.sockets.iter().find(|s| s.addr == t.source) {
+                        let _ = s.udp.send_to(&t.contents, t.destination).await;
+                    }
+                }
+                Output::Event(Event::ChannelOpen(id, label)) => match label.as_str() {
+                    "video" => self.video = Some(id),
+                    "audio" => self.audio = Some(id),
+                    _ => {}
+                },
+                Output::Event(Event::ChannelClose(_)) => bail!("Verbindung beendet"),
+                Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => {
+                    bail!("Verbindung verloren")
+                }
+                Output::Event(_) => {}
+            }
+        }
+    }
+
+    fn receive(&mut self, d: Datagram) -> Result<()> {
+        let Ok(contents) = d.data.as_slice().try_into() else { return Ok(()) };
+        let receive = Receive { proto: Protocol::Udp, source: d.source, destination: d.destination, contents };
+        self.rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+        Ok(())
+    }
+
+    /// Waits for network data or the given time. Can be cancelled at any time.
+    async fn step(&mut self, due: Instant) -> Result<()> {
+        tokio::select! {
+            d = self.incoming.recv() => self.receive(d.context("Netzwerk beendet")?),
+            _ = sleep_until(due.into()) => Ok(self.rtc.handle_input(Input::Timeout(Instant::now()))?),
+        }
+    }
+
+    async fn connect(&mut self) -> Result<()> {
+        while self.video.is_none() || self.audio.is_none() {
+            let due = self.poll().await?;
+            self.step(due).await?;
+        }
+        Ok(())
+    }
+
+    async fn run(
+        mut self,
+        share: &Share,
+        viewer: &Viewer,
+        mut video: mpsc::Receiver<(VideoPacket, bool)>,
+        mut audio: mpsc::Receiver<AudioPacket>,
+        messages: &mut mpsc::Receiver<Message>,
+    ) -> Result<()> {
+        let (video_channel, audio_channel) = (self.video.context("Kanal fehlt")?, self.audio.context("Kanal fehlt")?);
+        let mut video_out = Outgoing::default();
+        let mut audio_out = Outgoing::default();
+        // After an overflow everything up to the next epoch is discarded.
+        let mut discarding = false;
+        loop {
+            let sent =
+                audio_out.write(&mut self.rtc, audio_channel)? | video_out.write(&mut self.rtc, video_channel)?;
+            let due = self.poll().await?;
+            if sent {
+                // Sending may have made room for more.
+                self.rtc.handle_input(Input::Timeout(Instant::now()))?;
+            }
+            tokio::select! {
+                r = self.step(due) => r?,
+                p = audio.recv(), if audio_out.is_empty() => {
+                    let p = p.context("Stream beendet")?;
+                    audio_out.set(p.pts_us, true, p.data);
+                }
+                p = video.recv(), if video_out.is_empty() => {
+                    let (p, new_epoch) = p.context("Stream beendet")?;
+                    discarding &= !new_epoch;
+                    if !discarding {
+                        video_out.set(p.pts_us, p.key, p.data);
+                    }
+                }
+                _ = viewer.abort_epoch.notified() => {
+                    video_out = Outgoing::default();
+                    discarding = true;
+                }
+                m = messages.recv() => match m.context("Verbindung getrennt")? {
+                    (proto::CTRL_KEYFRAME, _) => share.request_key(),
+                    (ROUND_TRIP, body) => {
+                        let ms = String::from_utf8_lossy(&body).parse().unwrap_or(0);
+                        viewer.direct_rtt.store(ms, Relaxed);
+                    }
+                    // It gave up just before the connection was ready. It will call again.
+                    (USE_RELAY, _) => bail!("zu spät verbunden"),
+                    _ => {}
+                },
+            }
+        }
+    }
+}
+
+/// One media packet on its way into a data channel, cut into messages. The first
+/// byte of each message tells whether a new packet starts there.
+#[derive(Default)]
+struct Outgoing {
+    head: Option<[u8; 13]>,
+    data: bytes::Bytes,
+}
+
+impl Outgoing {
+    fn set(&mut self, pts_us: u64, key: bool, data: bytes::Bytes) {
+        self.head = Some(proto::media_header(pts_us, key, data.len()));
+        self.data = data;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_none() && self.data.is_empty()
+    }
+
+    /// Hands over as much as fits. Returns whether that was anything.
+    fn write(&mut self, rtc: &mut Rtc, channel: ChannelId) -> Result<bool> {
+        let mut any = false;
+        while !self.is_empty() {
+            let mut channel = rtc.channel(channel).context("Kanal geschlossen")?;
+            let mut m = vec![self.head.is_some() as u8];
+            m.extend(self.head.iter().flatten());
+            let n = self.data.len().min(CHUNK - m.len());
+            m.extend_from_slice(&self.data[..n]);
+            if !channel.write(true, &m)? {
+                break;
+            }
+            any = true;
+            self.head = None;
+            let _ = self.data.split_to(n);
+        }
+        Ok(any)
+    }
+}
+
+/// One socket for each address of this computer.
+async fn local_sockets() -> Vec<Socket> {
+    let mut sockets = Vec::new();
+    let link_local = |ip: IpAddr| matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
+    for ip in if_addrs::get_if_addrs().unwrap_or_default().iter().map(|i| i.ip()) {
+        if ip.is_loopback() || link_local(ip) {
+            continue;
+        }
+        // Fails for addresses that are not usable right now.
+        if let Ok(udp) = UdpSocket::bind((ip, 0)).await
+            && let Ok(addr) = udp.local_addr()
+        {
+            sockets.push(Socket { addr, udp: Arc::new(udp) });
+        }
+    }
+    sockets
+}
+
+/// Asks how the sockets appear on the internet: (public address, own address).
+async fn public_addresses(sockets: &[Socket]) -> Vec<(SocketAddr, SocketAddr)> {
+    let lookup = |name| timeout(Duration::from_millis(800), tokio::net::lookup_host(name));
+    let (a, b) = tokio::join!(lookup(STUN_SERVERS[0]), lookup(STUN_SERVERS[1]));
+    let servers: Vec<SocketAddr> = [a, b].into_iter().flatten().flatten().flatten().collect();
+    let mut queries = tokio::task::JoinSet::new();
+    for s in sockets {
+        let (udp, own) = (s.udp.clone(), s.addr);
+        let servers: Vec<_> = servers.iter().copied().filter(|a| a.is_ipv4() == own.is_ipv4()).collect();
+        queries.spawn(async move { Some((stun_query(&udp, &servers).await?, own)) });
+    }
+    let mut found = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while let Ok(Some(result)) = timeout_at(deadline, queries.join_next()).await {
+        if let Ok(Some((public, own))) = result {
+            // Virtual networks never answer, so do not wait for all.
+            deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(150));
+            if public != own {
+                found.push((public, own));
+            }
+        }
+    }
+    // The sockets are read by somebody else from now on.
+    queries.shutdown().await;
+    found
+}
+
+async fn stun_query(udp: &UdpSocket, servers: &[SocketAddr]) -> Option<SocketAddr> {
+    let mut id = [0; 12];
+    id.copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..12]);
+    let mut buf = [0; 512];
+    for _ in 0..3 {
+        for server in servers {
+            let _ = udp.send_to(&stun_request(&id), server).await;
+        }
+        let answer = async {
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.ok()?;
+                if let Some(addr) = stun_answer(&buf[..n], &id).filter(|_| servers.contains(&from)) {
+                    return Some(addr);
+                }
+            }
+        };
+        if let Ok(Some(addr)) = timeout(Duration::from_millis(300), answer).await {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+
+fn stun_request(id: &[u8; 12]) -> Vec<u8> {
+    [&[0, 1, 0, 0][..], &STUN_COOKIE, id].concat()
+}
+
+/// Reads the address from a STUN response (RFC 8489, XOR-MAPPED-ADDRESS).
+fn stun_answer(m: &[u8], id: &[u8; 12]) -> Option<SocketAddr> {
+    if m.get(..2)? != [1, 1] || m.get(4..8)? != STUN_COOKIE || m.get(8..20)? != id {
+        return None;
+    }
+    let mask = &m[4..20];
+    let mut rest = m.get(20..)?;
+    loop {
+        let len = u16::from_be_bytes(rest.get(2..4)?.try_into().ok()?) as usize;
+        let value = rest.get(4..4 + len)?;
+        if rest[..2] == [0, 0x20] {
+            let port = u16::from_be_bytes(value.get(2..4)?.try_into().ok()?) ^ 0x2112;
+            let ip: Vec<u8> = value.get(4..)?.iter().zip(mask).map(|(a, b)| a ^ b).collect();
+            return match value[1] {
+                1 => Some((<[u8; 4]>::try_from(ip).ok()?, port).into()),
+                2 => Some((<[u8; 16]>::try_from(ip).ok()?, port).into()),
+                _ => None,
+            };
+        }
+        rest = rest.get(4 + len.next_multiple_of(4)..)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_accept_sloppy_addresses() {
+        let code = proto::ShareCode { id: iroh::SecretKey::from_bytes(&[7; 32]).public(), token: [1; 16] };
+        let expected = Some(format!("https://cast.example.com/t/{code}"));
+        assert_eq!(link(" cast.example.com/ ", &code), expected);
+        assert_eq!(link("https://cast.example.com", &code), expected);
+        assert_eq!(link("  ", &code), None);
+    }
+
+    #[test]
+    fn stun_answers_are_understood() {
+        // Test vectors from RFC 5769, shortened to the address.
+        let id = [0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae];
+        let head = |len: u8| [&[1, 1, 0, len][..], &STUN_COOKIE, &id].concat();
+        // An unknown attribute with padding comes first.
+        let v4 = [
+            &head(20)[..],
+            &[0x80, 0x22, 0, 3, 1, 2, 3, 0],
+            &[0, 0x20, 0, 8, 0, 1, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43],
+        ];
+        assert_eq!(stun_answer(&v4.concat(), &id), Some("192.0.2.1:32853".parse().unwrap()));
+        let v6 = [
+            0, 0x20, 0, 20, 0, 2, 0xa1, 0x47, 0x01, 0x13, 0xa9, 0xfa, 0xa5, 0xd3, 0xf1, 0x79, 0xbc, 0x25, 0xf4, 0xb5,
+            0xbe, 0xd2, 0xb9, 0xd9,
+        ];
+        let v6 = [&head(24)[..], &v6].concat();
+        assert_eq!(stun_answer(&v6, &id), Some("[2001:db8:1234:5678:11:2233:4455:6677]:32853".parse().unwrap()));
+        assert_eq!(stun_answer(&v6, &[0; 12]), None);
+        assert!((0..v6.len()).all(|n| stun_answer(&v6[..n], &id).is_none()));
+    }
+}

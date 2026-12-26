@@ -4,6 +4,7 @@ use crate::{
     config::Config,
     proto::{self, ALPN, ShareCode, Token},
     share::Share,
+    web,
 };
 use anyhow::{Context, Result};
 use iroh::{
@@ -57,7 +58,7 @@ impl Node {
             .build();
         let ep = Endpoint::builder(presets::N0)
             .secret_key(secret)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), web::ALPN.to_vec()])
             .transport_config(transport)
             .bind()
             .await
@@ -111,7 +112,11 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming) -> Result<()> {
     };
     let own_name = node.name.lock().unwrap().clone();
     proto::write_welcome(&mut send, &own_name).await?;
-    share.serve(conn, name, recv).await;
+    if conn.alpn() == web::ALPN {
+        web::serve(share, conn, name, send, recv).await;
+    } else {
+        share.serve(conn, name, recv).await;
+    }
     Ok(())
 }
 
