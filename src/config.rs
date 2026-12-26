@@ -28,6 +28,12 @@ impl Config {
         Self { path, values: parse(&text) }
     }
 
+    /// Settings that are never written to disk.
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self { path: None, values: BTreeMap::new() }
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)
     }

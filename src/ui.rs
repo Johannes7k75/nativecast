@@ -89,26 +89,28 @@ impl App {
             s.spacing.button_padding = Vec2::new(12.0, 6.0);
             s.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
         });
-        let rt = crate::runtime();
-        let name = cfg.get("name").map(str::to_owned).unwrap_or_else(crate::default_name);
         let (secret, token) = net::load_identity(&mut cfg);
-        let node: SharedNode = Default::default();
-        {
-            let (node, ctx, name) = (node.clone(), cc.egui_ctx.clone(), name.clone());
-            rt.spawn(async move {
-                let result = Node::start(secret, token, name).await.map_err(|e| format!("{e:#}"));
-                *node.lock().unwrap() = Some(result);
-                ctx.request_repaint();
-            });
-        }
+        let mut app = Self::offline(cfg, autostart);
+        app.sources = platform::list_sources();
+        app.audio_apps = platform::list_audio_apps();
+        let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
+        app.rt.spawn(async move {
+            let result = Node::start(secret, token, name).await.map_err(|e| format!("{e:#}"));
+            *node.lock().unwrap() = Some(result);
+            ctx.request_repaint();
+        });
+        app
+    }
+
+    fn offline(cfg: Config, autostart: Option<ShareCode>) -> Self {
         Self {
-            rt,
-            node,
+            rt: crate::runtime(),
+            node: Default::default(),
             autostart,
-            name,
-            sources: platform::list_sources(),
+            name: cfg.get("name").map(str::to_owned).unwrap_or_else(crate::default_name),
+            sources: Vec::new(),
             source: 0,
-            audio_apps: platform::list_audio_apps(),
+            audio_apps: Vec::new(),
             audio: AudioSource::System,
             fps: cfg.get_num("fps").unwrap_or(60),
             mbit: cfg.get_num("mbit").unwrap_or(15).clamp(3, 60),
@@ -571,4 +573,99 @@ fn audio_label(a: &AudioSource) -> String {
 
 fn shorten(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_owned() } else { s.chars().take(max - 1).chain(['…']).collect() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, RawInput, pos2};
+
+    const SIZE: Vec2 = Vec2::new(1000.0, 600.0);
+
+    struct Harness {
+        app: App,
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new(tiles: u8) -> Self {
+            let mut app = App::offline(Config::in_memory(), None);
+            for i in 0..tiles {
+                let code = ShareCode { id: iroh::SecretKey::from_bytes(&[i + 1; 32]).public(), token: [i; 16] };
+                app.tiles.push(Tile {
+                    watch: Watch::new(code, || {}),
+                    renderer: Default::default(),
+                    remembered: false,
+                });
+            }
+            let mut h = Self { app, ctx: egui::Context::default(), time: 0.0 };
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, SIZE));
+            let input = RawInput { screen_rect, time: Some(self.time), events, ..Default::default() };
+            let mut frame = eframe::Frame::_new_kittest();
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let modifiers = Default::default();
+                self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }]);
+            }
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn menu_button_opens_the_side_panel_and_closes_it_again() {
+        let mut h = Harness::new(1);
+        h.click(pos2(30.0, SIZE.y - 22.0));
+        assert!(h.app.menu);
+        // The bar has moved to the right of the 420 pt wide panel.
+        h.click(pos2(460.0, SIZE.y - 22.0));
+        assert!(!h.app.menu);
+    }
+
+    #[test]
+    fn disconnect_button_closes_the_stream() {
+        let mut h = Harness::new(1);
+        h.click(pos2(SIZE.x - 40.0, SIZE.y - 22.0));
+        assert!(h.app.tiles.is_empty());
+        h.frame(vec![]);
+    }
+
+    #[test]
+    fn double_click_toggles_fullscreen_and_escape_leaves_it() {
+        let mut h = Harness::new(1);
+        h.click(pos2(500.0, 200.0));
+        h.click(pos2(500.0, 200.0));
+        assert!(h.app.fullscreen);
+        let key = Key::Escape;
+        h.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(!h.app.fullscreen);
+    }
+
+    #[test]
+    fn click_zooms_one_of_several_streams() {
+        let mut h = Harness::new(2);
+        h.click(pos2(750.0, 200.0));
+        assert_eq!(h.app.zoomed, Some(1));
+        h.time += 1.0;
+        h.click(pos2(750.0, 200.0));
+        assert_eq!(h.app.zoomed, None);
+    }
 }
