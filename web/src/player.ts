@@ -1,22 +1,34 @@
 // Decodes and presents video and sound. Times are in µs like the host's
 // timestamps; `clock` maps those to our own time.
 
+import type { Clock } from "../client/pkg/nativecast_web.js";
+import type { Packet } from "./connection.ts";
+
 const DECODE_LEAD = 40_000;
 const MAX_QUEUED = 30;
 
 export const now = () => performance.now() * 1000;
 
 export class VideoPlayer {
-  constructor(canvas, clock, requestKey) {
-    this.canvas = canvas;
-    this.context = canvas.getContext("2d", { alpha: false, desynchronized: true });
-    this.clock = clock;
-    this.requestKey = requestKey;
-    this.packets = [];
-    this.frames = [];
-    this.needKey = true;
-    this.shown = 0;
-    this.closed = false;
+  /** Pictures since this was last set to 0. */
+  shown = 0;
+  codec: string | null = null;
+  error: string | null = null;
+  private readonly context: CanvasRenderingContext2D;
+  private readonly timer: number;
+  private readonly packets: Packet[] = [];
+  private readonly frames: VideoFrame[] = [];
+  private decoder: VideoDecoder | null = null;
+  private needKey = true;
+  private asked = 0;
+  private closed = false;
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly clock: Clock,
+    private readonly requestKey: () => void,
+  ) {
+    this.context = canvas.getContext("2d", { alpha: false, desynchronized: true })!;
     this.timer = setInterval(() => this.decodeDue(), 8);
     const draw = () => {
       if (this.closed) return;
@@ -27,28 +39,29 @@ export class VideoPlayer {
     requestAnimationFrame(draw);
   }
 
-  push(packet) {
+  push(packet: Packet): void {
     // Nobody sees the picture in a hidden tab, and nothing would present it.
     if (document.hidden) return this.restart(false);
     this.packets.push(packet);
   }
 
   /** Continues with the next keyframe. */
-  restart(ask = true) {
+  restart(ask = true): void {
     this.packets.length = 0;
     this.needKey = true;
     if (ask) this.requestKey();
   }
 
-  decodeDue() {
-    while (this.packets.length) {
-      const due = this.clock.due(this.packets[0].pts);
+  private decodeDue(): void {
+    for (let packet; (packet = this.packets[0]); ) {
+      const due = this.clock.due(packet.pts);
       if (due === undefined || due > now() + DECODE_LEAD) return;
-      this.decode(this.packets.shift());
+      this.packets.shift();
+      this.decode(packet);
     }
   }
 
-  decode(packet) {
+  private decode(packet: Packet): void {
     if (this.needKey) {
       if (!packet.key) return this.askAgain();
       const codec = codecOf(packet.data);
@@ -60,36 +73,40 @@ export class VideoPlayer {
       const codec = codecOf(packet.data);
       if (codec && codec !== this.codec) this.configure(codec);
     }
+    if (!this.decoder) return this.restart();
     if (this.decoder.decodeQueueSize > MAX_QUEUED) return this.restart();
     try {
       const type = packet.key ? "key" : "delta";
       this.decoder.decode(new EncodedVideoChunk({ type, timestamp: packet.pts, data: packet.data }));
     } catch (e) {
-      this.fail(e);
+      this.fail(e as Error);
     }
   }
 
-  askAgain() {
-    if (now() - (this.asked ?? 0) < 1e6) return;
+  private askAgain(): void {
+    if (this.asked && now() - this.asked < 1e6) return;
     this.asked = now();
     this.requestKey();
   }
 
-  configure(codec) {
+  private configure(codec: string): void {
     this.codec = codec;
-    if (this.decoder?.state !== "configured") {
-      const decoder = new VideoDecoder({
-        output: (frame) => this.frames.push(frame),
-        error: (e) => decoder === this.decoder && this.fail(e),
-      });
-      this.decoder = decoder;
+    let decoder = this.decoder;
+    if (decoder?.state === "configured") {
+      decoder.reset();
     } else {
-      this.decoder.reset();
+      const created = new VideoDecoder({
+        output: (frame) => void this.frames.push(frame),
+        error: (e) => {
+          if (created === this.decoder) this.fail(e);
+        },
+      });
+      this.decoder = decoder = created;
     }
-    this.decoder.configure({ codec, optimizeForLatency: true });
+    decoder.configure({ codec, optimizeForLatency: true });
   }
 
-  fail(e) {
+  private fail(e: Error): void {
     console.warn("Video:", e.message);
     this.error = e.message;
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
@@ -97,14 +114,15 @@ export class VideoPlayer {
     this.restart();
   }
 
-  present() {
-    let current = null;
-    while (this.frames.length && (this.clock.due(this.frames[0].timestamp) ?? 0) <= now()) {
+  private present(): void {
+    let current: VideoFrame | null = null;
+    for (let next; (next = this.frames[0]) && (this.clock.due(next.timestamp) ?? 0) <= now(); ) {
       current?.close();
-      current = this.frames.shift();
+      current = next;
+      this.frames.shift();
     }
     // Decoders stop when too many of their pictures are kept.
-    while (this.frames.length > 8) this.frames.shift().close();
+    while (this.frames.length > 8) this.frames.shift()?.close();
     if (!current) return;
     const { displayWidth: width, displayHeight: height } = current;
     if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -117,7 +135,7 @@ export class VideoPlayer {
     this.error = null;
   }
 
-  close() {
+  close(): void {
     this.closed = true;
     clearInterval(this.timer);
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
@@ -127,10 +145,10 @@ export class VideoPlayer {
 }
 
 /** Codec string from the parameter set (NAL type 7) in front of a keyframe. */
-export function codecOf(data) {
+function codecOf(data: Uint8Array): string | null {
   for (let i = 0; i + 6 < Math.min(data.length, 256); i++) {
-    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 31) === 7) {
-      return "avc1." + [4, 5, 6].map((n) => data[i + n].toString(16).padStart(2, "0")).join("");
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3]! & 31) === 7) {
+      return "avc1." + Array.from(data.subarray(i + 4, i + 7), (n) => n.toString(16).padStart(2, "0")).join("");
     }
   }
   return null;
@@ -138,48 +156,55 @@ export function codecOf(data) {
 
 /** One for the whole page, because browsers want a click before the first sound. */
 export class Speaker {
+  readonly context = new AudioContext({ latencyHint: "interactive", sampleRate: 48_000 });
+  readonly volume = this.context.createGain();
+
   constructor() {
-    this.context = new AudioContext({ latencyHint: "interactive", sampleRate: 48_000 });
-    this.volume = this.context.createGain();
     this.volume.connect(this.context.destination);
   }
 
-  get blocked() {
+  get blocked(): boolean {
     return this.context.state !== "running";
   }
 }
 
 export class AudioPlayer {
-  constructor(speaker, clock) {
-    this.speaker = speaker;
-    this.clock = clock;
-    this.next = 0;
-    this.drift = 0;
-    this.packets = 0;
-    this.peak = 0;
-    this.supported = "AudioDecoder" in window;
-    if (this.supported) this.configure();
+  /** When the next piece of sound starts, or 0. */
+  next = 0;
+  /** How far sound and picture are apart, in seconds. */
+  drift = 0;
+  packets = 0;
+  peak = 0;
+  private decoder: AudioDecoder | null = null;
+  private supported = "AudioDecoder" in window;
+
+  constructor(
+    private readonly speaker: Speaker,
+    private readonly clock: Clock,
+  ) {
+    if (this.supported) this.decoder = this.configure();
   }
 
-  configure() {
-    this.decoder = new AudioDecoder({
+  private configure(): AudioDecoder {
+    const decoder = new AudioDecoder({
       output: (data) => this.play(data),
       error: (e) => {
         console.warn("Ton:", e.message);
         this.decoder = null;
       },
     });
-    this.decoder.configure({ codec: "opus", sampleRate: 48_000, numberOfChannels: 2 });
+    decoder.configure({ codec: "opus", sampleRate: 48_000, numberOfChannels: 2 });
+    return decoder;
   }
 
-  push(packet) {
+  push(packet: Packet): void {
     this.packets++;
     if (!this.supported) return;
-    if (!this.decoder) this.configure();
+    this.decoder ??= this.configure();
     this.decoder.decode(new EncodedAudioChunk({ type: "key", timestamp: packet.pts, data: packet.data }));
   }
 
-  play(data) {
+  private play(data: AudioData): void {
     const { context, volume } = this.speaker;
     const { numberOfFrames: frames, numberOfChannels: channels, sampleRate, timestamp } = data;
     const buffer = context.createBuffer(channels, frames, sampleRate);
@@ -209,7 +234,7 @@ export class AudioPlayer {
     this.next += buffer.duration / rate;
   }
 
-  close() {
+  close(): void {
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
     this.supported = false;

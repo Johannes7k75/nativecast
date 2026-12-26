@@ -1,8 +1,24 @@
-import init, { Client, Clock, isValidCode } from "/wasm/nativecast_web.js";
-import { Connection } from "/connection.js";
-import { AudioPlayer, Speaker, VideoPlayer, now } from "/player.js";
+import init, { Client, Clock, type Session, isValidCode } from "../client/pkg/nativecast_web.js";
+import { Connection, type Path } from "./connection.ts";
+import { AudioPlayer, Speaker, VideoPlayer, now } from "./player.ts";
 
-const $ = (id) => document.getElementById(id);
+/** The elements of index.html that are more than plain ones. */
+interface Elements {
+  join: HTMLFormElement;
+  code: HTMLInputElement;
+  name: HTMLInputElement;
+  volume: HTMLInputElement;
+  picture: HTMLCanvasElement;
+}
+
+function $<K extends keyof Elements>(id: K): Elements[K];
+function $(id: string): HTMLElement;
+function $(id: string): HTMLElement {
+  const element = document.getElementById(id);
+  if (!element) throw new Error(`#${id} fehlt in index.html`);
+  return element;
+}
+
 const RETRY = 3000;
 const OWN_RELAY_TIMEOUT = 4000;
 
@@ -17,19 +33,33 @@ const REASONS = {
   network: ["Keine Verbindung zum Netzwerk", "Ich versuche es weiter."],
   unsupported: ["Dieser Browser kann den Stream nicht abspielen", "Nimm eine aktuelle Version von Chrome, Edge, Firefox oder Safari."],
   insecure: ["Diese Seite braucht HTTPS", "Ohne verschlüsselte Verbindung sperrt der Browser das Abspielen von Video."],
-};
+} satisfies Record<string, [text: string, hint: string]>;
+type Reason = keyof typeof REASONS;
+
+declare global {
+  interface Window {
+    /** For looking into problems from the browser's console. */
+    nativecast?: Record<string, unknown>;
+  }
+}
+
 const NOTICES = {
   blocked: "Dein Browser oder ein VPN sperrt direkte Verbindungen (WebRTC). Der Stream nimmt deshalb einen Umweg. ",
   relay: "Das Bild kommt über ein langsames öffentliches Relay und ist deshalb unscharf. In einem anderen Netz oder mit der nativecast-App klappt es meist besser. ",
 };
-const FINAL = ["denied", "invalid", "outdated", "unsupported", "insecure"];
+const PATHS: Record<Path, string> = {
+  direct: "direkt",
+  "own-relay": "über eigenes Relay",
+  relay: "über öffentliches Relay",
+};
+const FINAL: Reason[] = ["denied", "invalid", "outdated", "unsupported", "insecure"];
 
 // Everything after /t/ or #, so the code can also be kept from the server.
-function codeFrom(text) {
+function codeFrom(text: string): string | null {
   return text.match(/nc1[a-z2-7]{20,}/i)?.[0] ?? null;
 }
 
-function load(key) {
+function load(key: string): string | null {
   try {
     return localStorage.getItem(key);
   } catch {
@@ -37,7 +67,7 @@ function load(key) {
   }
 }
 
-function save(key, value) {
+function save(key: string, value: string): void {
   try {
     localStorage.setItem(key, value);
   } catch {
@@ -45,7 +75,7 @@ function save(key, value) {
   }
 }
 
-function say(text, hint = "", { busy = false, retry = false } = {}) {
+function say(text: string | null, hint = "", { busy = false, retry = false } = {}): void {
   $("message").hidden = !text;
   $("text").textContent = text ?? "";
   $("hint").textContent = hint;
@@ -56,7 +86,7 @@ function say(text, hint = "", { busy = false, retry = false } = {}) {
 let viewer = load("name")?.trim() ?? "";
 
 /** Shows the form and calls `next` with the name saved. */
-function showForm(next) {
+function showForm(next: () => void): void {
   $("home").hidden = false;
   $("name").value = viewer;
   $("join").onsubmit = (e) => {
@@ -69,7 +99,7 @@ function showForm(next) {
   };
 }
 
-function showHome() {
+function showHome(): void {
   showForm(() => {
     const code = codeFrom($("code").value);
     if (!code || !isValidCode(code)) {
@@ -82,7 +112,7 @@ function showHome() {
 }
 
 /** Asks somebody who opened a link for the first time. */
-function askName() {
+function askName(): Promise<void> {
   $("intro").textContent = "Wie heißt du? Der Name wird dem Streamer angezeigt.";
   $("code-field").hidden = true;
   return new Promise((resolve) => {
@@ -94,9 +124,9 @@ function askName() {
   });
 }
 
-function setUpControls(speaker) {
-  $("volume").value = load("volume") ?? 100;
-  const apply = () => (speaker.volume.gain.value = ($("volume").value / 100) ** 2);
+function setUpControls(speaker: Speaker): void {
+  $("volume").value = load("volume") ?? "100";
+  const apply = () => (speaker.volume.gain.value = ($("volume").valueAsNumber / 100) ** 2);
   apply();
   $("volume").oninput = () => {
     apply();
@@ -118,11 +148,13 @@ function setUpControls(speaker) {
   document.onfullscreenchange = () => {
     $("fullscreen").textContent = document.fullscreenElement ? "Vollbild beenden" : "Vollbild";
   };
-  let idle;
+  let idle: number | undefined;
   const wake = () => {
     watch.classList.remove("idle");
     clearTimeout(idle);
-    idle = setTimeout(() => playing && watch.classList.add("idle"), 3000);
+    idle = setTimeout(() => {
+      if (playing) watch.classList.add("idle");
+    }, 3000);
   };
   for (const event of ["pointermove", "pointerdown", "keydown"]) watch.addEventListener(event, wake);
   document.addEventListener("keydown", (e) => {
@@ -134,15 +166,15 @@ function setUpControls(speaker) {
 let playing = false;
 let dismissed = false;
 
-const clients = {};
+const clients: { own?: Client; public?: Client } = {};
 
-/** Reaches the host over the relay next to this page, or else over a public one. */
-async function connect(code) {
+/** Reaches the host over the relay next to this page (true), or else over a public one. */
+async function connect(code: string): Promise<[Session, ownRelay: boolean]> {
   const own = await fetch("/ping", { cache: "no-store" }).then((r) => r.ok, () => false);
   if (own && !new URLSearchParams(location.search).has("public")) {
     clients.own ??= await Client.start(location.origin);
     const attempt = clients.own.connect(code, viewer);
-    const late = new Promise((_, reject) => setTimeout(reject, OWN_RELAY_TIMEOUT, "unreachable"));
+    const late = new Promise<never>((_, reject) => setTimeout(reject, OWN_RELAY_TIMEOUT, "unreachable"));
     try {
       return [await Promise.race([attempt, late]), true];
     } catch (e) {
@@ -156,22 +188,23 @@ async function connect(code) {
 }
 
 /** Plays until the connection ends and returns the reason. */
-async function play(code, speaker) {
+async function play(code: string, speaker: Speaker): Promise<string> {
   const [session, ownRelay] = await connect(code);
   $("host").textContent = session.hostName;
   say("Verbinde direkt…", "", { busy: true });
 
   const clock = new Clock();
-  let connection;
   const video = new VideoPlayer($("picture"), clock, () => connection.send("K"));
   const audio = new AudioPlayer(speaker, clock);
   let bytes = 0;
-  connection = new Connection(session, ownRelay, (packet) => {
+  const connection: Connection = new Connection(session, ownRelay, (packet) => {
     bytes += packet.data.length;
     clock.arrived(packet.pts, now());
     (packet.video ? video : audio).push(packet);
   });
-  const visible = () => document.hidden || video.restart();
+  const visible = () => {
+    if (!document.hidden) video.restart();
+  };
   document.addEventListener("visibilitychange", visible);
   // Otherwise the host keeps sending for a while and lowers the quality for all.
   const leave = () => connection.close();
@@ -189,7 +222,7 @@ async function play(code, speaker) {
     const rtt = await connection.roundTrip().catch(() => null);
     const relay = connection.path !== "direct";
     $("path").className = connection.path;
-    $("path").textContent = { direct: "direkt", "own-relay": "über eigenes Relay", relay: "über öffentliches Relay" }[connection.path] + (rtt == null ? "" : `, ${Math.round(rtt)} ms`);
+    $("path").textContent = PATHS[connection.path] + (rtt == null ? "" : `, ${Math.round(rtt)} ms`);
     $("path").title = relay ? "Es gibt keinen direkten Weg zum Streamer. Bild und Ton sind trotzdem Ende zu Ende verschlüsselt." : "";
     const { width, height } = $("picture");
     $("stats").textContent = hadPicture ? `${width}×${height}, ${fps.toFixed(0)} fps, ${mbps.toFixed(1)} Mbit/s` : "";
@@ -231,10 +264,15 @@ async function play(code, speaker) {
   }
 }
 
-async function watch(code) {
-  const fail = (reason) => {
+function known(reason: string): Reason {
+  return reason in REASONS ? (reason as Reason) : "lost";
+}
+
+async function watch(code: string | null): Promise<void> {
+  const fail = (reason: Reason) => {
     $("watch").hidden = false;
-    say(...REASONS[reason]);
+    const [text, hint] = REASONS[reason];
+    say(text, hint);
   };
   if (!window.isSecureContext) return fail("insecure");
   if (!("VideoDecoder" in window)) return fail("unsupported");
@@ -246,14 +284,14 @@ async function watch(code) {
   setUpControls(speaker);
   say("Verbinde…", "", { busy: true });
   for (;;) {
-    let reason;
+    let reason: Reason;
     try {
-      reason = await play(code, speaker);
+      reason = known(await play(code, speaker));
     } catch (e) {
       if (typeof e !== "string") console.error(e);
-      reason = typeof e === "string" ? e : "network";
+      reason = typeof e === "string" ? known(e) : "network";
     }
-    const [text, hint] = REASONS[reason] ?? REASONS.lost;
+    const [text, hint] = REASONS[reason];
     const final = FINAL.includes(reason);
     say(text, hint, { busy: !final, retry: final && reason !== "invalid" });
     if (final) return;
@@ -261,7 +299,7 @@ async function watch(code) {
   }
 }
 
-await init();
+await init({ module_or_path: "/nativecast_web_bg.wasm" });
 const path = location.pathname + location.hash;
 if (path === "/" || path === "/t/") showHome();
 else await watch(codeFrom(path));

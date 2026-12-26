@@ -5,4 +5,6 @@
 // helps there, but then carries the whole stream (about 15 Mbit/s per viewer):
 //   { urls: "turn:turn.example.com:3478", username: "…", credential: "…" }
 // Everybody who opens the page can read these credentials.
-export const ICE_SERVERS = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+//
+// Changes need a new build.
+export const ICE_SERVERS: RTCIceServer[] = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];

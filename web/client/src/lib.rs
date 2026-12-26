@@ -1,5 +1,5 @@
 //! The part of the web viewer that needs iroh: finds the host by its share code
-//! and carries messages between it and the page. `site/player.js` does the rest.
+//! and carries messages between it and the page. the TypeScript in `web/src` does the rest.
 
 #[path = "../../../src/proto.rs"]
 #[allow(dead_code)]
@@ -25,7 +25,7 @@ const MAX_MESSAGE: usize = 64 << 10;
 const PUBLIC_WINDOW: u32 = 60_000;
 const OWN_WINDOW: u32 = 4_000_000;
 
-/// Errors are keywords, `player.js` has the texts for them.
+/// Errors are keywords, `app.ts` has the texts for them.
 fn reason(conn: &Connection) -> &'static str {
     match conn.close_reason() {
         Some(ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. })) => match u64::from(error_code) {

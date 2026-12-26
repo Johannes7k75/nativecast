@@ -1,41 +1,64 @@
 // Gets media packets from the host: directly through WebRTC if there is a way,
 // otherwise through the relay that also carried the handshake.
 
-import { ICE_SERVERS } from "/config.js";
+import type { Session } from "../client/pkg/nativecast_web.js";
+import { ICE_SERVERS } from "./config.ts";
 
 const DIRECT_TIMEOUT = 8000;
 // With a fast relay of our own, waiting is not worth it.
 const DIRECT_TIMEOUT_OWN_RELAY = 4000;
 const MEDIA_HEADER = 13;
 
+/** An encoded picture or piece of sound. `pts` is in µs. */
+export interface Packet {
+  pts: number;
+  key: boolean;
+  data: Uint8Array<ArrayBuffer>;
+}
+
+export interface MediaPacket extends Packet {
+  video: boolean;
+}
+
+export type Path = "direct" | "own-relay" | "relay";
+
+/**
+ * Messages to the host: offer, address, use the relay (with a report for its
+ * log), send a keyframe, round-trip time.
+ */
+type Kind = "O" | "C" | "R" | "K" | "T";
+
 export class Connection {
-  /** `onPacket({ video, pts, key, data })` is called for every packet. */
-  constructor(session, ownRelay, onPacket) {
-    this.session = session;
-    this.ownRelay = ownRelay;
-    this.onPacket = onPacket;
-    this.path = null;
-    // Whether this browser allows no direct connections at all.
-    this.blocked = false;
-    this.own = [];
-    this.theirs = [];
-    this.sending = Promise.resolve();
-    // Resolves with a keyword that tells why the connection ended.
+  path: Path | null = null;
+  /** Whether this browser allows no direct connections at all. */
+  blocked = false;
+  /** Resolves with a keyword that tells why the connection ended. */
+  readonly ended: Promise<string>;
+  private end!: (reason: string) => void;
+  private pc: RTCPeerConnection | null = null;
+  private own: string[] = [];
+  private theirs: string[] = [];
+  private sending: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly session: Session,
+    private readonly ownRelay: boolean,
+    private readonly onPacket: (packet: MediaPacket) => void,
+  ) {
     this.ended = new Promise((resolve) => (this.end = resolve));
     session.closed().then(this.end);
   }
 
-  send(kind, body = "") {
+  send(kind: Kind, body = ""): void {
     this.sending = this.sending.then(() => this.session.send(kind, body)).catch(() => {});
   }
 
-  /** Resolves with "direct", "own-relay" or "relay". */
-  async open(allowDirect = true) {
-    const direct = allowDirect && (await this.openDirect().catch((e) => console.warn("WebRTC:", e.message ?? e)));
+  async open(allowDirect = true): Promise<Path> {
+    const direct = allowDirect && (await this.openDirect().catch((e) => console.warn("WebRTC:", e?.message ?? e)));
     if (!direct) {
       this.pc?.close();
       this.pc = null;
-      this.session.receive((video, pts, key, data) => this.onPacket({ video, pts, key, data }));
+      this.session.receive((video: boolean, pts: number, key: boolean, data: Uint8Array<ArrayBuffer>) => this.onPacket({ video, pts, key, data }));
       this.send("R", this.report());
     }
     this.path = direct ? "direct" : this.ownRelay ? "own-relay" : "relay";
@@ -43,15 +66,15 @@ export class Connection {
   }
 
   /** What was tried, for the log of the host. */
-  report() {
-    const kinds = (list) => (list.length ? [...new Set(list)].join(" ") : "keine");
+  private report(): string {
+    const kinds = (list: string[]) => (list.length ? [...new Set(list)].join(" ") : "keine");
     return `Adressen Browser: ${this.blocked ? "WebRTC gesperrt" : kinds(this.own)}, Host: ${kinds(this.theirs)}`;
   }
 
-  async openDirect() {
+  private async openDirect(): Promise<true> {
     const pc = (this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS }));
-    let blocked;
-    const failed = new Promise((_, reject) => {
+    let blocked!: (reason: Error) => void;
+    const failed = new Promise<never>((_, reject) => {
       blocked = reject;
       setTimeout(() => reject(new Error("keine direkte Verbindung")), this.ownRelay ? DIRECT_TIMEOUT_OWN_RELAY : DIRECT_TIMEOUT);
       pc.addEventListener("connectionstatechange", () => {
@@ -61,7 +84,7 @@ export class Connection {
           if (this.path === "direct") this.end("lost");
         }
       });
-      this.session.listen((kind, body) => {
+      this.session.listen((kind: string, body: string) => {
         if (kind === "A") this.theirs = body.split("\n").filter((l) => l.startsWith("a=candidate")).map(kindOf);
         if (kind === "A") pc.setRemoteDescription({ type: "answer", sdp: body }).catch(reject);
         if (kind === "N") reject(new Error("Host kann keine direkte Verbindung aufbauen"));
@@ -72,8 +95,8 @@ export class Connection {
       const channel = pc.createDataChannel(name);
       channel.binaryType = "arraybuffer";
       const parts = new Assembler((packet) => this.onPacket({ video: name === "video", ...packet }));
-      channel.onmessage = (e) => parts.push(new Uint8Array(e.data));
-      return new Promise((resolve) => (channel.onopen = resolve));
+      channel.onmessage = (e: MessageEvent<ArrayBuffer>) => parts.push(new Uint8Array(e.data));
+      return new Promise<unknown>((resolve) => (channel.onopen = resolve));
     });
     pc.onicegatheringstatechange = () => {
       // Some browsers and VPNs switch WebRTC off this way.
@@ -83,7 +106,7 @@ export class Connection {
       }
     };
     // The offer has to arrive before the addresses.
-    const waiting = [];
+    const waiting: string[] = [];
     let offered = false;
     pc.onicecandidate = ({ candidate }) => {
       if (!candidate?.candidate) return;
@@ -92,7 +115,7 @@ export class Connection {
       else waiting.push(candidate.candidate);
     };
     await pc.setLocalDescription();
-    this.send("O", pc.localDescription.sdp);
+    this.send("O", pc.localDescription!.sdp);
     offered = true;
     waiting.forEach((c) => this.send("C", c));
     await Promise.race([Promise.all(opened), failed]);
@@ -100,8 +123,8 @@ export class Connection {
   }
 
   /** Round-trip time in ms on the path in use. */
-  async roundTrip() {
-    if (this.path !== "direct") return this.session.rtt;
+  async roundTrip(): Promise<number | null> {
+    if (this.path !== "direct" || !this.pc) return this.session.rtt;
     for (const s of (await this.pc.getStats()).values()) {
       if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded" && s.currentRoundTripTime != null) {
         const ms = Math.round(s.currentRoundTripTime * 1000);
@@ -112,26 +135,27 @@ export class Connection {
     return null;
   }
 
-  close() {
+  close(): void {
     this.pc?.close();
     this.session.close();
   }
 }
 
 /** For example "srflx/v4" for a public address. */
-function kindOf(candidate) {
+function kindOf(candidate: string): string {
   const parts = candidate.trim().split(" ");
-  return `${parts[7]}/${parts[4].endsWith(".local") ? "verdeckt" : parts[4].includes(":") ? "v6" : "v4"}`;
+  const address = parts[4] ?? "";
+  return `${parts[7]}/${address.endsWith(".local") ? "verdeckt" : address.includes(":") ? "v6" : "v4"}`;
 }
 
 /** Puts packets together again that were cut into messages. */
-export class Assembler {
-  constructor(emit) {
-    this.emit = emit;
-    this.packet = null;
-  }
+class Assembler {
+  private packet: Packet | null = null;
+  private filled = 0;
 
-  push(message) {
+  constructor(private readonly emit: (packet: Packet) => void) {}
+
+  push(message: Uint8Array): void {
     let content = message.subarray(1);
     if (message[0] === 1) {
       // An unfinished packet before this one was given up by the host.
