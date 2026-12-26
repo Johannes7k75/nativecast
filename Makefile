@@ -33,7 +33,8 @@ web: ## Webseite ohne Docker bauen (web/dist)
 	web/build.sh
 
 setup-web: ## Werkzeuge für "make web" und "make check" installieren
-	rustup target add wasm32-unknown-unknown
+	@test -d "$$(rustc --print target-libdir --target wasm32-unknown-unknown)" || rustup target add wasm32-unknown-unknown || \
+		{ echo "Ohne rustup, zum Beispiel unter Arch: sudo pacman -S rust-wasm" >&2; exit 1; }
 	cargo install wasm-bindgen-cli --locked --version "$$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' web/client/Cargo.toml)"
 
 ##@ Prüfen
