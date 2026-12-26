@@ -25,6 +25,8 @@
 
 F11 oder Doppelklick schaltet auf Vollbild.
 
+Ohne Installation geht es im Browser, siehe [Zuschauen im Browser](#zuschauen-im-browser).
+
 | Qualität | Passt für |
 | --- | --- |
 | 8 Mbit/s | Filme und Serien |
@@ -47,7 +49,7 @@ Ton, Bild, Auflösung, Bildrate und Qualität lassen sich im laufenden Stream ä
 
 Der Host legt bei **Auflösung** fest, was höchstens übertragen wird. Jeder Zuschauer meldet außerdem, wie viel er braucht. Mit **Automatisch** ist das die Auflösung seines Bildschirms. Streamt jemand 2560×1440 und der einzige Zuschauer hat einen Bildschirm mit 1920×1080, werden also nur 1920×1080 übertragen.
 
-Bei mehreren Zuschauern bekommen alle dasselbe Bild: so groß, wie es der Zuschauer mit dem größten Bedarf braucht, aber nie größer als das Maximum des Hosts. Kleinere Bildschirme verkleinern es selbst. Zuschauer mit älteren Versionen melden nichts und zählen als „Original“. Vergrößert wird nie, und das Seitenverhältnis bleibt.
+Bei mehreren Zuschauern bekommen alle dasselbe Bild: so groß, wie es der Zuschauer mit dem größten Bedarf braucht, aber nie größer als das Maximum des Hosts. Kleinere Bildschirme verkleinern es selbst. Zuschauer im Browser oder mit älteren Versionen melden nichts und zählen als „Original“. Vergrößert wird nie, und das Seitenverhältnis bleibt.
 
 ### Ton auswählen
 
@@ -60,6 +62,30 @@ Ein Klick auf die Zeile **Ton** öffnet das Menü mit drei Möglichkeiten:
 Die Liste zeigt Programme, die gerade Ton abspielen. Spiele unter Wine und Proton stehen dort mit ihrem eigenen Namen. Andere Programme lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
 
 Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel die Kanäle von OpenXLR. Ein gewählter Kanal enthält alles, was dort läuft, auch Discord. Mischungen wie „OpenXLR Stream“ enthalten bereits andere Kanäle; wer zusätzlich deren Programme oder Kanäle wählt, überträgt sie doppelt. Beim ganzen System lässt ein angehakter Kanal die Programme aus, die direkt in ihn spielen.
+
+### Zuschauen im Browser
+
+Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft wenn möglich nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
+
+1. Seite und Relay starten, zusammen mit einem Tunnel über den eigenen [Pangolin](https://github.com/fosrl/pangolin)-Server. Nötig sind Docker mit buildx (unter Arch das Paket `docker-buildx`), der Quelltext von `pangolin-route` und dessen Einrichtung mit `pangolin-route setup`:
+
+   ```sh
+   make up
+   ```
+
+   Die Adresse steht danach in der Ausgabe. Sie ist ohne Anmeldung erreichbar, solange die Container laufen. Name, Port und Pfade lassen sich in `web/.env` ändern, siehe `web/.env.example`.
+
+   Ohne Tunnel startet `make up-local` beides unter `http://localhost:8080`. Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Ohne Docker baut `make web` die Dateien nach `web/dist`; nötig sind Node 20 oder neuer, clang und einmalig `make setup-web`. Jeder Webserver geht, wenn er für `/t/…` die `index.html` liefert.
+2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Beim Streamen gibt es dann **Link für den Browser kopieren**.
+
+- Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
+- Niemand muss sich anmelden oder einen Namen eingeben. Zuschauer heißen zuerst zum Beispiel „Gast 123“ und können ihren Namen unten links ändern, auch während des Streams.
+- Der Link enthält den Code, und der bleibt immer gleich: Wer ihn hat, kann jeden Stream sehen. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
+- Zum Verbindungsaufbau nutzen beide Seiten die öffentlichen Server von [iroh](https://www.iroh.computer) sowie STUN-Server von Cloudflare und Google. Diese sehen IP-Adressen, aber keine Inhalte.
+- Gehen unterwegs Pakete verloren, etwa im WLAN, sinkt die Qualität. Im Test blieben bei 0,1 % Verlust noch etwa 5 bis 10 Mbit/s. Das gilt dann für alle, denn es gibt nur eine Bitrate für alle Zuschauer.
+- Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann läuft der Stream über das Relay neben der Webseite, weiterhin Ende zu Ende verschlüsselt. Seine Geschwindigkeit hängt vom Pangolin-Server ab. nativecast findet es über die eingetragene Adresse; am besten läuft beides auf demselben Rechner.
+- Ohne eigenes Relay bleibt nur ein öffentliches von iroh. Das reicht für etwa 0,3 Mbit/s, das Bild ist dann sehr unscharf.
+- Das Relay ist nicht auf nativecast beschränkt: Wer die Adresse kennt, könnte auch andere iroh-Verbindungen darüber leiten.
 
 ### Profile
 
@@ -132,6 +158,8 @@ cd nativecast
 cargo build --release
 ```
 
+Unter Linux gibt es für alle Aufgaben auch ein Makefile. `make` zeigt, was es kann.
+
 Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch bedienen, siehe `nativecast --help`.
 
 <details>
@@ -147,6 +175,7 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | `src/sync.rs` | Wiedergabeuhr, hält Bild und Ton zusammen |
 | `src/instance.rs` | Findet ein schon offenes Fenster |
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
+| `src/web.rs`, `web/` | Zuschauer im Browser: WebRTC im Host, Webseite aus TypeScript, WebAssembly und WebCodecs |
 | `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI, SendInput |
 | `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire, virtuelle Eingabegeräte |
 | `src/ui.rs`, `src/render.rs` | Fenster (egui) und Videoausgabe (OpenGL) |

@@ -6,7 +6,6 @@
 //! When a viewer falls behind, the host resets the current video stream and
 //! continues with a fresh one that starts at a keyframe.
 
-use crate::platform::Limit;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use iroh::{
@@ -117,8 +116,12 @@ pub async fn read_name(r: &mut RecvStream) -> Result<String> {
     r.read_exact(&mut len).await?;
     let mut buf = vec![0; len[0] as usize];
     r.read_exact(&mut buf).await?;
-    let name = String::from_utf8_lossy(&buf);
-    Ok(name.chars().filter(|c| !c.is_control()).take(40).collect())
+    Ok(clean_name(&buf))
+}
+
+/// Names come from strangers and are shown in one line.
+pub fn clean_name(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
 fn put_name(b: &mut BytesMut, name: &str) {
@@ -128,6 +131,46 @@ fn put_name(b: &mut BytesMut, name: &str) {
     }
     b.put_u8(end as u8);
     b.put_slice(&name.as_bytes()[..end]);
+}
+
+/// Largest width and height that a picture may be transmitted with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Limit(pub u32, pub u32);
+
+impl Default for Limit {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Limit {
+    pub const NONE: Self = Self(u32::MAX, u32::MAX);
+
+    /// Limit for the usual 16:9 sizes. 0 stands for the original size.
+    pub fn from_height(height: u32) -> Self {
+        if height == 0 { Self::NONE } else { Self((height * 16).div_ceil(9), height) }
+    }
+
+    /// Fits into both.
+    pub fn and(self, other: Self) -> Self {
+        Self(self.0.min(other.0), self.1.min(other.1))
+    }
+
+    /// Has room for both.
+    pub fn or(self, other: Self) -> Self {
+        Self(self.0.max(other.0), self.1.max(other.1))
+    }
+
+    /// The smaller size for a picture that does not fit. Keeps its proportions,
+    /// and 4:2:0 video needs even numbers.
+    pub fn shrink(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if width <= self.0 && height <= self.1 {
+            return None;
+        }
+        let scale = (self.0 as f64 / width as f64).min(self.1 as f64 / height as f64);
+        let even = |v: u32| ((v as f64 * scale / 2.0).round() as u32 * 2).max(2);
+        Some((even(width), even(height)))
+    }
 }
 
 pub fn limit_message(limit: Limit) -> [u8; 5] {

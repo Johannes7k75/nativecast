@@ -1,0 +1,4 @@
+# Relay for browsers without a direct path to the streamer. It only sees
+# encrypted data. HTTPS comes from the server in front.
+http_bind_addr = "[::]:3340"
+enable_metrics = false

@@ -1,0 +1,9 @@
+*
+!src/proto.rs
+!src/sync.rs
+!web
+web/dist
+web/node_modules
+web/client/pkg
+web/client/target
+web/.env

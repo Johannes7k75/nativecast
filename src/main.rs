@@ -18,6 +18,7 @@ mod share;
 mod sync;
 mod ui;
 mod watch;
+mod web;
 
 use anyhow::{Context, Result, bail};
 use audio_select::{AudioSelection, Mode};
@@ -145,7 +146,8 @@ fn start_node(rt: &tokio::runtime::Runtime) -> Result<std::sync::Arc<net::Node>>
     let mut cfg = config::Config::load();
     let (secret, token) = net::load_identity(&mut cfg);
     let name = cfg.get("name").map(str::to_owned).unwrap_or_else(default_name);
-    rt.block_on(net::Node::start(secret, token, name))
+    let web_url = cfg.get("web_url").unwrap_or_default().to_owned();
+    rt.block_on(net::Node::start(secret, token, name, web_url))
 }
 
 fn cli_share(mut args: Args) -> Result<()> {
@@ -203,6 +205,9 @@ fn cli_share(mut args: Args) -> Result<()> {
     let share = share::Share::start(rt.handle(), cfg, || {});
     node.set_share(Some(share.clone()));
     println!("Quelle: {}\nCode: {}", source.label, node.code);
+    if let Some(link) = config::Config::load().get("web_url").and_then(|page| web::link(page, &node.code)) {
+        println!("Link: {link}");
+    }
     let start = Instant::now();
     // A restore token works only once, so the profile needs the new one.
     #[cfg(target_os = "linux")]

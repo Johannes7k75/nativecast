@@ -12,8 +12,12 @@ anyhow = "1.0.105"
 bytes = "1.12.2"
 cpal = "0.18.2"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "clipboard", "default_fonts"] }
+if-addrs = "0.16.0"
 iroh = { version = "1.7.0", default-features = false, features = ["portmapper", "tls-ring"] }
+# Same version as in iroh, for its congestion control.
+noq-proto = { version = "1.7.0", default-features = false }
 opus = "0.4.0"
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -75,6 +75,24 @@ jobs:
           name: licenses
           path: dist/THIRD-PARTY-LICENSES.txt
 
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web/client
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --locked --version "$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' web/client/Cargo.toml)"
+      - run: cargo clippy --release --locked --manifest-path web/client/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+        env:
+          CC_wasm32_unknown_unknown: clang
+      - run: web/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nativecast-web
+          path: web/dist
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux]

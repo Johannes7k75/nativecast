@@ -2,6 +2,7 @@
 
 use crate::{
     audio_select::{AudioSelection, Mode},
+    clock::now_us,
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
     platform::{self, Limit, SourceId, VideoConfig, VideoCtl, VideoSink},
     proto, remote,
@@ -22,6 +23,10 @@ use tokio::sync::{Notify, mpsc};
 
 pub const CLOSE_ENDED: VarInt = VarInt::from_u32(3);
 const MIN_BITRATE: u32 = 1_500_000;
+/// Public relays carry a few hundred kbit/s, and the sound needs 160 of them.
+const RELAY_BITRATE: u32 = 300_000;
+/// Nobody knows how fast the user's own relay is, so the stream starts low there.
+const OWN_RELAY_START: u32 = 4_000_000;
 
 /// Frame rates and qualities (Mbit/s) that can be chosen.
 pub const FPS: RangeInclusive<u32> = 5..=240;
@@ -80,17 +85,42 @@ pub struct ViewerInfo {
     pub rtt_ms: u32,
 }
 
-struct Viewer {
-    name: String,
+/// How packets reach a viewer.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Path {
+    /// Desktop viewer.
+    Iroh,
+    /// Browser on the user's own relay.
+    OwnRelay,
+    /// Browser that is connected directly, bypassing iroh.
+    WebDirect,
+    /// Browser on a public relay. Those are slow, so it must not decide
+    /// about the quality for the others.
+    WebRelay,
+}
+
+/// Viewers in the browser may change theirs at any time.
+pub type Name = Arc<Mutex<String>>;
+
+/// The largest picture that a viewer can make use of, which may change as well.
+pub type Wish = Arc<Mutex<Limit>>;
+
+pub struct Viewer {
+    name: Name,
     conn: Connection,
+    path: Path,
+    /// Round-trip time in ms on a direct web path.
+    pub direct_rtt: AtomicU32,
     video: mpsc::Sender<(VideoPacket, bool)>,
     audio: mpsc::Sender<AudioPacket>,
     /// Set while the viewer waits for the next keyframe.
     skipping: AtomicBool,
     overruns: AtomicU32,
-    abort_epoch: Notify,
+    /// When a slow viewer last caused a keyframe, in µs.
+    key_asked: AtomicU64,
+    pub abort_epoch: Notify,
     /// What this viewer can make use of.
-    limit: Mutex<Limit>,
+    limit: Wish,
 }
 
 impl Viewer {
@@ -224,34 +254,19 @@ impl Share {
         viewers
             .iter()
             .map(|v| {
-                let (relay, rtt_ms) = crate::net::path_info(&v.conn);
-                ViewerInfo { name: v.name.clone(), relay, rtt_ms }
+                let (relay, rtt_ms) = if v.path == Path::WebDirect {
+                    (false, v.direct_rtt.load(Relaxed))
+                } else {
+                    crate::net::path_info(&v.conn)
+                };
+                ViewerInfo { name: v.name.lock().unwrap().clone(), relay, rtt_ms }
             })
             .collect()
     }
 
     /// Serves one authenticated viewer until it disconnects.
-    pub async fn serve(self: Arc<Self>, conn: Connection, name: String, mut control: RecvStream) {
-        // Room for the highest frame rate, `queue_limit` stops earlier.
-        let (video_tx, video_rx) = mpsc::channel(queue_limit(*FPS.end()));
-        let (audio_tx, audio_rx) = mpsc::channel(100);
-        let viewer = Arc::new(Viewer {
-            name,
-            conn: conn.clone(),
-            video: video_tx,
-            audio: audio_tx,
-            skipping: AtomicBool::new(true),
-            overruns: AtomicU32::new(0),
-            abort_epoch: Notify::new(),
-            limit: Default::default(),
-        });
-        self.viewers.lock().unwrap().push(viewer.clone());
-        if self.is_closed() {
-            conn.close(CLOSE_ENDED, b"ended");
-        }
-        self.request_key();
-        (self.repaint)();
-
+    pub async fn serve(self: &Arc<Self>, conn: Connection, name: String, mut control: RecvStream) {
+        let limit = Wish::default();
         let control_loop = async {
             let mut b = [0u8];
             while control.read_exact(&mut b).await.is_ok() {
@@ -262,7 +277,7 @@ impl Share {
                         if control.read_exact(&mut size).await.is_err() {
                             break;
                         }
-                        *viewer.limit.lock().unwrap() = proto::parse_limit(size);
+                        *limit.lock().unwrap() = proto::parse_limit(size);
                     }
                     _ => {}
                 }
@@ -273,20 +288,77 @@ impl Share {
             while let Ok((send, recv)) = conn.accept_bi().await {
                 let share = self.clone();
                 let target = Arc::new(move || *share.target.lock().unwrap());
-                if let Err(e) = self.remote.serve(&viewer.name, send, recv, target, &*self.repaint).await {
+                if let Err(e) = self.remote.serve(&name, send, recv, target, &*self.repaint).await {
                     eprintln!("Fernsteuerung: {e:#}");
                 }
             }
         };
+        let control = async {
+            tokio::select! {
+                _ = control_loop => {}
+                _ = remote_control => {}
+            }
+        };
+        self.serve_streams(&conn, Arc::new(Mutex::new(name.clone())), Path::Iroh, limit.clone(), control).await;
+        conn.close(VarInt::from_u32(0), b"");
+    }
+
+    /// Sends video and sound over the connection until `control` or the connection ends.
+    pub async fn serve_streams(
+        &self,
+        conn: &Connection,
+        name: Name,
+        path: Path,
+        limit: Wish,
+        control: impl Future<Output = ()>,
+    ) {
+        let (viewer, video_rx, audio_rx) = self.join(conn, name, path, limit);
         tokio::select! {
+            // Browsers read the streams in this order, and one of video may never end.
+            biased;
+            _ = write_audio(conn, audio_rx) => {}
             _ = write_video(&viewer, video_rx) => {}
-            _ = write_audio(&conn, audio_rx) => {}
-            _ = control_loop => {}
-            _ = remote_control => {}
+            _ = control => {}
             _ = conn.closed() => {}
         }
-        conn.close(VarInt::from_u32(0), b"");
-        self.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, &viewer));
+        self.leave(&viewer);
+    }
+
+    /// Adds a viewer. Its packets arrive in the returned queues.
+    pub fn join(
+        &self,
+        conn: &Connection,
+        name: Name,
+        path: Path,
+        limit: Wish,
+    ) -> (Arc<Viewer>, mpsc::Receiver<(VideoPacket, bool)>, mpsc::Receiver<AudioPacket>) {
+        // Room for the highest frame rate, `queue_limit` stops earlier.
+        let (video_tx, video_rx) = mpsc::channel(queue_limit(*FPS.end()));
+        let (audio_tx, audio_rx) = mpsc::channel(100);
+        let viewer = Arc::new(Viewer {
+            name,
+            conn: conn.clone(),
+            path,
+            direct_rtt: AtomicU32::new(0),
+            video: video_tx,
+            audio: audio_tx,
+            skipping: AtomicBool::new(true),
+            overruns: AtomicU32::new(0),
+            key_asked: AtomicU64::new(0),
+            abort_epoch: Notify::new(),
+            limit,
+        });
+        self.viewers.lock().unwrap().push(viewer.clone());
+        if self.is_closed() {
+            conn.close(CLOSE_ENDED, b"ended");
+        }
+        self.request_key();
+        (self.repaint)();
+        (viewer, video_rx, audio_rx)
+    }
+
+    pub fn leave(&self, viewer: &Arc<Viewer>) {
+        self.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, viewer));
         (self.repaint)();
     }
 
@@ -299,7 +371,19 @@ impl Share {
         Some(host.and(wanted?))
     }
 
-    fn request_key(&self) {
+    pub fn rename(&self, viewer: &Name, name: String) {
+        *viewer.lock().unwrap() = name;
+        (self.repaint)();
+    }
+
+    /// Lowers the bitrate if nobody could receive more anyway.
+    fn cap_bitrate(&self, bitrate: u32) -> u32 {
+        let viewers = self.viewers.lock().unwrap();
+        let only_relays = !viewers.is_empty() && viewers.iter().all(|v| v.path == Path::WebRelay);
+        if only_relays { bitrate.min(RELAY_BITRATE) } else { bitrate }
+    }
+
+    pub fn request_key(&self) {
         self.ctl.lock().unwrap().want_key.store(true, Relaxed);
     }
 
@@ -328,7 +412,14 @@ impl VideoSink for Share {
         let limit = queue_limit(self.settings.lock().unwrap().fps);
         for v in self.viewers.lock().unwrap().iter() {
             let new_epoch = v.skipping.load(Relaxed);
+            let slow = v.path == Path::WebRelay;
             if new_epoch && !joinable {
+                // Slow relays overflow often, and keyframes are large.
+                let now = now_us();
+                if slow && now > v.key_asked.load(Relaxed) + 3_000_000 {
+                    v.key_asked.store(now, Relaxed);
+                    need_key = true;
+                }
                 continue;
             }
             if v.queued() < limit && v.video.try_send((packet.clone(), new_epoch)).is_ok() {
@@ -339,7 +430,7 @@ impl VideoSink for Share {
                 }
                 v.skipping.store(true, Relaxed);
                 v.abort_epoch.notify_one();
-                need_key = true;
+                need_key |= !slow;
             }
         }
         if need_key {
@@ -570,7 +661,10 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
         }
 
         if engine.is_none() && watched && Instant::now() >= retry_at {
-            engine = Some(Engine::start(&share, &capture, &active, rate.current));
+            if share.viewers.lock().unwrap().iter().all(|v| v.path == Path::OwnRelay) {
+                rate.current = rate.current.min(OWN_RELAY_START);
+            }
+            engine = Some(Engine::start(&share, &capture, &active, share.cap_bitrate(rate.current)));
         } else if last_viewer.elapsed() > Duration::from_secs(3)
             && let Some(e) = engine.take()
         {
@@ -580,7 +674,7 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             rate = RateControl::new(active.bitrate);
             (share.repaint)();
         } else if let Some(e) = &mut engine {
-            e.ctl.bitrate.store(rate.current, Relaxed);
+            e.ctl.bitrate.store(share.cap_bitrate(rate.current), Relaxed);
             // A new viewer says a moment later what it needs. Without the pause
             // the picture would change twice for everybody.
             let limit = share.limit().unwrap_or(limit_wanted.0);
@@ -593,7 +687,7 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
                 e.restart_audio(&share, &active.audio).await;
             }
             if new_video {
-                e.restart_video(&share, &capture, active.fps, rate.current).await;
+                e.restart_video(&share, &capture, active.fps, share.cap_bitrate(rate.current)).await;
             }
         }
 
@@ -607,11 +701,15 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             if let Some(e) = &engine {
                 let (mut overrun, mut backlog) = (false, 0f32);
                 let limit = queue_limit(active.fps) as f32;
-                for v in share.viewers.lock().unwrap().iter() {
+                let viewers = share.viewers.lock().unwrap();
+                let only_relays = viewers.iter().all(|v| v.path == Path::WebRelay);
+                for v in viewers.iter().filter(|v| only_relays || v.path != Path::WebRelay) {
                     overrun |= v.overruns.swap(0, Relaxed) > 0;
                     backlog = backlog.max(v.queued() as f32 / limit);
                 }
-                e.ctl.bitrate.store(rate.update(overrun, backlog), Relaxed);
+                drop(viewers);
+                let bitrate = rate.update(overrun, backlog);
+                e.ctl.bitrate.store(share.cap_bitrate(bitrate), Relaxed);
                 (share.repaint)();
             }
         }
@@ -720,11 +818,13 @@ struct RateControl {
     target: u32,
     current: u32,
     calm_secs: u32,
+    /// Whether there was congestion before. Until then the bitrate rises quickly.
+    congested: bool,
 }
 
 impl RateControl {
     fn new(target: u32) -> Self {
-        Self { target, current: target, calm_secs: 0 }
+        Self { target, current: target, calm_secs: 0, congested: false }
     }
 
     fn update(&mut self, overrun: bool, backlog: f32) -> u32 {
@@ -735,12 +835,14 @@ impl RateControl {
         };
         if factor < 1.0 {
             self.calm_secs = 0;
+            self.congested = true;
             self.current = ((self.current as f32 * factor) as u32).max(MIN_BITRATE.min(self.target));
         } else {
             self.calm_secs += 1;
-            if self.calm_secs >= 8 && self.current < self.target {
-                self.calm_secs = 4;
-                self.current = ((self.current as f32 * 1.15) as u32).min(self.target);
+            let (wait, pause, growth) = if self.congested { (8, 4, 1.15) } else { (2, 2, 1.3) };
+            if self.calm_secs >= wait && self.current < self.target {
+                self.calm_secs = wait - pause;
+                self.current = ((self.current as f32 * growth) as u32).min(self.target);
             }
         }
         self.current
@@ -750,6 +852,20 @@ impl RateControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitrate_rises_quickly_until_the_first_congestion() {
+        let mut r = RateControl::new(15_000_000);
+        r.current = OWN_RELAY_START;
+        for _ in 0..6 {
+            r.update(false, 0.0);
+        }
+        assert!(r.current > 8_000_000);
+        let low = r.update(true, 1.0);
+        for _ in 0..6 {
+            assert_eq!(r.update(false, 0.0), low);
+        }
+    }
 
     #[test]
     fn bitrate_drops_on_congestion_and_recovers_to_target() {
@@ -789,7 +905,7 @@ mod tests {
         let rt = crate::runtime();
         let node = |name: &str| {
             let (secret, token) = net::load_identity(&mut Config::in_memory());
-            rt.block_on(net::Node::start(secret, token, name.into())).unwrap()
+            rt.block_on(net::Node::start(secret, token, name.into(), String::new())).unwrap()
         };
         let (host, viewer) = (node("host"), node("viewer"));
         let only = |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![] };
@@ -867,7 +983,7 @@ mod tests {
         let rt = crate::runtime();
         let node = |name: &str| {
             let (secret, token) = net::load_identity(&mut Config::in_memory());
-            rt.block_on(net::Node::start(secret, token, name.into())).unwrap()
+            rt.block_on(net::Node::start(secret, token, name.into(), String::new())).unwrap()
         };
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
         let mut settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio };
@@ -942,7 +1058,7 @@ mod tests {
         let rt = crate::runtime();
         let node = |name: &str| {
             let (secret, token) = net::load_identity(&mut Config::in_memory());
-            rt.block_on(net::Node::start(secret, token, name.into())).unwrap()
+            rt.block_on(net::Node::start(secret, token, name.into(), String::new())).unwrap()
         };
         let (host, viewer) = (node("host"), node("viewer"));
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
