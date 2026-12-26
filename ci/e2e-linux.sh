@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 bin=$PWD/target/release/nativecast
 out=$PWD/dist/e2e
 mkdir -p "$out"
+# Built before HOME changes, because cargo keeps its files there.
+tests=$PWD/$(cargo test --release --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))$/\1/p')
 export XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
 export HOME=$XDG_RUNTIME_DIR LIBGL_ALWAYS_SOFTWARE=1
@@ -85,10 +87,17 @@ run() {
   # Everything but what plays into the channel.
   host rest --audio-exclude device:channel
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 14 > "$out/watch-rest.txt" 2>&1
-  kill $tone_pid $host_pid $channel_pid
+  kill $host_pid $channel_pid
+
+  # Everything that can be changed while someone watches.
+  kill $tone_pid
+  tone mpv
+  timeout 80 "$tests" settings_change_while --ignored --nocapture > "$out/live.txt" 2>&1
+  echo "exit $?" >> "$out/live.txt"
+  kill $tone_pid
 }
 export -f run tone host fail peaks
-export bin out
+export bin out tests
 dbus-run-session -- bash -c run || exit 1
 
 magick "$out/music.ppm" "$out/picture.png" && rm "$out/music.ppm"
@@ -110,4 +119,5 @@ between watch-excluded.txt 0 0.01 || fail "Ein ausgelassenes Programm ist im Str
 between watch-included.txt 0.2 0.7 || fail "Ein gewähltes Programm fehlt oder ist doppelt zu hören"
 between watch-channel.txt 0.2 0.7 || fail "Ein gewählter Kanal fehlt oder ist doppelt zu hören"
 between watch-rest.txt 0 0.01 || fail "Ein ausgelassener Kanal ist im Stream zu hören"
+grep -q "1 passed" "$out/live.txt" && grep -q "^exit 0" "$out/live.txt" || fail "Änderungen im laufenden Stream"
 echo "OK: ${fps} fps, Musik übertragen, Discord und gewählte Programme ausgelassen"

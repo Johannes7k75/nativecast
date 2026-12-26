@@ -4,7 +4,10 @@
 //! Discord voices out of the stream, or record a single application. Other
 //! selections are mixed from one recording per application.
 
-use super::init_thread;
+use super::{
+    init_thread,
+    volume_probe::{self, Recorded},
+};
 use crate::{
     audio_mix::{Mixer, Plan, Process, Processes, plan},
     audio_select::{self, AudioSelection, Mode, is_chat},
@@ -26,7 +29,7 @@ use windows::{
         Foundation::CloseHandle,
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         System::{
-            Com::{BLOB, CLSCTX_ALL, CoCreateInstance, StructuredStorage::*},
+            Com::{BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, StructuredStorage::*},
             Diagnostics::ToolHelp::*,
             Threading::{CreateEventW, WaitForSingleObject},
             Variant::VT_BLOB,
@@ -35,7 +38,17 @@ use windows::{
     core::{Interface, Ref, implement},
 };
 
-const RATE: u32 = 48_000;
+pub const RATE: u32 = 48_000;
+
+pub const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
+    wFormatTag: 3, // IEEE float
+    nChannels: 2,
+    nSamplesPerSec: RATE,
+    nAvgBytesPerSec: RATE * 8,
+    nBlockAlign: 8,
+    wBitsPerSample: 32,
+    cbSize: 0,
+};
 
 fn processes() -> Processes {
     let mut map = HashMap::new();
@@ -150,37 +163,81 @@ const MAX_GAIN: f32 = 1000.0;
 /// their loudness relative to each other.
 static FULL_VOLUME: AtomicBool = AtomicBool::new(false);
 
+/// The default output device and its volume control.
+pub struct Output {
+    pub device: IMMDevice,
+    pub id: String,
+    control: IAudioEndpointVolume,
+    /// A guess until it has been measured.
+    expected: Recorded,
+}
+
+impl Output {
+    pub fn current() -> Result<Self> {
+        unsafe {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+            let id = device.GetId()?;
+            let name = id.to_string();
+            CoTaskMemFree(Some(id.0 as *const _));
+            let control: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+            let hardware = control.QueryHardwareSupport().unwrap_or(0) & ENDPOINT_HARDWARE_SUPPORT_VOLUME != 0;
+            let expected = if hardware { Recorded::BeforeVolume } else { Recorded::AfterVolume };
+            Ok(Self { device, id: name?, control, expected })
+        }
+    }
+
+    /// 1 is full volume.
+    pub fn volume(&self) -> Option<f32> {
+        unsafe { self.control.GetMasterVolumeLevel() }.ok().map(|db| 10f32.powf(db / 20.0))
+    }
+
+    pub fn is_surround(&self) -> bool {
+        unsafe {
+            let format = self.device.Activate::<IAudioClient>(CLSCTX_ALL, None).and_then(|c| c.GetMixFormat());
+            format.is_ok_and(|f| {
+                let channels = (*f).nChannels;
+                CoTaskMemFree(Some(f as *const _));
+                channels > 2
+            })
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        unsafe { self.control.GetMute() }.is_ok_and(|m| m.as_bool())
+    }
+}
+
 /// Takes the Windows master volume back out of the captured sound. Otherwise
 /// viewers would hear less whenever the host turns down their own speakers.
-/// Not documented, and possibly up to the driver, so `Gain` checks the result.
-struct MasterVolume {
-    endpoint: Option<IAudioEndpointVolume>,
+/// Not every device needs that, see `volume_probe`, and `Gain` checks the result.
+pub struct MasterVolume {
+    output: Option<Output>,
     gain: Gain,
 }
 
 impl MasterVolume {
     fn new() -> Self {
-        let mut volume = Self { endpoint: None, gain: Gain::default() };
-        volume.refresh();
-        volume
+        Self { output: Output::current().ok(), gain: Gain::default() }
     }
 
     /// Follows a change of the default output device.
     fn refresh(&mut self) {
-        self.endpoint = (|| unsafe {
-            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
-            let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-            // A volume control in the hardware comes after the point of recording.
-            let hardware = volume.QueryHardwareSupport().unwrap_or(0) & ENDPOINT_HARDWARE_SUPPORT_VOLUME != 0;
-            (!hardware).then_some(volume)
-        })();
+        self.output = Output::current().ok();
+    }
+
+    /// Gain that brings the sound back to its full volume.
+    fn wanted(&self) -> Option<f32> {
+        let output = self.output.as_ref()?;
+        let volume = output.volume()?;
+        let recorded = volume_probe::recorded(&output.id, volume).unwrap_or(output.expected);
+        (recorded == Recorded::AfterVolume).then(|| (1.0 / volume).clamp(0.0, MAX_GAIN))
     }
 
     fn undo<'a>(&'a mut self, samples: &[f32]) -> &'a [f32] {
-        let level = self.endpoint.as_ref().and_then(|e| unsafe { e.GetMasterVolumeLevel() }.ok());
+        let wanted = self.wanted().unwrap_or(1.0);
         self.gain.unneeded |= FULL_VOLUME.load(Relaxed);
-        self.gain.apply(level.map_or(1.0, |db| 10f32.powf(-db / 20.0).clamp(0.0, MAX_GAIN)), samples);
+        self.gain.apply(wanted, samples);
         FULL_VOLUME.fetch_or(self.gain.unneeded, Relaxed);
         &self.gain.out
     }
@@ -330,6 +387,7 @@ fn capture_all(
     Ok(())
 }
 
+/// Captures one process tree, or everything else, at full volume.
 fn capture(
     pid: u32,
     mode: PROCESS_LOOPBACK_MODE,
@@ -337,16 +395,19 @@ fn capture(
     sink: &mut dyn FnMut(&[f32], u64),
     outdated: impl Fn() -> bool,
 ) -> Result<()> {
+    capture_with(Some(MasterVolume::new()), pid, mode, stop, sink, outdated)
+}
+
+/// Without a volume the sound is passed on as it was recorded.
+pub fn capture_with(
+    mut volume: Option<MasterVolume>,
+    pid: u32,
+    mode: PROCESS_LOOPBACK_MODE,
+    stop: &AtomicBool,
+    sink: &mut dyn FnMut(&[f32], u64),
+    outdated: impl Fn() -> bool,
+) -> Result<()> {
     let client = activate(pid, mode)?;
-    let format = WAVEFORMATEX {
-        wFormatTag: 3, // IEEE float
-        nChannels: 2,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 8,
-        nBlockAlign: 8,
-        wBitsPerSample: 32,
-        cbSize: 0,
-    };
     unsafe {
         client
             .Initialize(
@@ -357,7 +418,7 @@ fn capture(
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 200_000,
                 0,
-                &format,
+                &FORMAT,
                 None,
             )
             .context("Audioformat abgelehnt")?;
@@ -366,7 +427,6 @@ fn capture(
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let result = (|| {
-            let mut volume = MasterVolume::new();
             let mut silence = Vec::new();
             let mut last_check = Instant::now();
             while !stop.load(Relaxed) {
@@ -379,13 +439,16 @@ fn capture(
                         silence.resize(len, 0.0);
                         sink(&silence, qpc / 10);
                     } else {
-                        sink(volume.undo(std::slice::from_raw_parts(data as *const f32, len)), qpc / 10);
+                        let samples = std::slice::from_raw_parts(data as *const f32, len);
+                        sink(volume.as_mut().map_or(samples, |v| v.undo(samples)), qpc / 10);
                     }
                     capture.ReleaseBuffer(frames)?;
                 }
                 if last_check.elapsed() > Duration::from_secs(2) {
                     last_check = Instant::now();
-                    volume.refresh();
+                    if let Some(v) = &mut volume {
+                        v.refresh();
+                    }
                     if outdated() {
                         break;
                     }
@@ -438,7 +501,9 @@ mod tests {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let Ok(hz) = std::env::var("TONE_HZ").unwrap_or_default().parse::<f32>() else { return };
         let device = cpal::default_host().default_output_device().unwrap();
-        let config: cpal::StreamConfig = device.default_output_config().unwrap().into();
+        // Some devices put a filter over more channels.
+        let mut config: cpal::StreamConfig = device.default_output_config().unwrap().into();
+        config.channels = 2;
         let step = std::f32::consts::TAU * hz / config.sample_rate as f32;
         let (channels, mut phase) = (config.channels as usize, 0f32);
         let fill = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
@@ -488,7 +553,8 @@ mod tests {
             let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("{mode:?} {entries:?}: {levels:.3?}");
             for (level, expected) in levels.into_iter().zip(expected) {
-                assert!(if expected { (0.7..1.4).contains(&level) } else { level < 0.05 });
+                // Surround devices record stereo louder, see `volume_probe`.
+                assert!(if expected { (0.7..2.4).contains(&level) } else { level < 0.05 });
             }
         }
     }

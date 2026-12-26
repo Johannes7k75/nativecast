@@ -39,6 +39,10 @@ Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung kna
 - Mehr als 60 Bilder/s brauchen mehr Qualität (Mbit/s) und bei allen Zuschauern genug Rechenleistung.
 - Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
 
+### Während des Streams ändern
+
+Ton, Bild, Bildrate und Qualität lassen sich im laufenden Stream ändern. Zuschauer bleiben verbunden, beim Umschalten kann es kurz haken. Unter Linux öffnet **Anderes Bild wählen** den Systemdialog; bis zur Auswahl läuft das bisherige Bild weiter.
+
 ### Ton auswählen
 
 Ein Klick auf die Zeile **Ton** öffnet das Menü mit drei Möglichkeiten:
@@ -76,7 +80,7 @@ Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://ca
 
 ### Profile
 
-**Profil → Neues Profil…** speichert die aktuellen Einstellungen unter einem eigenen Namen, zum Beispiel für Filmabende oder ein bestimmtes Spiel. Es gibt beliebig viele Profile, und jedes lässt sich ändern, umbenennen und löschen.
+**Profil → Neues Profil…** speichert die aktuellen Einstellungen unter einem eigenen Namen, zum Beispiel für Filmabende oder ein bestimmtes Spiel. Es gibt beliebig viele Profile, und jedes lässt sich ändern, umbenennen und löschen. Weichen die Einstellungen vom gewählten Profil ab, erscheinen **Profil speichern** und **Verwerfen**, auch während eines Streams.
 
 - **Windows**: Das Profil merkt sich Monitor oder Fenster. Ist das Fenster nicht offen, fragt die App nach einem anderen Bild.
 - **Linux**: Beim ersten Start mit einem Profil fragt der Systemdialog nach dem Bild. Erlaubt man dort das Merken, startet das Profil danach ohne Rückfrage. **Neu wählen** öffnet den Dialog beim nächsten Start wieder.

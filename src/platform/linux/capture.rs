@@ -24,19 +24,16 @@ use gstreamer_video as gst_video;
 use std::{
     os::fd::{AsRawFd, OwnedFd},
     sync::{
-        Arc, LazyLock,
+        Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
-};
+use tokio::{sync::Semaphore, time::timeout};
 
 pub enum Capture {
     Portal { portal: Portal, node: u32, restore_token: Option<String> },
-    TestPattern,
+    TestPattern(u32),
 }
 
 impl Capture {
@@ -44,10 +41,14 @@ impl Capture {
     pub fn restore_token(&self) -> Option<&str> {
         match self {
             Self::Portal { restore_token, .. } => restore_token.as_deref(),
-            Self::TestPattern => None,
+            Self::TestPattern(_) => None,
         }
     }
 }
+
+const MAX_CLOSING: u32 = 100;
+/// Every session that is being closed holds one permit.
+static CLOSING: Semaphore = Semaphore::const_new(MAX_CLOSING as usize);
 
 /// One session with the portal on a D-Bus connection of its own. Leaving the
 /// bus makes the portal drop everything that belongs to it, also an open picker.
@@ -56,37 +57,32 @@ pub struct Portal {
     proxy: Screencast,
     session: Arc<Session<Screencast>>,
     rt: tokio::runtime::Handle,
-    turn: Option<OwnedSemaphorePermit>,
 }
 
 impl Portal {
     async fn open() -> Result<Self> {
-        // The previous session has to be gone, or its picker may block the new one.
-        static TURN: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
-        let turn = timed("previous session", timeout(Duration::from_secs(2), TURN.clone().acquire_owned())).await;
+        // Sessions that are being closed have to be gone, or their picker may
+        // block the new one. One that is still in use does not matter.
+        let closed = CLOSING.acquire_many(MAX_CLOSING);
+        let _ = timed("previous session", timeout(Duration::from_secs(2), closed)).await;
         let connection = timed("connect", zbus::Connection::session()).await.context("D-Bus nicht erreichbar")?;
         let proxy = timed("proxy", Screencast::with_connection(connection.clone()))
             .await
             .context("Desktop-Portal nicht erreichbar (xdg-desktop-portal nötig)")?;
         let session = timed("create_session", proxy.create_session(Default::default())).await?;
-        Ok(Self {
-            connection,
-            proxy,
-            session: Arc::new(session),
-            rt: tokio::runtime::Handle::current(),
-            turn: turn.ok().and_then(Result::ok),
-        })
+        Ok(Self { connection, proxy, session: Arc::new(session), rt: tokio::runtime::Handle::current() })
     }
 }
 
 impl Drop for Portal {
     fn drop(&mut self) {
-        let (connection, session, turn) = (self.connection.clone(), self.session.clone(), self.turn.take());
+        let (connection, session) = (self.connection.clone(), self.session.clone());
+        let closing = CLOSING.try_acquire().ok();
         self.rt.spawn(async move {
             // Also removes the desktop's "screen is being shared" indicator.
             let _ = timeout(Duration::from_secs(1), timed("close", session.close())).await;
             let _ = timeout(Duration::from_secs(1), connection.close()).await;
-            drop(turn);
+            drop(closing);
         });
     }
 }
@@ -114,8 +110,8 @@ pub fn list_sources() -> Vec<Source> {
 /// and a token from last time skips the picker if the source still exists.
 pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Capture> {
     gst::init()?;
-    if id == SourceId::TestPattern {
-        return Ok(Capture::TestPattern);
+    if let SourceId::TestPattern(height) = id {
+        return Ok(Capture::TestPattern(height));
     }
     let portal = Portal::open().await?;
     let persist = if remember.is_some() { PersistMode::ExplicitlyRevoked } else { PersistMode::DoNot };
@@ -245,8 +241,9 @@ impl Running {
                 );
                 (source, Some(fd))
             }
-            Capture::TestPattern => {
-                let caps = format!("video/x-raw,format=BGRx,width=1280,height=720,framerate={}/1", cfg.fps);
+            Capture::TestPattern(height) => {
+                let width = height * 16 / 9;
+                let caps = format!("video/x-raw,format=BGRx,width={width},height={height},framerate={}/1", cfg.fps);
                 (format!("videotestsrc name=src is-live=true pattern=smpte ! {caps}"), None)
             }
         };
@@ -429,6 +426,13 @@ mod tests {
         let start = Instant::now();
         drop(open(&rt, None));
         assert!(start.elapsed() < Duration::from_millis(1500));
+
+        // Another picture is chosen while the current one is still shown.
+        let current = open(&rt, None);
+        let start = Instant::now();
+        let next = open(&rt, None);
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        drop((current, next));
 
         // The picker never answers here, so only the token can succeed.
         let token = open(&rt, Some("")).restore_token().unwrap().to_owned();

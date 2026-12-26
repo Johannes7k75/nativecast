@@ -8,7 +8,7 @@ use crate::{
     profile::{self, Profile},
     proto::ShareCode,
     render::VideoRenderer,
-    share::{FPS, MBIT, Share, ShareConfig},
+    share::{FPS, MBIT, Settings, Share, ShareConfig},
     watch::{Watch, WatchStatus},
     web,
 };
@@ -45,6 +45,13 @@ enum Ask {
     Delete,
 }
 
+/// Where the restore token of the source that is being opened belongs.
+enum Renew {
+    Profile(String),
+    /// Into the current profile, once the user saves it.
+    Unsaved,
+}
+
 type SharedNode = Arc<Mutex<Option<Result<Arc<Node>, String>>>>;
 
 pub struct App {
@@ -63,8 +70,11 @@ pub struct App {
     profile: Option<usize>,
     ask: Option<Ask>,
     name_input: String,
-    /// Profile that waits for the restore token of the running share.
-    renew: Option<String>,
+    renew: Option<Renew>,
+    /// Restore token of a picture that differs from the one in the profile.
+    new_source: Option<String>,
+    /// Compared with `ShareStatus::sources`.
+    seen_sources: u32,
     fps: u32,
     mbit: u32,
     share: Option<Arc<Share>>,
@@ -147,6 +157,8 @@ impl App {
             name_input: String::new(),
             renew: None,
             web_url: cfg.get("web_url").unwrap_or_default().to_owned(),
+            new_source: None,
+            seen_sources: 0,
             fps: cfg.get_num("fps").unwrap_or(60).clamp(*FPS.start(), *FPS.end()),
             mbit: cfg.get_num("mbit").unwrap_or(15).clamp(*MBIT.start(), *MBIT.end()),
             cfg,
@@ -173,19 +185,38 @@ impl App {
     fn start_share(&mut self, ctx: &egui::Context) {
         let (Some(node), Some(source)) = (self.node(), self.sources.get(self.source)) else { return };
         let used = self.profile.map(|i| &self.profiles[i]);
-        let cfg = ShareConfig {
-            source: source.id,
-            fps: self.fps,
-            bitrate: self.mbit * 1_000_000,
-            audio: self.audio.clone(),
-            remember: used.map(|p| p.source.clone()),
-        };
-        self.renew = used.filter(|_| !cfg!(windows)).map(|p| p.name.clone());
+        let new = self.new_source.take();
+        self.renew = used.filter(|_| !cfg!(windows)).map(|p| match new {
+            Some(_) => Renew::Unsaved,
+            None => Renew::Profile(p.name.clone()),
+        });
+        let remember = used.map(|p| new.unwrap_or_else(|| p.source.clone()));
+        let cfg = ShareConfig { source: source.id, settings: self.settings(), remember };
+        self.seen_sources = 0;
         self.share_error = None;
         let ctx = ctx.clone();
         let share = Share::start(self.rt.handle(), cfg, move || ctx.request_repaint());
         node.set_share(Some(share.clone()));
         self.share = Some(share);
+    }
+
+    fn settings(&self) -> Settings {
+        Settings { fps: self.fps, bitrate: self.mbit * 1_000_000, audio: self.audio.clone() }
+    }
+
+    fn stop_share(&mut self) {
+        match self.node() {
+            Some(node) => node.set_share(None),
+            None => self.share.iter().for_each(|s| s.stop()),
+        }
+        self.share = None;
+    }
+
+    /// Linux: lets the user pick another picture for the running stream.
+    fn change_picture(&mut self, share: &Share) {
+        // Only a profile has a place for the restore token.
+        self.renew = self.profile.map(|_| Renew::Unsaved);
+        share.change_source(share.source(), self.profile.map(|_| String::new()));
     }
 
     fn start_watch(&mut self, ctx: &egui::Context, code: ShareCode) {
@@ -276,12 +307,23 @@ impl App {
 
     /// Applies a profile, or keeps the current settings without one.
     fn select_profile(&mut self, index: Option<usize>) {
+        let other_picture = self.new_source.take().is_some() || index != self.profile;
         self.profile = index;
         self.ask = None;
         let used = index.map(|i| self.profiles[i].clone());
         self.cfg.set("last_profile", used.as_ref().map_or("", |p| &p.name));
-        let Some(p) = used else { return };
+        let Some(p) = used else {
+            self.renew = None;
+            return;
+        };
         (self.audio, self.fps, self.mbit) = (p.audio, p.fps, p.mbit);
+        if let Some(share) = self.share.as_ref().filter(|_| !cfg!(windows))
+            && other_picture
+            && !p.source.is_empty()
+        {
+            share.change_source(share.source(), Some(p.source.clone()));
+            self.renew = Some(Renew::Profile(p.name.clone()));
+        }
         if cfg!(windows) && !p.source.is_empty() {
             // Without a match nothing is selected, rather than something wrong.
             self.source = platform::find_source(&self.sources, &p.source).unwrap_or(usize::MAX);
@@ -293,7 +335,7 @@ impl App {
         let saved = self.profile.map(|i| self.profiles[i].source.clone()).unwrap_or_default();
         let source = match self.sources.get(self.source) {
             Some(s) if cfg!(windows) => s.key.clone(),
-            _ => saved,
+            _ => self.new_source.clone().unwrap_or(saved),
         };
         Profile { name, source, audio: self.audio.clone(), fps: self.fps, mbit: self.mbit }
     }
@@ -313,16 +355,28 @@ impl App {
     fn save_profile(&mut self) {
         if let Some(i) = self.profile {
             self.profiles[i] = self.as_profile(self.profiles[i].name.clone());
+            self.new_source = None;
             profile::save(&mut self.cfg, &self.profiles);
         }
     }
 
-    /// The portal hands out a new token with every start.
+    /// The portal hands out a new token for every source it opens.
     fn renew_source(&mut self) {
-        let Some(status) = self.share.as_ref().map(|s| s.status()).filter(|s| s.ready) else { return };
-        if let Some(name) = self.renew.take() {
-            profile::set_source(&mut self.cfg, &name, status.restore_token.unwrap_or_default());
-            self.profiles = profile::load(&self.cfg);
+        let Some(status) = self.share.as_ref().map(|s| s.status()) else { return };
+        if status.sources != self.seen_sources {
+            self.seen_sources = status.sources;
+            let token = status.restore_token.unwrap_or_default();
+            match self.renew.take() {
+                Some(Renew::Profile(name)) => {
+                    profile::set_source(&mut self.cfg, &name, token);
+                    self.profiles = profile::load(&self.cfg);
+                }
+                Some(Renew::Unsaved) => self.new_source = Some(token),
+                None => {}
+            }
+        } else if status.ready && !status.picking {
+            // Cancelled or failed.
+            self.renew = None;
         }
     }
 
@@ -347,9 +401,6 @@ impl App {
                 if ui.button("Neues Profil…").clicked() {
                     self.ask = Some(Ask::NewName);
                     self.name_input.clear();
-                }
-                if ui.add_enabled(changed, egui::Button::new("Änderungen speichern")).clicked() {
-                    self.save_profile();
                 }
                 if ui.add_enabled(used, egui::Button::new("Umbenennen…")).clicked() {
                     self.ask = Some(Ask::Rename);
@@ -392,12 +443,19 @@ impl App {
                     && (clicked || entered)
                 {
                     match current {
-                        Some(i) => self.profiles[i].name.clone_from(name),
+                        Some(i) => {
+                            if let Some(Renew::Profile(pending)) = &mut self.renew
+                                && *pending == self.profiles[i].name
+                            {
+                                pending.clone_from(name);
+                            }
+                            self.profiles[i].name.clone_from(name);
+                        }
                         None => {
                             let mut new = self.as_profile(name.clone());
                             if !cfg!(windows) {
                                 // A token belongs to one profile, because it works only once.
-                                new.source.clear();
+                                new.source = self.new_source.take().unwrap_or_default();
                             }
                             self.profiles.push(new);
                             self.profile = Some(self.profiles.len() - 1);
@@ -421,14 +479,30 @@ impl App {
     }
 
     fn source_row(&mut self, ui: &mut egui::Ui, width: f32) {
+        if let Some(share) = self.share.clone().filter(|_| !cfg!(windows)) {
+            ui.horizontal(|ui| {
+                if share.status().picking {
+                    ui.spinner();
+                    ui.label("Auswahl im Systemdialog…");
+                    if ui.button("Abbrechen").clicked() {
+                        share.cancel_change();
+                    }
+                } else if ui.button("Anderes Bild wählen").clicked() {
+                    self.change_picture(&share);
+                }
+            });
+            return;
+        }
         if !cfg!(windows) {
-            let remembered = self.profile.filter(|&i| !self.profiles[i].source.is_empty());
+            let source = |i: usize| self.new_source.as_ref().unwrap_or(&self.profiles[i].source);
+            let remembered = self.profile.filter(|&i| !source(i).is_empty());
             ui.horizontal(|ui| match (remembered, self.profile) {
                 (Some(i), _) => {
                     ui.label("Wie beim letzten Mal");
                     let button =
                         ui.button("Neu wählen").on_hover_text("Beim nächsten Start fragt der Systemdialog wieder");
                     if button.clicked() {
+                        self.new_source = None;
                         self.profiles[i].source.clear();
                         profile::save(&mut self.cfg, &self.profiles);
                     }
@@ -546,7 +620,8 @@ impl App {
         }
     }
 
-    fn share_setup(&mut self, ui: &mut egui::Ui) {
+    /// All settings. They can also be changed while streaming.
+    fn settings_rows(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width() - 90.0;
         egui::Grid::new("setup").num_columns(2).min_col_width(70.0).show(ui, |ui| {
             ui.label("Profil");
@@ -586,6 +661,21 @@ impl App {
                 self.cfg.set("mbit", self.mbit);
             }
             ui.end_row();
+
+            // Below the settings, so that nothing moves away under the pointer.
+            if self.ask.is_none() && self.profile_changed() {
+                ui.label("");
+                ui.horizontal(|ui| {
+                    let save = egui::Button::new(RichText::new("Profil speichern").color(Color32::WHITE)).fill(ACCENT);
+                    if ui.add(save).clicked() {
+                        self.save_profile();
+                    }
+                    if ui.button("Verwerfen").on_hover_text("Zurück zum gespeicherten Profil").clicked() {
+                        self.select_profile(self.profile);
+                    }
+                });
+                ui.end_row();
+            }
         });
         ui.weak("Upload-Bedarf: Qualität × Zuschauer. Bei Engpässen wird automatisch reduziert.");
         // On Linux our own playback is never part of the stream.
@@ -599,6 +689,11 @@ impl App {
         if !source && self.profile.is_some() {
             ui.colored_label(WARN, "Das Bild dieses Profils ist gerade nicht verfügbar. Bitte wähle ein anderes.");
         }
+    }
+
+    fn share_setup(&mut self, ui: &mut egui::Ui) {
+        self.settings_rows(ui);
+        let source = self.sources.get(self.source).is_some();
         if let Some(e) = &self.share_error {
             ui.colored_label(BAD, e);
         }
@@ -618,20 +713,18 @@ impl App {
             self.share = None;
             return;
         }
-        let Some(node) = self.node() else { return };
         if !status.ready {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Warte auf die Auswahl im Systemdialog…");
             });
             if ui.button("Abbrechen").clicked() {
-                node.set_share(None);
-                self.share = None;
+                self.stop_share();
             }
             return;
         }
         ui.label("Diesen Code verschicken (er bleibt immer gleich):");
-        let code = node.code.to_string();
+        let code = self.node().map(|n| n.code.to_string()).unwrap_or_default();
         ui.add(egui::Label::new(RichText::new(&code).monospace().small()).wrap());
         let just_copied = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         ui.horizontal(|ui| {
@@ -642,11 +735,10 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_secs(2));
             }
             if ui.button("Stream beenden").clicked() {
-                node.set_share(None);
-                self.share = None;
+                self.stop_share();
             }
         });
-        if let Some(link) = web::link(&self.web_url, &node.code) {
+        if let Some(link) = self.node().and_then(|n| web::link(&self.web_url, &n.code)) {
             let just_copied = self.link_copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
             let text = if just_copied { "Kopiert" } else { "Link für den Browser kopieren" };
             if ui.button(text).on_hover_text("Zum Zuschauen ohne nativecast").clicked() {
@@ -676,6 +768,21 @@ impl App {
                 ui.label(RichText::new(&v.name).strong());
                 ui.label(path_label(v.relay, v.rtt_ms));
             });
+        }
+        if self.share.is_none() {
+            return;
+        }
+        ui.separator();
+        self.settings_rows(ui);
+        if let Some(e) = &status.source_error {
+            ui.colored_label(WARN, format!("Bild nicht gewechselt: {e}"));
+        }
+        share.set_settings(self.settings());
+        // Linux has only one entry, there `change_picture` asks the portal.
+        if let Some(source) = self.sources.get(self.source)
+            && source.id != share.source()
+        {
+            share.change_source(source.id, None);
         }
     }
 
@@ -1063,8 +1170,11 @@ mod tests {
 
         h.click_text("30");
         assert!(h.shows("Filmabend (geändert)"));
-        h.click_text("Profil");
-        h.click_text("Änderungen speichern");
+        h.click_text("Verwerfen");
+        assert!(h.app.fps == 144 && !h.shows("Profil speichern"));
+        h.click_text("30");
+        h.click_text("Profil speichern");
+        assert!(!h.shows("Profil speichern"));
         assert_eq!(profile::load(&h.app.cfg)[0].fps, 30);
         assert_eq!(h.app.cfg.get("last_profile"), Some("Filmabend"));
 
@@ -1088,7 +1198,8 @@ mod tests {
         h.click_text("Ganzes System ohne Discord");
         // Opening the menu asks the real system.
         h.app.audio_sources = ["firefox", "mpv", "device:OpenXLR Music"].map(String::from).into();
-        h.frame(vec![]);
+        // It may have found nothing. The menu then grows over a few frames.
+        (0..5).for_each(|_| h.frame(vec![]));
         assert!(h.shows("Programme") && h.shows("Kanäle und Ausgabegeräte"));
         h.click_text("mpv");
         assert_eq!(h.app.audio.exclude, ["Discord", "mpv"]);
@@ -1106,5 +1217,51 @@ mod tests {
 
         h.click_text("Kein Ton");
         assert!(!h.app.audio.wants(&["ytm-rs"], false) && !h.shows("Programme"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_and_picture_can_be_changed_while_streaming() {
+        let mut h = Harness::new(0);
+        let id = platform::SourceId::TestPattern(720);
+        h.app.sources = vec![Source { id, label: "Testbild".into(), key: String::new() }];
+        let mut profile = h.app.as_profile("Filmabend".into());
+        profile.source = "old".into();
+        h.app.profiles = vec![profile];
+        profile::save(&mut h.app.cfg, &h.app.profiles);
+        h.app.profile = Some(0);
+        let cfg = ShareConfig { source: id, settings: h.app.settings(), remember: Some("old".into()) };
+        let share = Share::start(h.app.rt.handle(), cfg, || {});
+        h.app.share = Some(share.clone());
+        h.app.renew = Some(Renew::Profile("Filmabend".into()));
+        let wait = |sources| {
+            while share.status().sources < sources {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(1);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        // The test picture has no token, which is saved without asking after a start.
+        assert_eq!(profile::load(&h.app.cfg)[0].source, "");
+        assert!(!h.shows("Profil speichern"));
+
+        h.click_text("120");
+        assert_eq!(share.settings().fps, 120);
+        h.click_text("Profil speichern");
+        assert_eq!(profile::load(&h.app.cfg)[0].fps, 120);
+
+        // Another picture belongs to the profile only after saving.
+        h.app.profiles[0].source = "old".into();
+        h.click_text("Anderes Bild wählen");
+        wait(2);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.app.profiles[0].source == "old" && h.shows("Anderes Bild wählen"));
+        h.click_text("Profil speichern");
+        assert_eq!(h.app.profiles[0].source, "");
+
+        h.click_text("Stream beenden");
+        assert!(share.is_closed() && h.app.share.is_none());
     }
 }

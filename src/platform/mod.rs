@@ -27,9 +27,9 @@ pub enum SourceId {
     /// Linux: the desktop portal shows its own picker.
     #[cfg(target_os = "linux")]
     Portal,
-    /// Linux: synthetic picture for tests without a desktop session.
+    /// Linux: synthetic picture of this height for tests without a desktop session.
     #[cfg(target_os = "linux")]
-    TestPattern,
+    TestPattern(u32),
 }
 
 #[derive(Clone, PartialEq, Debug)]
