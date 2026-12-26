@@ -5,12 +5,12 @@ use crate::{
     config::Config,
     grab::Grab,
     net::{self, Node},
-    platform::{self, Source},
+    platform::{self, Limit, Source},
     profile::{self, Profile},
     proto::ShareCode,
     remote::{Phase, Policy},
     render::VideoRenderer,
-    share::{FPS, MBIT, Settings, Share, ShareConfig},
+    share::{FPS, HEIGHTS, MBIT, Settings, Share, ShareConfig, check_height},
     watch::{Watch, WatchStatus},
 };
 use eframe::{
@@ -84,6 +84,13 @@ pub struct App {
     seen_sources: u32,
     fps: u32,
     mbit: u32,
+    /// Largest height we transmit, 0 for the original size.
+    height: u32,
+    /// Largest height we want to receive, 0 for the original size. Without a
+    /// choice it is the size of the screen.
+    watch_height: Option<u32>,
+    /// The screen this window is on, in pixels.
+    screen: Limit,
     share: Option<Arc<Share>>,
     share_error: Option<String>,
     /// Viewers get control without being asked about.
@@ -171,6 +178,9 @@ impl App {
             seen_sources: 0,
             fps: cfg.get_num("fps").unwrap_or(60).clamp(*FPS.start(), *FPS.end()),
             mbit: cfg.get_num("mbit").unwrap_or(15).clamp(*MBIT.start(), *MBIT.end()),
+            height: check_height(cfg.get_num("height").unwrap_or(0)),
+            watch_height: cfg.get_num("watch_height").map(check_height),
+            screen: Limit::NONE,
             remote_auto: cfg.get("remote_auto") == Some("1"),
             cfg,
             share: None,
@@ -216,11 +226,16 @@ impl App {
     }
 
     fn settings(&self) -> Settings {
-        Settings { fps: self.fps, bitrate: self.mbit * 1_000_000, audio: self.audio.clone() }
+        let limit = Limit::from_height(self.height);
+        Settings { fps: self.fps, bitrate: self.mbit * 1_000_000, limit, audio: self.audio.clone() }
     }
 
     fn policy(&self) -> Policy {
         if self.remote_auto { Policy::Accept } else { Policy::Ask }
+    }
+
+    fn watch_limit(&self) -> Limit {
+        self.watch_height.map_or(self.screen, Limit::from_height)
     }
 
     fn stop_share(&mut self) {
@@ -255,6 +270,7 @@ impl App {
             // An immediate request would draw every picture twice.
             repaint.request_repaint_after(Duration::from_nanos(1))
         });
+        watch.set_limit(self.watch_limit());
         self.tiles.push(Tile { watch, renderer: Default::default(), remembered: false });
         self.code_input.clear();
         self.code_error = None;
@@ -322,7 +338,7 @@ impl App {
             self.renew = None;
             return;
         };
-        (self.audio, self.fps, self.mbit) = (p.audio, p.fps, p.mbit);
+        (self.audio, self.fps, self.mbit, self.height) = (p.audio, p.fps, p.mbit, p.height);
         if let Some(share) = self.share.as_ref().filter(|_| !cfg!(windows))
             && other_picture
             && !p.source.is_empty()
@@ -343,7 +359,7 @@ impl App {
             Some(s) if cfg!(windows) => s.key.clone(),
             _ => self.new_source.clone().unwrap_or(saved),
         };
-        Profile { name, source, audio: self.audio.clone(), fps: self.fps, mbit: self.mbit }
+        Profile { name, source, audio: self.audio.clone(), fps: self.fps, mbit: self.mbit, height: self.height }
     }
 
     fn profile_changed(&self) -> bool {
@@ -647,6 +663,22 @@ impl App {
             self.audio_row(ui, width);
             ui.end_row();
 
+            ui.label("Auflösung");
+            let before = self.height;
+            let combo = egui::ComboBox::from_id_salt("height").width(width).selected_text(height_label(self.height));
+            let response = combo.show_ui(ui, |ui| {
+                for height in std::iter::once(0).chain(HEIGHTS) {
+                    ui.selectable_value(&mut self.height, height, height_label(height));
+                }
+            });
+            response.response.on_hover_text(
+                "Mehr wird nie übertragen. Brauchen alle Zuschauer weniger, wird automatisch weniger übertragen.",
+            );
+            if self.height != before && self.profile.is_none() {
+                self.cfg.set("height", self.height);
+            }
+            ui.end_row();
+
             ui.label("Bilder/s");
             ui.horizontal(|ui| {
                 let before = self.fps;
@@ -821,6 +853,27 @@ impl App {
         if let Some(e) = &self.code_error {
             ui.colored_label(BAD, e);
         }
+        ui.horizontal(|ui| {
+            ui.label("Auflösung");
+            let auto = match self.screen {
+                Limit::NONE => "Automatisch".to_owned(),
+                Limit(w, h) => format!("Automatisch (Bildschirm: {w}×{h})"),
+            };
+            let label = |h: Option<u32>| h.map_or(auto.clone(), height_label);
+            let before = self.watch_height;
+            let combo = egui::ComboBox::from_id_salt("watch_height").width(ui.available_width() - 10.0);
+            let response = combo.selected_text(label(before)).show_ui(ui, |ui| {
+                for height in [None, Some(0)].into_iter().chain(HEIGHTS.map(Some)) {
+                    ui.selectable_value(&mut self.watch_height, height, label(height));
+                }
+            });
+            response.response.on_hover_text(
+                "Mehr brauchst du nicht. Der Host richtet sich nach dem Zuschauer, der am meisten braucht.",
+            );
+            if self.watch_height != before {
+                self.cfg.set("watch_height", self.watch_height.map_or("auto".into(), |h| h.to_string()));
+            }
+        });
         let recent = self.recent();
         if !recent.is_empty() {
             ui.weak("Zuletzt:");
@@ -1089,6 +1142,9 @@ impl eframe::App for App {
             self.position = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min).or(self.position);
         }
         self.renew_source();
+        self.screen = screen_size(&ctx).unwrap_or(self.screen);
+        let limit = self.watch_limit();
+        self.tiles.iter().for_each(|t| t.watch.set_limit(limit));
         let busy = !self.tiles.is_empty() || self.share.is_some();
         if busy != self.awake {
             self.awake = busy;
@@ -1154,6 +1210,19 @@ fn paint_notice(ui: &egui::Ui, rect: Rect, text: &str) {
     let place = Align2::CENTER_TOP.anchor_size(rect.center_top() + Vec2::new(0.0, 16.0), galley.size());
     ui.painter().rect_filled(place.expand(8.0), 6.0, Color32::from_black_alpha(190));
     ui.painter().galley(place.min, galley, Color32::WHITE);
+}
+
+fn height_label(height: u32) -> String {
+    match Limit::from_height(height) {
+        Limit::NONE => "Original".into(),
+        Limit(w, h) => format!("höchstens {w}×{h}"),
+    }
+}
+
+/// Pixels of the screen the window is on. Unknown until the window is shown.
+fn screen_size(ctx: &egui::Context) -> Option<Limit> {
+    let size = ctx.input(|i| i.viewport().monitor_size)? * ctx.pixels_per_point();
+    (size.x >= 320.0 && size.y >= 180.0).then(|| Limit(size.x.round() as u32, size.y.round() as u32))
 }
 
 fn card(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
@@ -1434,8 +1503,12 @@ mod tests {
         h.click_text("Verwerfen");
         assert!(h.app.fps == 144 && !h.shows("Profil speichern"));
         h.click_text("30");
+        // The host's choice comes first, the viewer's one says "Automatisch".
+        h.click_text("Original");
+        h.click_text("höchstens 1920×1080");
         h.click_text("Profil speichern");
         assert!(!h.shows("Profil speichern"));
+        assert_eq!(profile::load(&h.app.cfg)[0].height, 1080);
         assert_eq!(profile::load(&h.app.cfg)[0].fps, 30);
         assert_eq!(h.app.cfg.get("last_profile"), Some("Filmabend"));
 

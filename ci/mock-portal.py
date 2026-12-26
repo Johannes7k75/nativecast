@@ -5,8 +5,10 @@ Logs every call and whether the picker is open. Real portals close the sessions
 and requests of a client that leaves the bus, so this one does the same.
 The picker answers after a moment, unless MOCK_PORTAL_HOLD names an existing file.
 A valid restore token skips the picker and is replaced by a new one.
+MOCK_PORTAL_NODE is the PipeWire node that is shown as the picture.
 """
 import os
+import socket
 import time
 
 import gi
@@ -20,6 +22,7 @@ XML = """<node>
  <method name="CreateSession"><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
  <method name="SelectSources"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
  <method name="Start"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+ <method name="OpenPipeWireRemote"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="h" direction="out"/></method>
  <property name="version" type="u" access="read"/>
  <property name="AvailableSourceTypes" type="u" access="read"/>
  <property name="AvailableCursorModes" type="u" access="read"/>
@@ -80,7 +83,7 @@ def pick(session):
 
 
 def finish(session, sender, request):
-    streams = [(42, {})]
+    streams = [(int(os.environ.get("MOCK_PORTAL_NODE", 42)), {})]
     results = {}
     if sessions[session]["remote"]:
         monitors = [(50, (0, 0), (1920, 1080)), (51, (1920, 0), (2560, 1440))]
@@ -103,6 +106,11 @@ def on_call(_conn, sender, path, interface, method, args, invocation):
     if method.startswith("Notify"):
         log(method, *args[2:])
         return invocation.return_value(None)
+    if method == "OpenPipeWireRemote":
+        remote = socket.socket(socket.AF_UNIX)
+        remote.connect(os.environ["XDG_RUNTIME_DIR"] + "/pipewire-0")
+        fds = Gio.UnixFDList.new_from_array([remote.detach()])
+        return invocation.return_value_with_unix_fd_list(GLib.Variant("(h)", (0,)), fds)
     options = args[-1]
     unique = sender[1:].replace(".", "_")
     request = f"{PATH}/request/{unique}/{options.get('handle_token', 'none')}"

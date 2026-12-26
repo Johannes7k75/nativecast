@@ -4,7 +4,7 @@
 use super::{create_device, encode::Encoder, init_thread};
 use crate::{
     clock::now_us,
-    platform::{Source, SourceId, VideoConfig, VideoCtl, VideoSink},
+    platform::{Limit, Source, SourceId, VideoConfig, VideoCtl, VideoSink},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -43,7 +43,7 @@ use windows::{
 /// viewers are served even when the screen is static.
 const IDLE_REFRESH_US: u64 = 500_000;
 /// Hardware H.264 encoders commonly stop at this width.
-const MAX_WIDTH: i32 = 4096;
+const MAX_WIDTH: u32 = 4096;
 
 pub struct Capture(SourceId);
 
@@ -132,6 +132,22 @@ fn create_item(id: SourceId) -> Result<GraphicsCaptureItem> {
 /// Captures and encodes until stopped. Blocks the calling thread.
 pub fn run_video(capture: &Capture, cfg: &VideoConfig, ctl: &VideoCtl, sink: Arc<dyn VideoSink>) -> Result<()> {
     init_thread()?;
+    while !ctl.stop.load(Relaxed) {
+        capture_one_size(capture, cfg, ctl, sink.clone())?;
+    }
+    Ok(())
+}
+
+/// Size to encode a picture with.
+fn output_size(size: SizeInt32, limit: Limit) -> (u32, u32) {
+    let (width, height) = (size.Width as u32, size.Height as u32);
+    // 4:2:0 needs even dimensions; the crop is at most one pixel.
+    limit.and(Limit(MAX_WIDTH, u32::MAX)).shrink(width, height).unwrap_or((width & !1, height & !1))
+}
+
+/// Returns when stopped, or when a changed limit asks for another size. Starting
+/// over then delivers a first picture even if nothing moves on the screen.
+fn capture_one_size(capture: &Capture, cfg: &VideoConfig, ctl: &VideoCtl, sink: Arc<dyn VideoSink>) -> Result<()> {
     let (device, ctx) = create_device()?;
     let item = create_item(capture.0)?;
     let rt_device: IDirect3DDevice =
@@ -202,7 +218,15 @@ pub fn run_video(capture: &Capture, cfg: &VideoConfig, ctl: &VideoCtl, sink: Arc
             continue;
         }
         if stage.is_none() && pending.is_some() {
-            let s = Stage::new(&device, &ctx, size, cfg.fps, ctl.bitrate.load(Relaxed), sink.clone())?;
+            let s = Stage::new(
+                &device,
+                &ctx,
+                size,
+                output_size(size, *ctl.limit.lock().unwrap()),
+                cfg.fps,
+                ctl.bitrate.load(Relaxed),
+                sink.clone(),
+            )?;
             sink.started(s.width, s.height, s.encoder.name());
             stage = Some(s);
             fresh = true;
@@ -210,6 +234,9 @@ pub fn run_video(capture: &Capture, cfg: &VideoConfig, ctl: &VideoCtl, sink: Arc
             ctl.want_key.store(true, Relaxed);
         }
         let Some(stage) = &mut stage else { continue };
+        if (stage.width, stage.height) != output_size(size, *ctl.limit.lock().unwrap()) {
+            return Ok(());
+        }
         stage.encoder.check()?;
         stage.encoder.set_bitrate(ctl.bitrate.load(Relaxed));
 
@@ -269,14 +296,12 @@ impl Stage {
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         size: SizeInt32,
+        (width, height): (u32, u32),
         fps: u32,
         bitrate: u32,
         sink: Arc<dyn VideoSink>,
     ) -> Result<Self> {
-        // 4:2:0 needs even dimensions; the crop is at most one pixel.
-        let scale = (MAX_WIDTH as f64 / size.Width as f64).min(1.0);
-        let width = (size.Width as f64 * scale) as u32 & !1;
-        let height = (size.Height as f64 * scale) as u32 & !1;
+        let whole = (size.Width as u32 & !1, size.Height as u32 & !1);
         let video_device: ID3D11VideoDevice = device.cast()?;
         let video_ctx: ID3D11VideoContext1 = ctx.cast()?;
         let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
@@ -293,7 +318,7 @@ impl Stage {
         unsafe {
             let enumerator = video_device.CreateVideoProcessorEnumerator(&desc)?;
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
-            if scale == 1.0 {
+            if (width, height) == whole {
                 let crop = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
                 video_ctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&crop));
             }

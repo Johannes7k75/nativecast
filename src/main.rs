@@ -20,6 +20,7 @@ mod watch;
 
 use anyhow::{Context, Result, bail};
 use audio_select::{AudioSelection, Mode};
+use platform::Limit;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
@@ -33,12 +34,14 @@ nativecast – Desktop-Streaming in nativer Auflösung
       --source N    Quelle aus der Liste (Standard: 0)
       --fps N       Bilder pro Sekunde, 5 bis 240 (Standard: 60)
       --mbit N      Bitrate (Standard: 15)
+      --max-height N  höchste Auflösung, z. B. 1080 (Standard: 0, also Original)
       --audio-include A,B  nur diese Tonquellen übertragen, siehe „sources“
       --audio-exclude A,B  diese Tonquellen auslassen (Standard: Discord)
       --no-audio    ohne Ton
   nativecast watch CODE [Optionen] ohne Fenster empfangen, zeigt Messwerte
       --mute        ohne Ton
       --snapshot F  letztes Bild als PPM speichern
+      --max-height N  höchste Auflösung, die gebraucht wird, z. B. 1080
   Beide:
       --seconds N   nach N Sekunden beenden
 ";
@@ -167,7 +170,7 @@ fn cli_share(mut args: Args) -> Result<()> {
     } else {
         source
     };
-    let (fps, mbit) = saved.as_ref().map_or((60, 15), |p| (p.fps, p.mbit));
+    let (fps, mbit, height) = saved.as_ref().map_or((60, 15, 0), |p| (p.fps, p.mbit, p.height));
     let mut audio = saved.as_ref().map_or_else(AudioSelection::default, |p| p.audio.clone());
     let names = |list: String| list.split(',').map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect();
     if let Some(list) = args.value("--audio-include")? {
@@ -186,6 +189,7 @@ fn cli_share(mut args: Args) -> Result<()> {
         settings: share::Settings {
             fps: args.number("--fps", fps)?.clamp(*share::FPS.start(), *share::FPS.end()),
             bitrate: args.number("--mbit", mbit)?.clamp(1, 200) * 1_000_000,
+            limit: Limit::from_height(share::check_height(args.number("--max-height", height)?)),
             audio,
         },
         remember: saved.map(|p| p.source),
@@ -228,6 +232,7 @@ fn cli_share(mut args: Args) -> Result<()> {
 fn cli_watch(mut args: Args) -> Result<()> {
     let mute = args.flag("--mute");
     let snapshot = args.value("--snapshot")?;
+    let limit = Limit::from_height(share::check_height(args.number("--max-height", 0)?));
     let seconds = args.number("--seconds", u32::MAX)?;
     if args.0.is_empty() {
         bail!("Code fehlt");
@@ -238,6 +243,7 @@ fn cli_watch(mut args: Args) -> Result<()> {
     let rt = runtime();
     let node = start_node(&rt)?;
     let watch = watch::Watch::start(rt.handle(), node.clone(), code, || {});
+    watch.set_limit(limit);
     if mute {
         watch.set_volume(0.0);
     }

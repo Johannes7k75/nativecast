@@ -3,7 +3,7 @@
 use crate::{
     audio_select::{AudioSelection, Mode},
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
-    platform::{self, SourceId, VideoConfig, VideoCtl, VideoSink},
+    platform::{self, Limit, SourceId, VideoConfig, VideoCtl, VideoSink},
     proto, remote,
 };
 use anyhow::Result;
@@ -27,11 +27,21 @@ const MIN_BITRATE: u32 = 1_500_000;
 pub const FPS: RangeInclusive<u32> = 5..=240;
 pub const MBIT: RangeInclusive<u32> = 3..=60;
 
+/// Picture heights offered as a limit.
+pub const HEIGHTS: [u32; 5] = [2160, 1440, 1080, 720, 480];
+
+/// Corrects a height from a file or the command line. 0 means no limit.
+pub fn check_height(height: u32) -> u32 {
+    if height == 0 { 0 } else { height.clamp(180, 4320) }
+}
+
 /// What can be changed at any time.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub fps: u32,
     pub bitrate: u32,
+    /// Never send more than this, whatever viewers ask for.
+    pub limit: Limit,
     pub audio: AudioSelection,
 }
 
@@ -79,6 +89,8 @@ struct Viewer {
     skipping: AtomicBool,
     overruns: AtomicU32,
     abort_epoch: Notify,
+    /// What this viewer can make use of.
+    limit: Mutex<Limit>,
 }
 
 impl Viewer {
@@ -231,6 +243,7 @@ impl Share {
             skipping: AtomicBool::new(true),
             overruns: AtomicU32::new(0),
             abort_epoch: Notify::new(),
+            limit: Default::default(),
         });
         self.viewers.lock().unwrap().push(viewer.clone());
         if self.is_closed() {
@@ -242,8 +255,16 @@ impl Share {
         let control_loop = async {
             let mut b = [0u8];
             while control.read_exact(&mut b).await.is_ok() {
-                if b[0] == proto::CTRL_KEYFRAME {
-                    self.request_key();
+                match b[0] {
+                    proto::CTRL_KEYFRAME => self.request_key(),
+                    proto::CTRL_LIMIT => {
+                        let mut size = [0u8; 4];
+                        if control.read_exact(&mut size).await.is_err() {
+                            break;
+                        }
+                        *viewer.limit.lock().unwrap() = proto::parse_limit(size);
+                    }
+                    _ => {}
                 }
             }
         };
@@ -267,6 +288,15 @@ impl Share {
         conn.close(VarInt::from_u32(0), b"");
         self.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, &viewer));
         (self.repaint)();
+    }
+
+    /// There is one encoder for everybody, so the most demanding viewer decides,
+    /// up to what the host allows. The others scale the picture down themselves.
+    /// Nothing without viewers.
+    fn limit(&self) -> Option<Limit> {
+        let host = self.settings.lock().unwrap().limit;
+        let wanted = self.viewers.lock().unwrap().iter().map(|v| *v.limit.lock().unwrap()).reduce(Limit::or);
+        Some(host.and(wanted?))
     }
 
     fn request_key(&self) {
@@ -464,6 +494,7 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
     let mut opening: Option<Opening> = None;
     let mut active = share.settings();
     let mut wanted = active.clone();
+    let mut limit_wanted = (active.limit, Instant::now());
     let mut wanted_since = Instant::now();
     let mut rate = RateControl::new(active.bitrate);
 
@@ -550,6 +581,14 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             (share.repaint)();
         } else if let Some(e) = &mut engine {
             e.ctl.bitrate.store(rate.current, Relaxed);
+            // A new viewer says a moment later what it needs. Without the pause
+            // the picture would change twice for everybody.
+            let limit = share.limit().unwrap_or(limit_wanted.0);
+            if limit != limit_wanted.0 {
+                limit_wanted = (limit, Instant::now());
+            } else if limit_wanted.1.elapsed() >= SETTLE {
+                *e.ctl.limit.lock().unwrap() = limit;
+            }
             if new_audio {
                 e.restart_audio(&share, &active.audio).await;
             }
@@ -591,6 +630,7 @@ fn start_video(
     let ctl = Arc::new(VideoCtl::default());
     ctl.bitrate.store(bitrate, Relaxed);
     ctl.want_key.store(true, Relaxed);
+    *ctl.limit.lock().unwrap() = share.limit().unwrap_or(share.settings().limit);
     *share.ctl.lock().unwrap() = ctl.clone();
     let (share, ctl2, capture) = (share.clone(), ctl.clone(), capture.clone());
     let video = std::thread::Builder::new()
@@ -753,7 +793,7 @@ mod tests {
         };
         let (host, viewer) = (node("host"), node("viewer"));
         let only = |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![] };
-        let mut settings = Settings { fps: 30, bitrate: 5_000_000, audio: only("firefox") };
+        let mut settings = Settings { fps: 30, bitrate: 5_000_000, limit: Limit::NONE, audio: only("firefox") };
         let source = SourceId::TestPattern(720);
         let share =
             Share::start(rt.handle(), ShareConfig { source, settings: settings.clone(), remember: None }, || {});
@@ -805,10 +845,81 @@ mod tests {
         settings.audio = only("mpv");
         share.set_settings(settings);
         wait("sound again", &|| watch.take_peak() > 0.2);
+
         assert_eq!(share.viewers().len(), 1);
         watch.stop();
         host.set_share(None);
         // See `main` for what happens if the process ends too early.
+        let start = Instant::now();
+        while Arc::strong_count(&share) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    /// Run by ci/e2e-linux.sh. Slow pictures, so that any computer can keep up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs an encoder"]
+    fn the_most_demanding_viewer_decides_the_size() {
+        use crate::{config::Config, net, watch::*};
+        let rt = crate::runtime();
+        let node = |name: &str| {
+            let (secret, token) = net::load_identity(&mut Config::in_memory());
+            rt.block_on(net::Node::start(secret, token, name.into())).unwrap()
+        };
+        let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
+        let mut settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio };
+        let cfg = ShareConfig { source: SourceId::TestPattern(1440), settings: settings.clone(), remember: None };
+        let share = Share::start(rt.handle(), cfg, || {});
+        let host = node("host");
+        host.set_share(Some(share.clone()));
+        let join = |name: &str, limit| {
+            let watch = Watch::new(host.code, || {});
+            watch.set_limit(limit);
+            rt.spawn(run(watch.clone(), node(name)));
+            watch
+        };
+        // Also notices when the picture takes a detour.
+        let sizes = Mutex::new(vec![]);
+        let wait = |what: &str, size: (u32, u32), watches: &[&Arc<Watch>]| {
+            let start = Instant::now();
+            let mut good = 0;
+            while good < 12 {
+                let encoded = share.status().format.map(|(w, h, _)| (w, h));
+                let shown = |w: &&Arc<Watch>| w.frame().map(|f| (f.width, f.height)) == Some(size);
+                good = if encoded == Some(size) && watches.iter().all(shown) { good + 1 } else { 0 };
+                let mut sizes = sizes.lock().unwrap();
+                if encoded.is_some() && sizes.last() != Some(&encoded) {
+                    sizes.push(encoded);
+                }
+                assert!(start.elapsed() < Duration::from_secs(25), "{what}: {sizes:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!("{what}: {} ms", start.elapsed().as_millis());
+        };
+        let a = join("a", Limit(1920, 1080));
+        wait("smaller screen", (1920, 1080), &[&a]);
+        let b = join("b", Limit(1280, 720));
+        wait("even smaller screen", (1920, 1080), &[&a, &b]);
+        b.set_limit(Limit::NONE);
+        wait("no limit", (2560, 1440), &[&a, &b]);
+        settings.limit = Limit::from_height(720);
+        share.set_settings(settings.clone());
+        wait("limit of the host", (1280, 720), &[&a, &b]);
+        settings.limit = Limit::NONE;
+        share.set_settings(settings);
+        wait("no limit again", (2560, 1440), &[&a, &b]);
+        b.stop();
+        wait("only the smaller screen is left", (1920, 1080), &[&a]);
+        a.set_limit(Limit(1080, 1920));
+        wait("upright screen", (1080, 608), &[&a]);
+        println!("encoder: {:?}", share.status().format);
+        let widths: Vec<_> = sizes.lock().unwrap().iter().map(|s| s.unwrap().0).collect();
+        assert_eq!(widths, [1920, 2560, 1280, 2560, 1920, 1080]);
+        a.stop();
+        host.set_share(None);
         let start = Instant::now();
         while Arc::strong_count(&share) > 1 {
             assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
@@ -835,7 +946,7 @@ mod tests {
         };
         let (host, viewer) = (node("host"), node("viewer"));
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
-        let settings = Settings { fps: 30, bitrate: 3_000_000, audio };
+        let settings = Settings { fps: 30, bitrate: 3_000_000, limit: Limit::NONE, audio };
         let cfg = ShareConfig { source: SourceId::TestPattern(360), settings, remember: None };
         let share = Share::start(rt.handle(), cfg, || {});
         host.set_share(Some(share.clone()));

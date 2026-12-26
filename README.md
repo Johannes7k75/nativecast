@@ -40,7 +40,13 @@ Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung kna
 
 ### Während des Streams ändern
 
-Ton, Bild, Bildrate und Qualität lassen sich im laufenden Stream ändern. Zuschauer bleiben verbunden, beim Umschalten kann es kurz haken. Unter Linux öffnet **Anderes Bild wählen** den Systemdialog; bis zur Auswahl läuft das bisherige Bild weiter.
+Ton, Bild, Auflösung, Bildrate und Qualität lassen sich im laufenden Stream ändern. Zuschauer bleiben verbunden, beim Umschalten kann es kurz haken. Unter Linux öffnet **Anderes Bild wählen** den Systemdialog; bis zur Auswahl läuft das bisherige Bild weiter.
+
+### Auflösung
+
+Der Host legt bei **Auflösung** fest, was höchstens übertragen wird. Jeder Zuschauer meldet außerdem, wie viel er braucht. Mit **Automatisch** ist das die Auflösung seines Bildschirms. Streamt jemand 2560×1440 und der einzige Zuschauer hat einen Bildschirm mit 1920×1080, werden also nur 1920×1080 übertragen.
+
+Bei mehreren Zuschauern bekommen alle dasselbe Bild: so groß, wie es der Zuschauer mit dem größten Bedarf braucht, aber nie größer als das Maximum des Hosts. Kleinere Bildschirme verkleinern es selbst. Zuschauer mit älteren Versionen melden nichts und zählen als „Original“. Vergrößert wird nie, und das Seitenverhältnis bleibt.
 
 ### Ton auswählen
 
