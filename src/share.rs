@@ -26,10 +26,17 @@ pub struct ShareConfig {
     pub fps: u32,
     pub bitrate: u32,
     pub audio: AudioSource,
+    /// Linux: ask the portal to remember the source. Holds the token of the
+    /// last time, or nothing to let the user choose.
+    pub remember: Option<String>,
 }
 
 #[derive(Clone, Default, Debug)]
 pub struct ShareStatus {
+    /// The source has been chosen.
+    pub ready: bool,
+    /// Shares the same source again without asking, see [`ShareConfig::remember`].
+    pub restore_token: Option<String>,
     /// Resolution and encoder name while encoding.
     pub format: Option<(u32, u32, String)>,
     pub error: Option<String>,
@@ -63,6 +70,7 @@ pub struct Share {
     frames: AtomicU32,
     bytes: AtomicU64,
     closed: AtomicBool,
+    stopped: Notify,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -80,6 +88,7 @@ impl Share {
             frames: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            stopped: Notify::new(),
             repaint: Box::new(repaint),
         });
         rt.spawn(supervise(share.clone()));
@@ -88,6 +97,7 @@ impl Share {
 
     pub fn stop(&self) {
         self.closed.store(true, Relaxed);
+        self.stopped.notify_one();
         self.ctl.lock().unwrap().stop.store(true, Relaxed);
         for v in self.viewers.lock().unwrap().drain(..) {
             v.conn.close(CLOSE_ENDED, b"ended");
@@ -246,8 +256,18 @@ struct Engine {
 
 /// Runs the encoder only while someone is watching and adapts its bitrate.
 async fn supervise(share: Arc<Share>) {
-    let capture = match platform::open_source(share.cfg.source).await {
-        Ok(c) => Arc::new(c),
+    let opened = tokio::select! {
+        opened = platform::open_source(share.cfg.source, share.cfg.remember.as_deref()) => opened,
+        // Dropping the request closes the picker.
+        _ = share.stopped.notified() => return,
+    };
+    let capture = match opened {
+        Ok(c) => {
+            let mut s = share.status.lock().unwrap();
+            s.ready = true;
+            s.restore_token = c.restore_token().map(str::to_owned);
+            Arc::new(c)
+        }
         Err(e) => {
             share.status.lock().unwrap().error = Some(format!("{e:#}"));
             share.stop();
@@ -255,6 +275,7 @@ async fn supervise(share: Arc<Share>) {
             return;
         }
     };
+    (share.repaint)();
     let mut engine: Option<Engine> = None;
     let mut last_viewer = Instant::now();
     let mut last_rate = Instant::now();

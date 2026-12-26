@@ -196,11 +196,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b60a01f4fbcba6a522ec4d285893bd0ce36f5987a8b3bf636e6aeb2d2acdf8ac"
 dependencies = [
  "bitflags 2.13.2",
+ "futures-channel",
  "futures-util",
  "getrandom 0.4.4",
+ "raw-window-handle",
  "serde",
  "serde_repr",
  "tokio",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "zbus",
 ]
 
@@ -3014,6 +3019,7 @@ dependencies = [
  "iroh",
  "opus",
  "pipewire",
+ "raw-window-handle",
  "tokio",
  "windows 0.101.0",
  "windows-core 0.101.0",

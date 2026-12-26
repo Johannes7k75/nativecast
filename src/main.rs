@@ -130,6 +130,7 @@ fn cli_share(mut args: Args) -> Result<()> {
         source: source.id,
         fps: args.number("--fps", 60)?.clamp(5, 240),
         bitrate: args.number("--mbit", 15)?.clamp(1, 200) * 1_000_000,
+        remember: None,
         audio: if args.flag("--no-audio") { AudioSource::Off } else { AudioSource::System },
     };
     let seconds = args.number("--seconds", u32::MAX)?;

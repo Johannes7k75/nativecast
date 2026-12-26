@@ -91,6 +91,7 @@ impl App {
         });
         let (secret, token) = net::load_identity(&mut cfg);
         let mut app = Self::offline(cfg, autostart);
+        platform::set_parent_window(app.rt.handle(), cc);
         app.sources = platform::list_sources();
         app.audio_apps = platform::list_audio_apps();
         let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
@@ -136,8 +137,13 @@ impl App {
 
     fn start_share(&mut self, ctx: &egui::Context) {
         let (Some(node), Some(source)) = (self.node(), self.sources.get(self.source)) else { return };
-        let cfg =
-            ShareConfig { source: source.id, fps: self.fps, bitrate: self.mbit * 1_000_000, audio: self.audio.clone() };
+        let cfg = ShareConfig {
+            source: source.id,
+            fps: self.fps,
+            bitrate: self.mbit * 1_000_000,
+            audio: self.audio.clone(),
+            remember: None,
+        };
         self.share_error = None;
         let ctx = ctx.clone();
         let share = Share::start(self.rt.handle(), cfg, move || ctx.request_repaint());
@@ -293,6 +299,17 @@ impl App {
             return;
         }
         let Some(node) = self.node() else { return };
+        if !status.ready {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Warte auf die Auswahl im Systemdialog…");
+            });
+            if ui.button("Abbrechen").clicked() {
+                node.set_share(None);
+                self.share = None;
+            }
+            return;
+        }
         ui.label("Diesen Code verschicken (er bleibt immer gleich):");
         let code = node.code.to_string();
         ui.add(egui::Label::new(RichText::new(&code).monospace().small()).wrap());
@@ -493,7 +510,7 @@ impl eframe::App for App {
         let busy = !self.tiles.is_empty() || self.share.is_some();
         if busy != self.awake {
             self.awake = busy;
-            platform::keep_awake(busy);
+            platform::keep_awake(self.rt.handle(), busy);
         }
 
         if self.tiles.is_empty() {

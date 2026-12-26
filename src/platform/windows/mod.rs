@@ -83,10 +83,13 @@ fn pack(high: u32, low: u32) -> u64 {
 }
 
 /// Keeps the display awake. Must be called from a thread that stays alive.
-pub fn keep_awake(on: bool) {
+pub fn keep_awake(_rt: &tokio::runtime::Handle, on: bool) {
     let flags = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
     unsafe { SetThreadExecutionState(flags) };
 }
+
+/// Only the picker of the Linux desktops needs to know our window.
+pub fn set_parent_window<T>(_rt: &tokio::runtime::Handle, _window: &T) {}
 
 /// Whether a remembered window position is still on a connected monitor.
 pub fn is_on_screen(x: i32, y: i32) -> bool {

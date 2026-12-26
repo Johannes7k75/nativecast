@@ -10,9 +10,12 @@ use crate::{
     platform::{Source, SourceId, VideoConfig, VideoCtl, VideoSink},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use ashpd::desktop::{
-    PersistMode, Session,
-    screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+use ashpd::{
+    desktop::{
+        PersistMode, Session,
+        screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+    },
+    zbus,
 };
 use bytes::Bytes;
 use gstreamer::{self as gst, prelude::*};
@@ -21,52 +24,114 @@ use gstreamer_video as gst_video;
 use std::{
     os::fd::{AsRawFd, OwnedFd},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
 
 pub enum Capture {
-    Portal { proxy: Screencast, session: Arc<Session<Screencast>>, node: u32, rt: tokio::runtime::Handle },
+    Portal { portal: Portal, node: u32, restore_token: Option<String> },
     TestPattern,
 }
 
-impl Drop for Capture {
-    fn drop(&mut self) {
-        if let Self::Portal { session, rt, .. } = self {
-            // Also removes the desktop's "screen is being shared" indicator.
-            let session = session.clone();
-            rt.spawn(async move { session.close().await });
+impl Capture {
+    /// Lets the next start use the same source without asking. Works once.
+    pub fn restore_token(&self) -> Option<&str> {
+        match self {
+            Self::Portal { restore_token, .. } => restore_token.as_deref(),
+            Self::TestPattern => None,
         }
     }
+}
+
+/// One session with the portal on a D-Bus connection of its own. Leaving the
+/// bus makes the portal drop everything that belongs to it, also an open picker.
+pub struct Portal {
+    connection: zbus::Connection,
+    proxy: Screencast,
+    session: Arc<Session<Screencast>>,
+    rt: tokio::runtime::Handle,
+    turn: Option<OwnedSemaphorePermit>,
+}
+
+impl Portal {
+    async fn open() -> Result<Self> {
+        // The previous session has to be gone, or its picker may block the new one.
+        static TURN: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+        let turn = timed("previous session", timeout(Duration::from_secs(2), TURN.clone().acquire_owned())).await;
+        let connection = timed("connect", zbus::Connection::session()).await.context("D-Bus nicht erreichbar")?;
+        let proxy = timed("proxy", Screencast::with_connection(connection.clone()))
+            .await
+            .context("Desktop-Portal nicht erreichbar (xdg-desktop-portal nötig)")?;
+        let session = timed("create_session", proxy.create_session(Default::default())).await?;
+        Ok(Self {
+            connection,
+            proxy,
+            session: Arc::new(session),
+            rt: tokio::runtime::Handle::current(),
+            turn: turn.ok().and_then(Result::ok),
+        })
+    }
+}
+
+impl Drop for Portal {
+    fn drop(&mut self) {
+        let (connection, session, turn) = (self.connection.clone(), self.session.clone(), self.turn.take());
+        self.rt.spawn(async move {
+            // Also removes the desktop's "screen is being shared" indicator.
+            let _ = timeout(Duration::from_secs(1), timed("close", session.close())).await;
+            let _ = timeout(Duration::from_secs(1), connection.close()).await;
+            drop(turn);
+        });
+    }
+}
+
+/// Reports how long a step took if NATIVECAST_DEBUG is set.
+async fn timed<T>(step: &str, future: impl Future<Output = T>) -> T {
+    if std::env::var_os("NATIVECAST_DEBUG").is_none() {
+        return future.await;
+    }
+    eprintln!("Portal: {step} …");
+    let start = Instant::now();
+    let result = future.await;
+    eprintln!("Portal: {step} {} ms", start.elapsed().as_millis());
+    result
 }
 
 pub fn list_sources() -> Vec<Source> {
     vec![Source { id: SourceId::Portal, label: "Auswahl im Systemdialog".into() }]
 }
 
-/// Shows the desktop's own picker and waits for the user's choice.
-pub async fn open_source(id: SourceId) -> Result<Capture> {
+/// Shows the desktop's own picker and waits for the user's choice. Dropping the
+/// future closes the picker.
+///
+/// With `remember` the choice can be repeated later through its restore token,
+/// and a token from last time skips the picker if the source still exists.
+pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Capture> {
     gst::init()?;
     if id == SourceId::TestPattern {
         return Ok(Capture::TestPattern);
     }
-    let proxy = Screencast::new().await.context("Desktop-Portal nicht erreichbar (xdg-desktop-portal nötig)")?;
-    let session = proxy.create_session(Default::default()).await?;
+    let portal = Portal::open().await?;
+    let persist = if remember.is_some() { PersistMode::ExplicitlyRevoked } else { PersistMode::DoNot };
     let options = SelectSourcesOptions::default()
         .set_cursor_mode(CursorMode::EMBEDDED)
         .set_sources(SourceType::MONITOR | SourceType::WINDOW)
         .set_multiple(false)
-        .set_persist_mode(PersistMode::DoNot);
-    proxy.select_sources(&session, options).await?;
-    let streams = proxy
-        .start(&session, None, Default::default())
+        .set_persist_mode(persist)
+        .set_restore_token(remember.filter(|t| !t.is_empty()));
+    timed("select_sources", portal.proxy.select_sources(&portal.session, options)).await?;
+    let streams = timed("start", portal.proxy.start(&portal.session, super::parent_window(), Default::default()))
         .await?
         .response()
         .map_err(|_| anyhow!("Auswahl abgebrochen"))?;
     let node = streams.streams().first().context("Keine Quelle ausgewählt")?.pipe_wire_node_id();
-    Ok(Capture::Portal { proxy, session: Arc::new(session), node, rt: tokio::runtime::Handle::current() })
+    Ok(Capture::Portal { portal, node, restore_token: streams.restore_token().map(str::to_owned) })
 }
 
 struct Candidate {
@@ -171,8 +236,9 @@ impl Running {
         sink: Arc<dyn VideoSink>,
     ) -> Result<Self> {
         let (source, remote) = match capture {
-            Capture::Portal { proxy, session, node, rt } => {
-                let fd = rt.block_on(proxy.open_pipe_wire_remote(session, Default::default()))?;
+            Capture::Portal { portal, node, .. } => {
+                let remote = portal.proxy.open_pipe_wire_remote(&portal.session, Default::default());
+                let fd = portal.rt.block_on(remote)?;
                 let source = format!(
                     "pipewiresrc name=src fd={} path={node} do-timestamp=true keepalive-time=500",
                     fd.as_raw_fd()
@@ -331,4 +397,45 @@ fn to_packet(sample: &gst::Sample, pipeline: &gst::Pipeline) -> Option<VideoPack
         key: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
         data: Bytes::copy_from_slice(&buffer.map_readable().ok()?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(rt: &tokio::runtime::Runtime, remember: Option<&str>) -> Capture {
+        rt.block_on(async { timeout(Duration::from_secs(5), open_source(SourceId::Portal, remember)).await })
+            .expect("the picker must open every time")
+            .unwrap()
+    }
+
+    /// Run by ci/portal-linux.sh, which provides ci/mock-portal.py.
+    #[test]
+    #[ignore = "needs the mock portal"]
+    fn picker_opens_again_after_a_stream_has_ended() {
+        let rt = crate::runtime();
+        for _ in 0..5 {
+            super::super::keep_awake(rt.handle(), true);
+            drop(open(&rt, None));
+            super::super::keep_awake(rt.handle(), false);
+        }
+
+        // Stopped while the picker is open.
+        let hold = std::env::var_os("MOCK_PORTAL_HOLD").unwrap();
+        std::fs::write(&hold, "").unwrap();
+        let pending = async { timeout(Duration::from_millis(700), open_source(SourceId::Portal, None)).await };
+        assert!(rt.block_on(pending).is_err());
+        std::fs::remove_file(&hold).unwrap();
+        let start = Instant::now();
+        drop(open(&rt, None));
+        assert!(start.elapsed() < Duration::from_millis(1500));
+
+        // The picker never answers here, so only the token can succeed.
+        let token = open(&rt, Some("")).restore_token().unwrap().to_owned();
+        std::fs::write(&hold, "").unwrap();
+        let next = open(&rt, Some(&token)).restore_token().unwrap().to_owned();
+        assert_ne!(token, next);
+        std::fs::remove_file(&hold).unwrap();
+        assert!(open(&rt, None).restore_token().is_none());
+    }
 }

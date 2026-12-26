@@ -47,7 +47,14 @@ const MAX_WIDTH: i32 = 4096;
 
 pub struct Capture(SourceId);
 
-pub async fn open_source(id: SourceId) -> Result<Capture> {
+impl Capture {
+    /// Sources are found again by name here, see `Source::key`.
+    pub fn restore_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+pub async fn open_source(id: SourceId, _remember: Option<&str>) -> Result<Capture> {
     ensure!(GraphicsCaptureSession::IsSupported().unwrap_or(false), "Windows 10 1903 oder neuer nötig");
     Ok(Capture(id))
 }
