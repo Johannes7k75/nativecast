@@ -24,6 +24,8 @@ pub const CLOSE_ENDED: VarInt = VarInt::from_u32(3);
 const MIN_BITRATE: u32 = 1_500_000;
 /// Public relays carry a few hundred kbit/s, and the sound needs 160 of them.
 const RELAY_BITRATE: u32 = 300_000;
+/// Nobody knows how fast the user's own relay is, so the stream starts low there.
+const OWN_RELAY_START: u32 = 4_000_000;
 
 /// Frame rates and qualities (Mbit/s) that can be chosen.
 pub const FPS: RangeInclusive<u32> = 5..=240;
@@ -63,8 +65,10 @@ pub struct ViewerInfo {
 /// How packets reach a viewer.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Path {
-    /// Desktop viewer, or browser on the user's own relay.
+    /// Desktop viewer.
     Iroh,
+    /// Browser on the user's own relay.
+    OwnRelay,
     /// Browser that is connected directly, bypassing iroh.
     WebDirect,
     /// Browser on a public relay. Those are slow, so it must not decide
@@ -372,6 +376,9 @@ async fn supervise(share: Arc<Share>) {
         }
 
         if engine.is_none() && watched && Instant::now() >= retry_at {
+            if share.viewers.lock().unwrap().iter().all(|v| v.path == Path::OwnRelay) {
+                rate.current = rate.current.min(OWN_RELAY_START);
+            }
             engine = Some(start_engine(&share, &capture, share.limit(rate.current)));
         } else if last_viewer.elapsed() > Duration::from_secs(3)
             && let Some(e) = engine.take()
@@ -514,11 +521,13 @@ struct RateControl {
     target: u32,
     current: u32,
     calm_secs: u32,
+    /// Whether there was congestion before. Until then the bitrate rises quickly.
+    congested: bool,
 }
 
 impl RateControl {
     fn new(target: u32) -> Self {
-        Self { target, current: target, calm_secs: 0 }
+        Self { target, current: target, calm_secs: 0, congested: false }
     }
 
     fn update(&mut self, overrun: bool, backlog: f32) -> u32 {
@@ -529,12 +538,14 @@ impl RateControl {
         };
         if factor < 1.0 {
             self.calm_secs = 0;
+            self.congested = true;
             self.current = ((self.current as f32 * factor) as u32).max(MIN_BITRATE.min(self.target));
         } else {
             self.calm_secs += 1;
-            if self.calm_secs >= 8 && self.current < self.target {
-                self.calm_secs = 4;
-                self.current = ((self.current as f32 * 1.15) as u32).min(self.target);
+            let (wait, pause, growth) = if self.congested { (8, 4, 1.15) } else { (2, 2, 1.3) };
+            if self.calm_secs >= wait && self.current < self.target {
+                self.calm_secs = wait - pause;
+                self.current = ((self.current as f32 * growth) as u32).min(self.target);
             }
         }
         self.current
@@ -544,6 +555,20 @@ impl RateControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitrate_rises_quickly_until_the_first_congestion() {
+        let mut r = RateControl::new(15_000_000);
+        r.current = OWN_RELAY_START;
+        for _ in 0..6 {
+            r.update(false, 0.0);
+        }
+        assert!(r.current > 8_000_000);
+        let low = r.update(true, 1.0);
+        for _ in 0..6 {
+            assert_eq!(r.update(false, 0.0), low);
+        }
+    }
 
     #[test]
     fn bitrate_drops_on_congestion_and_recovers_to_target() {

@@ -3330,6 +3330,7 @@ dependencies = [
  "gstreamer-video",
  "if-addrs",
  "iroh",
+ "noq-proto",
  "opus",
  "pipewire",
  "raw-window-handle",

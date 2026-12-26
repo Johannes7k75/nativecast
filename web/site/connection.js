@@ -15,6 +15,8 @@ export class Connection {
     this.ownRelay = ownRelay;
     this.onPacket = onPacket;
     this.path = null;
+    // Whether this browser allows no direct connections at all.
+    this.blocked = false;
     this.own = [];
     this.theirs = [];
     this.sending = Promise.resolve();
@@ -43,12 +45,14 @@ export class Connection {
   /** What was tried, for the log of the host. */
   report() {
     const kinds = (list) => (list.length ? [...new Set(list)].join(" ") : "keine");
-    return `Adressen Browser: ${kinds(this.own)}, Host: ${kinds(this.theirs)}`;
+    return `Adressen Browser: ${this.blocked ? "WebRTC gesperrt" : kinds(this.own)}, Host: ${kinds(this.theirs)}`;
   }
 
   async openDirect() {
     const pc = (this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS }));
+    let blocked;
     const failed = new Promise((_, reject) => {
+      blocked = reject;
       setTimeout(() => reject(new Error("keine direkte Verbindung")), this.ownRelay ? DIRECT_TIMEOUT_OWN_RELAY : DIRECT_TIMEOUT);
       pc.addEventListener("connectionstatechange", () => {
         if (pc.connectionState === "failed") {
@@ -71,6 +75,13 @@ export class Connection {
       channel.onmessage = (e) => parts.push(new Uint8Array(e.data));
       return new Promise((resolve) => (channel.onopen = resolve));
     });
+    pc.onicegatheringstatechange = () => {
+      // Some browsers and VPNs switch WebRTC off this way.
+      if (pc.iceGatheringState === "complete" && !this.own.length) {
+        this.blocked = true;
+        blocked(new Error("vom Browser gesperrt"));
+      }
+    };
     // The offer has to arrive before the addresses.
     const waiting = [];
     let offered = false;

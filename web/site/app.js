@@ -18,6 +18,10 @@ const REASONS = {
   unsupported: ["Dieser Browser kann den Stream nicht abspielen", "Nimm eine aktuelle Version von Chrome, Edge, Firefox oder Safari."],
   insecure: ["Diese Seite braucht HTTPS", "Ohne verschlüsselte Verbindung sperrt der Browser das Abspielen von Video."],
 };
+const NOTICES = {
+  blocked: "Dein Browser oder ein VPN sperrt direkte Verbindungen (WebRTC). Der Stream nimmt deshalb einen Umweg. ",
+  relay: "Das Bild kommt über ein langsames öffentliches Relay und ist deshalb unscharf. In einem anderen Netz oder mit der nativecast-App klappt es meist besser. ",
+};
 const FINAL = ["denied", "invalid", "outdated", "unsupported", "insecure"];
 
 // Everything after /t/ or #, so the code can also be kept from the server.
@@ -101,7 +105,10 @@ function setUpControls(speaker) {
   const refresh = () => ($("unmute").hidden = !speaker.blocked || !playing);
   speaker.context.onstatechange = refresh;
   setInterval(refresh, 500);
-  $("dismiss").onclick = () => (dismissed = $("notice").hidden = true);
+  $("dismiss").onclick = () => {
+    dismissed = $("notice").hidden = true;
+    if ($("notice-text").textContent.startsWith(NOTICES.blocked)) save("blocked-known", "1");
+  };
   $("unmute").onclick = () => speaker.context.resume();
 
   const watch = $("watch");
@@ -198,7 +205,12 @@ async function play(code, speaker) {
 
   try {
     const opened = connection.open(!new URLSearchParams(location.search).has("relay"));
-    opened.then((path) => ($("notice").hidden = path !== "relay" || dismissed));
+    opened.then((path) => {
+      const blocked = connection.blocked && !load("blocked-known");
+      const text = (blocked ? NOTICES.blocked : "") + (path === "relay" ? NOTICES.relay : "");
+      $("notice-text").textContent = text;
+      $("notice").hidden = !text || dismissed;
+    });
     opened.then(() => hadPicture || say("Warte auf das Bild…", "", { busy: true })).catch(() => {});
     return await connection.ended;
   } finally {

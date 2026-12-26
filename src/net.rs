@@ -9,8 +9,9 @@ use crate::{
 use anyhow::{Context, Result};
 use iroh::{
     Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
-    endpoint::{Connection, Incoming, QuicTransportConfig, VarInt, presets},
+    endpoint::{Connection, Incoming, QuicTransportConfig, QuicTransportConfigBuilder, VarInt, presets},
 };
+use noq_proto::congestion::Bbr3Config;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -56,7 +57,7 @@ impl Node {
         let ep = Endpoint::builder(presets::N0)
             .secret_key(secret)
             .alpns(vec![ALPN.to_vec(), web::ALPN.to_vec()])
-            .transport_config(transport()?)
+            .transport_config(transport(1_500_000)?.build())
             .bind()
             .await
             .context("Netzwerk konnte nicht gestartet werden")?;
@@ -93,16 +94,16 @@ impl Node {
     }
 }
 
-fn transport() -> Result<QuicTransportConfig> {
+/// `window` bounds how much stale video can pile up below our own queue.
+fn transport(window: u64) -> Result<QuicTransportConfigBuilder> {
     Ok(QuicTransportConfig::builder()
-        // Bounds how much stale video can pile up below our own queue.
-        .send_window(1_500_000)
+        .send_window(window)
         .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
-        .keep_alive_interval(Duration::from_secs(2))
-        .build())
+        .keep_alive_interval(Duration::from_secs(2)))
 }
 
 /// Where the page from `web/compose.yml` is reachable if it runs on this computer.
+/// The environment variable `NATIVECAST_LOCAL_PAGE` replaces it.
 const LOCAL_PAGE: &str = "http://localhost:8080";
 
 /// Listens on the relay that belongs to the user's page, for browsers without a
@@ -130,12 +131,16 @@ async fn own_relay_loop(node: Arc<Node>) {
 async fn own_relay_endpoint(node: &Node, page: &str) -> Result<Endpoint> {
     // The nearest one wins. The way through the internet and back would take the
     // stream through our own line twice.
-    let relays = [LOCAL_PAGE, page].into_iter().map(|url| Ok(RelayConfig::new(url.parse::<RelayUrl>()?, None)));
+    let local = std::env::var("NATIVECAST_LOCAL_PAGE").unwrap_or_else(|_| LOCAL_PAGE.to_owned());
+    let relays = [local.as_str(), page].into_iter().map(|url| Ok(RelayConfig::new(url.parse::<RelayUrl>()?, None)));
     let relays: RelayMap = relays.collect::<Result<Vec<_>>>()?.into_iter().collect();
+    // Relays never lose anything, they let it pile up. So the delay has to tell
+    // how much fits through, not the losses.
+    let transport = transport(400_000)?.congestion_controller_factory(Arc::new(Bbr3Config::default())).build();
     Endpoint::builder(presets::Minimal)
         .secret_key(node.ep.secret_key().clone())
         .alpns(vec![web::ALPN.to_vec()])
-        .transport_config(transport()?)
+        .transport_config(transport)
         .relay_mode(RelayMode::Custom(relays))
         .bind()
         .await
@@ -170,7 +175,7 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -
     let own_name = node.name.lock().unwrap().clone();
     proto::write_welcome(&mut send, &own_name).await?;
     if conn.alpn() == web::ALPN {
-        let fallback = if own_relay { Path::Iroh } else { Path::WebRelay };
+        let fallback = if own_relay { Path::OwnRelay } else { Path::WebRelay };
         web::serve(share, conn, name, send, recv, fallback).await;
     } else {
         share.serve(conn, name, recv).await;

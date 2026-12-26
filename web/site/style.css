@@ -22,7 +22,7 @@ button.primary:hover { background: #4274ec; }
 
 #watch { position: fixed; inset: 0; background: #000; }
 #picture { width: 100%; height: 100%; object-fit: contain; display: block; }
-#message { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .5rem; padding: 1.5rem; text-align: center; }
+#message { background: #000c; position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .5rem; padding: 1.5rem; text-align: center; }
 #message p { margin: 0; max-width: 32rem; }
 #text { font-size: 1.2rem; }
 #hint { color: #b0b0b0; }
