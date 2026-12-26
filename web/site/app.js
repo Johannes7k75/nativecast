@@ -173,6 +173,9 @@ async function play(code, speaker) {
   });
   const visible = () => document.hidden || video.restart();
   document.addEventListener("visibilitychange", visible);
+  // Otherwise the host keeps sending for a while and lowers the quality for all.
+  const leave = () => connection.close();
+  window.addEventListener("pagehide", leave);
 
   let last = now();
   let hadPicture = false;
@@ -217,6 +220,7 @@ async function play(code, speaker) {
     clearInterval(measure);
     clearInterval(waiting);
     document.removeEventListener("visibilitychange", visible);
+    window.removeEventListener("pagehide", leave);
     playing = false;
     $("notice").hidden = true;
     connection.close();
