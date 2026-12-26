@@ -28,14 +28,15 @@ sleep 4
 
 code=nc1$(printf 'a%.0s' $(seq 77))
 # Tab walks through the controls until a text field has the focus.
-for _ in $(seq 12); do
+for _ in $(seq 20); do
   wl-copy "$code"
   wtype -k Tab
   sleep 0.3
   wtype -M ctrl v -m ctrl
   sleep 0.5
   wl-copy leer
-  wtype -M ctrl a c -m ctrl
+  # Two texts in a row would be joined by a space, which clicks a focused button.
+  wtype -M ctrl -k a -k c -m ctrl
   sleep 0.5
   if [ "$(timeout 3 wl-paste -n)" = "$code" ]; then
     grim "$out/clipboard.png"
