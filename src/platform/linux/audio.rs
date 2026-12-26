@@ -16,7 +16,7 @@ use pipewire::{
     keys,
     link::Link,
     main_loop::MainLoopRc,
-    node::{Node, NodeListener},
+    node::{Node, NodeChangeMask, NodeListener},
     properties::properties,
     registry::RegistryRc,
     spa::{
@@ -80,7 +80,8 @@ fn is_self(p: &Playback) -> bool {
 fn wanted(source: &AudioSource, p: &Playback) -> bool {
     match source {
         AudioSource::Off => false,
-        AudioSource::System => !is_chat(p) && !is_self(p),
+        // Without a name nobody can tell whether it is Discord.
+        AudioSource::System => !p.name.is_empty() && !is_chat(p) && !is_self(p),
         AudioSource::App { name, .. } => p.name.eq_ignore_ascii_case(name),
     }
 }
@@ -138,7 +139,10 @@ impl Session {
                         let listener = node
                             .add_listener_local()
                             .info(move |info| {
-                                if let Some(props) = info.props() {
+                                // Other changes arrive with an empty set of properties.
+                                if info.change_mask().contains(NodeChangeMask::PROPS)
+                                    && let Some(props) = info.props()
+                                {
                                     graph2.borrow_mut().playback.insert(id, describe(props));
                                     changed();
                                 }
@@ -175,7 +179,7 @@ impl Session {
 
 /// Creates the links that are missing from wanted streams to the mixer and from
 /// there to our capture stream. The session manager is not asked to attach the
-/// capture: it would fall back to the speakers, where Discord plays as well.
+/// capture, because it may choose the speakers, where Discord plays as well.
 fn relink(core: &CoreRc, graph: &RefCell<Graph>, source: &AudioSource) {
     {
         // An application may tell its name only after it was linked.
