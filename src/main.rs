@@ -1,10 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod audio_mix;
+mod audio_select;
 mod clock;
 mod config;
 mod media;
 mod net;
 mod platform;
+mod profile;
 mod proto;
 mod render;
 mod share;
@@ -13,7 +17,7 @@ mod ui;
 mod watch;
 
 use anyhow::{Context, Result, bail};
-use platform::AudioSource;
+use audio_select::AudioSelection;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
@@ -23,9 +27,12 @@ nativecast – Desktop-Streaming in nativer Auflösung
   nativecast CODE                  Fenster öffnen und gleich zuschauen
   nativecast sources               Bildquellen anzeigen
   nativecast share [Optionen]      ohne Fenster streamen
+      --profile P   Einstellungen eines gespeicherten Profils verwenden
       --source N    Quelle aus der Liste (Standard: 0)
-      --fps N       Bilder pro Sekunde (Standard: 60)
+      --fps N       Bilder pro Sekunde, 5 bis 240 (Standard: 60)
       --mbit N      Bitrate (Standard: 15)
+      --audio-include A,B  nur diese Programme übertragen
+      --audio-exclude A,B  diese Programme auslassen (Standard: Discord)
       --no-audio    ohne Ton
   nativecast watch CODE [Optionen] ohne Fenster empfangen, zeigt Messwerte
       --mute        ohne Ton
@@ -91,9 +98,7 @@ fn main() -> Result<()> {
                 println!("{i}: {}", s.label);
             }
             for a in platform::list_audio_apps() {
-                if let AudioSource::App { pid, name } = a {
-                    println!("Ton: {name} ({pid})");
-                }
+                println!("Ton: {a}");
             }
             Ok(())
         }
@@ -118,20 +123,46 @@ fn start_node(rt: &tokio::runtime::Runtime) -> Result<std::sync::Arc<net::Node>>
 }
 
 fn cli_share(mut args: Args) -> Result<()> {
-    let index = args.number("--source", 0)? as usize;
-    let source = platform::list_sources().get(index).context("Quelle nicht gefunden")?.clone();
+    let profiles = profile::load(&config::Config::load());
+    let used = match args.value("--profile")? {
+        Some(name) => Some(profile::find(&profiles, &name).with_context(|| format!("Kein Profil „{name}“"))?),
+        None => None,
+    };
+    let saved = used.map(|i| profiles[i].clone());
+    let sources = platform::list_sources();
+    let index = match (args.value("--source")?, &saved) {
+        (Some(n), _) => n.parse().context("--source: keine Zahl")?,
+        // On Linux the portal finds the source again.
+        (None, Some(p)) if cfg!(windows) => {
+            platform::find_source(&sources, &p.source).context("Das Bild des Profils ist gerade nicht verfügbar")?
+        }
+        _ => 0,
+    };
+    let source = sources.get(index).context("Quelle nicht gefunden")?.clone();
     #[cfg(target_os = "linux")]
     let source = if args.flag("--test-pattern") {
-        platform::Source { id: platform::SourceId::TestPattern, label: "Testbild".into() }
+        platform::Source { id: platform::SourceId::TestPattern, label: "Testbild".into(), key: String::new() }
     } else {
         source
     };
+    let (fps, mbit) = saved.as_ref().map_or((60, 15), |p| (p.fps, p.mbit));
+    let mut audio = saved.as_ref().map_or_else(AudioSelection::default, |p| p.audio.clone());
+    let names = |list: String| list.split(',').map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect();
+    if let Some(list) = args.value("--audio-include")? {
+        audio = AudioSelection { include: names(list), ..AudioSelection::everything() };
+    }
+    if let Some(list) = args.value("--audio-exclude")? {
+        audio.exclude = names(list);
+    }
+    if args.flag("--no-audio") {
+        audio = AudioSelection::off();
+    }
     let cfg = share::ShareConfig {
         source: source.id,
-        fps: args.number("--fps", 60)?.clamp(5, 240),
-        bitrate: args.number("--mbit", 15)?.clamp(1, 200) * 1_000_000,
-        remember: None,
-        audio: if args.flag("--no-audio") { AudioSource::Off } else { AudioSource::System },
+        fps: args.number("--fps", fps)?.clamp(*share::FPS.start(), *share::FPS.end()),
+        bitrate: args.number("--mbit", mbit)?.clamp(1, 200) * 1_000_000,
+        audio,
+        remember: saved.map(|p| p.source),
     };
     let seconds = args.number("--seconds", u32::MAX)?;
     args.finish()?;
@@ -142,9 +173,18 @@ fn cli_share(mut args: Args) -> Result<()> {
     node.set_share(Some(share.clone()));
     println!("Quelle: {}\nCode: {}", source.label, node.code);
     let start = Instant::now();
+    // A restore token works only once, so the profile needs the new one.
+    #[cfg(target_os = "linux")]
+    let mut renew = used.filter(|_| source.id == platform::SourceId::Portal).map(|i| profiles[i].name.clone());
     while start.elapsed().as_secs() < seconds as u64 {
         std::thread::sleep(Duration::from_secs(1));
         let s = share.status();
+        #[cfg(target_os = "linux")]
+        if s.ready
+            && let Some(name) = renew.take()
+        {
+            profile::set_source(&mut config::Config::load(), &name, s.restore_token.clone().unwrap_or_default());
+        }
         if share.is_closed() {
             bail!(s.error.unwrap_or_else(|| "Stream beendet".into()));
         }

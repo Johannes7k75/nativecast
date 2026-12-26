@@ -36,17 +36,24 @@ pub enum SourceId {
 pub struct Source {
     pub id: SourceId,
     pub label: String,
+    /// Finds the source again after a restart: `kind:name`, for windows
+    /// followed by a tab and the title. Empty if that is not possible.
+    pub key: String,
 }
 
-#[derive(Clone, PartialEq, Debug)]
-pub enum AudioSource {
-    Off,
-    /// Everything except Discord, so viewers do not hear themselves.
-    System,
-    App {
-        pid: u32,
-        name: String,
-    },
+/// Looks for the source a profile was saved with. A window may have changed its
+/// title, but then it has to be the only one of its application.
+pub fn find_source(sources: &[Source], key: &str) -> Option<usize> {
+    if key.is_empty() {
+        return None;
+    }
+    let exact = sources.iter().position(|s| s.key == key);
+    exact.or_else(|| {
+        let app = key.split_once('\t')?.0;
+        let same = |s: &Source| s.key.split_once('\t').is_some_and(|(a, _)| a == app);
+        let mut found = sources.iter().enumerate().filter(|(_, s)| same(s)).map(|(i, _)| i);
+        found.next().filter(|_| found.next().is_none())
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -67,5 +74,23 @@ pub trait VideoSink: Send + Sync {
     fn packet(&self, packet: VideoPacket);
 }
 
-/// Executables whose sound is never part of the "System" audio source.
-pub const CHAT_APPS: [&str; 5] = ["discord", "discordptb", "discordcanary", "vesktop", "legcord"];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_sources_are_found_again_but_never_confused() {
+        #[cfg(windows)]
+        let id = SourceId::Monitor(0);
+        #[cfg(target_os = "linux")]
+        let id = SourceId::Portal;
+        let keys = ["monitor:1", "window:firefox\tNews", "window:editor\ta", "window:editor\tb"];
+        let sources = keys.map(|k| Source { id, label: String::new(), key: k.into() });
+        assert_eq!(find_source(&sources, "monitor:1"), Some(0));
+        assert_eq!(find_source(&sources, "monitor:2"), None);
+        assert_eq!(find_source(&sources, "window:firefox\tother page"), Some(1));
+        assert_eq!(find_source(&sources, "window:editor\tb"), Some(3));
+        assert_eq!(find_source(&sources, "window:editor\tc"), None);
+        assert_eq!(find_source(&sources, ""), None);
+    }
+}

@@ -1,17 +1,24 @@
 //! Audio capture through WASAPI process loopback (Windows 10 2004+).
 //!
 //! Unlike plain loopback this can leave out one process tree, which keeps
-//! Discord voices out of the stream, or record a single application.
+//! Discord voices out of the stream, or record a single application. Other
+//! selections are mixed from one recording per application.
 
 use super::init_thread;
-use crate::platform::{AudioSource, CHAT_APPS};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    audio_mix::{Mixer, Plan, Process, Processes, plan},
+    audio_select::{self, AudioSelection, is_chat},
+    clock::now_us,
+};
+use anyhow::{Context, Result, anyhow};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use windows::{
@@ -30,12 +37,7 @@ use windows::{
 
 const RATE: u32 = 48_000;
 
-struct Process {
-    parent: u32,
-    name: String,
-}
-
-fn processes() -> HashMap<u32, Process> {
+fn processes() -> Processes {
     let mut map = HashMap::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return map };
@@ -53,55 +55,41 @@ fn processes() -> HashMap<u32, Process> {
     map
 }
 
-/// Walks up to the topmost process with the same executable name.
-fn tree_root(map: &HashMap<u32, Process>, mut pid: u32) -> u32 {
-    for _ in 0..16 {
-        let Some(p) = map.get(&pid) else { break };
-        match map.get(&p.parent) {
-            Some(parent) if parent.name.eq_ignore_ascii_case(&p.name) && p.parent != pid => pid = p.parent,
-            _ => break,
-        }
-    }
-    pid
+pub fn process_name(pid: u32) -> Option<String> {
+    Some(processes().remove(&pid)?.name)
 }
 
-/// Root process of the running Discord client, if any. Windows can only leave
-/// out one process tree, so with several clients it is always the same one.
-fn chat_app() -> Option<u32> {
-    let map = processes();
-    let chat = map.iter().filter(|(_, p)| CHAT_APPS.contains(&p.name.to_lowercase().as_str()));
-    chat.map(|(&pid, _)| tree_root(&map, pid)).min()
+/// Processes that own an audio session on any output device.
+fn sessions() -> Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..outputs.GetCount()? {
+            // One broken device must not hide the others.
+            let _ = (|| {
+                let manager: IAudioSessionManager2 = outputs.Item(i)?.Activate(CLSCTX_ALL, None)?;
+                let sessions = manager.GetSessionEnumerator()?;
+                for i in 0..sessions.GetCount()? {
+                    let session: IAudioSessionControl2 = sessions.GetSession(i)?.cast()?;
+                    pids.push(session.GetProcessId().unwrap_or(0));
+                }
+                anyhow::Ok(())
+            })();
+        }
+    }
+    pids.retain(|&p| p != 0 && p != std::process::id());
+    Ok(pids)
 }
 
 /// Applications that currently own an audio session.
-pub fn list_audio_apps() -> Vec<AudioSource> {
-    let mut pids = Vec::new();
-    let result = (|| unsafe {
-        init_thread()?;
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-        let sessions = manager.GetSessionEnumerator()?;
-        for i in 0..sessions.GetCount()? {
-            let session: IAudioSessionControl2 = sessions.GetSession(i)?.cast()?;
-            pids.push(session.GetProcessId().unwrap_or(0));
-        }
-        anyhow::Ok(())
-    })();
-    if let Err(e) = result {
+pub fn list_audio_apps() -> Vec<String> {
+    let pids = init_thread().and_then(|_| sessions()).unwrap_or_else(|e| {
         eprintln!("Audio-Apps: {e:#}");
-    }
+        Vec::new()
+    });
     let map = processes();
-    let mut apps: Vec<(u32, String)> = pids
-        .into_iter()
-        .filter(|&p| p != 0 && p != std::process::id())
-        .map(|p| tree_root(&map, p))
-        .filter_map(|p| Some((p, map.get(&p)?.name.clone())))
-        .filter(|(_, name)| !CHAT_APPS.contains(&name.to_lowercase().as_str()))
-        .collect();
-    apps.sort_by_key(|(pid, name)| (name.to_lowercase(), *pid));
-    apps.dedup();
-    apps.into_iter().map(|(pid, name)| AudioSource::App { pid, name }).collect()
+    audio_select::menu(pids.iter().filter_map(|p| Some((map.get(p)?.name.clone(), is_chat(&map.get(p)?.name)))))
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
@@ -220,26 +208,114 @@ impl Gain {
 }
 
 /// Captures 48 kHz stereo until stopped. Blocks the calling thread.
-pub fn run_audio(source: &AudioSource, stop: &AtomicBool, sink: &mut dyn FnMut(&[f32], u64)) -> Result<()> {
+pub fn run_audio(selection: &AudioSelection, stop: &AtomicBool, sink: &mut dyn FnMut(&[f32], u64)) -> Result<()> {
+    if !selection.enabled {
+        return Ok(());
+    }
     init_thread()?;
+    let current = || plan(selection, &processes(), &sessions().unwrap_or_default(), std::process::id());
     while !stop.load(Relaxed) {
-        let excluded = chat_app();
-        let (pid, mode) = match source {
-            AudioSource::Off => return Ok(()),
-            AudioSource::App { pid, name } => {
-                let alive = processes().get(pid).is_some_and(|p| p.name.eq_ignore_ascii_case(name));
-                ensure!(alive, "{name} läuft nicht mehr");
-                (*pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+        match current() {
+            // Outdated when Discord was started, restarted or closed, for example.
+            Plan::Except(pid) => {
+                let exclude = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+                capture(pid, exclude, stop, sink, || current() != Plan::Except(pid))?
             }
-            AudioSource::System => {
-                (excluded.unwrap_or(std::process::id()), PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)
+            Plan::Only(pids) => capture_all(pids, stop, sink, &current)?,
+        }
+    }
+    Ok(())
+}
+
+/// The recording of one application on its own thread.
+struct Recording {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<()>>>,
+}
+
+impl Recording {
+    fn start(pid: u32, packets: mpsc::Sender<(u32, Vec<f32>, u64)>) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::Builder::new().name("audio-app".into()).spawn({
+            let stop = stop.clone();
+            move || {
+                init_thread()?;
+                let mut sink = |samples: &[f32], pts| {
+                    let _ = packets.send((pid, samples.to_vec(), pts));
+                };
+                let include = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+                capture(pid, include, &stop, &mut sink, || !processes().contains_key(&pid))
             }
-        };
-        capture(pid, mode, stop, sink, || match source {
-            // Discord was started, restarted or closed.
-            AudioSource::System => chat_app() != excluded,
-            _ => !processes().contains_key(&pid),
         })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+
+    fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Waits for the end and returns the error it ended with.
+    fn finish(mut self) -> Result<()> {
+        self.stop.store(true, Relaxed);
+        self.thread.take().map_or(Ok(()), |t| t.join().map_err(|_| anyhow!("Audioaufnahme abgestürzt"))?)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+/// Mixes several applications until the plan needs a different kind of capture.
+fn capture_all(
+    mut wanted: Vec<u32>,
+    stop: &AtomicBool,
+    sink: &mut dyn FnMut(&[f32], u64),
+    current: &dyn Fn() -> Plan,
+) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let mut mixer = Mixer::new(now_us());
+    let mut recordings: HashMap<u32, Recording> = HashMap::new();
+    let mut last_check: Option<Instant> = None;
+    while !stop.load(Relaxed) {
+        if last_check.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            if last_check.is_some() {
+                match current() {
+                    Plan::Only(pids) => wanted = pids,
+                    Plan::Except(_) => return Ok(()),
+                }
+            }
+            last_check = Some(Instant::now());
+            let (ended, running): (HashMap<_, _>, HashMap<_, _>) =
+                recordings.drain().partition(|(pid, r)| r.is_finished() || !wanted.contains(pid));
+            recordings = running;
+            for (pid, recording) in ended {
+                mixer.remove(pid);
+                if recording.is_finished()
+                    && let Err(e) = recording.finish()
+                {
+                    // An application may quit while its recording starts.
+                    if recordings.is_empty() && processes().contains_key(&pid) {
+                        return Err(e);
+                    }
+                    eprintln!("Ton von Prozess {pid}: {e:#}");
+                }
+            }
+            for &pid in &wanted {
+                if !recordings.contains_key(&pid) {
+                    recordings.insert(pid, Recording::start(pid, tx.clone())?);
+                }
+            }
+        }
+        if let Ok((pid, samples, pts)) = rx.recv_timeout(Duration::from_millis(5))
+            && recordings.contains_key(&pid)
+        {
+            mixer.add(pid, pts, &samples);
+        }
+        if let Some((samples, pts)) = mixer.take(now_us()) {
+            sink(&samples, pts);
+        }
     }
     Ok(())
 }
@@ -297,7 +373,7 @@ fn capture(
                     }
                     capture.ReleaseBuffer(frames)?;
                 }
-                if last_check.elapsed() > Duration::from_secs(5) {
+                if last_check.elapsed() > Duration::from_secs(2) {
                     last_check = Instant::now();
                     volume.refresh();
                     if outdated() {
@@ -327,17 +403,20 @@ mod tests {
         }
     }
 
-    /// Strength of the test tone in two seconds of captured sound.
-    fn tone_level(hz: u32, run: impl FnOnce(&AtomicBool, &mut dyn FnMut(&[f32], u64)) -> Result<()>) -> f32 {
+    /// Left channel of two seconds of captured sound.
+    fn record(run: impl FnOnce(&AtomicBool, &mut dyn FnMut(&[f32], u64)) -> Result<()>) -> Vec<f32> {
         let stop = AtomicBool::new(false);
         let mut left: Vec<f32> = Vec::new();
         run(&stop, &mut |samples, _| {
             left.extend(samples.iter().step_by(2));
-            stop.store(left.len() >= RATE as usize * 5 / 2, Relaxed);
+            stop.store(left.len() >= RATE as usize * 3, Relaxed);
         })
         .unwrap();
-        // The first half second may contain the start-up of the stream.
-        let part = &left[RATE as usize / 2..][..RATE as usize * 2];
+        // The first second may contain the start-up of the stream.
+        left[RATE as usize..][..RATE as usize * 2].to_vec()
+    }
+
+    fn tone_level(hz: u32, part: &[f32]) -> f32 {
         let (mut re, mut im) = (0f64, 0f64);
         for (i, &s) in part.iter().enumerate() {
             let phase = std::f64::consts::TAU * hz as f64 * i as f64 / RATE as f64;
@@ -349,34 +428,45 @@ mod tests {
         (2.0 * re.hypot(im) / part.len() as f64) as f32
     }
 
-    fn play(hz: u32, amplitude: f32) -> (Player, AudioSource) {
+    /// Plays a tone with a copy of ffplay, so that every tone is an application of its own.
+    fn play(name: &str, hz: u32, amplitude: f32) -> Player {
+        let ffplay = std::env::var("NATIVECAST_FFPLAY").expect("NATIVECAST_FFPLAY: path of ffplay.exe");
+        let exe = std::path::Path::new(&ffplay).with_file_name(format!("{name}.exe"));
+        std::fs::copy(&ffplay, &exe).unwrap();
         // The generator itself has an amplitude of 1/8.
         let sine = format!("sine=frequency={hz}:sample_rate=48000,aformat=sample_fmts=flt,volume={}", amplitude * 8.0);
-        let child = Command::new("ffplay").args(["-nodisp", "-loglevel", "error", "-f", "lavfi", "-i", &sine]).spawn();
-        let player = Player(child.unwrap());
-        std::thread::sleep(Duration::from_millis(1500));
-        let app = AudioSource::App { pid: player.0.id(), name: "ffplay".into() };
-        (player, app)
+        let child = Command::new(exe).args(["-nodisp", "-loglevel", "error", "-f", "lavfi", "-i", &sine]).spawn();
+        Player(child.unwrap())
     }
 
-    /// Plays tones too low or too quiet to be noticed.
+    /// Plays tones too quiet to be noticed.
     #[test]
     #[ignore = "needs ffplay and a sound device"]
-    fn one_app_can_be_recorded_or_left_out() {
-        let (player, app) = play(25, 0.01);
-        let pid = player.0.id();
-        assert!(list_audio_apps().iter().any(|a| matches!(a, AudioSource::App { pid: p, .. } if *p == pid)));
-        let only = tone_level(25, |stop, sink| run_audio(&app, stop, sink));
-        let system = tone_level(25, |stop, sink| run_audio(&AudioSource::System, stop, sink));
-        let exclude = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
-        let without = tone_level(25, |stop, sink| capture(pid, exclude, stop, sink, || false));
-        drop(player);
+    fn apps_can_be_recorded_or_left_out() {
+        let _players = [play("tone-a", 1000, 0.002), play("tone-b", 1700, 0.002), play("tone-c", 2300, 0.002)];
+        std::thread::sleep(Duration::from_millis(2500));
+        let apps = list_audio_apps();
+        assert!(["tone-a", "tone-b", "tone-c"].iter().all(|t| apps.iter().any(|a| a == t)), "{apps:?}");
 
-        let (_player, app) = play(1000, 0.001);
-        let level = tone_level(1000, |stop, sink| run_audio(&app, stop, sink)) / 0.001;
-        println!("nur App {only:.5}, System {system:.5}, ohne App {without:.5}, Lautstärke {level:.2}");
-        assert!(only > 0.0005 && system > only * 0.7 && without < only * 0.1);
-        assert!((0.7..1.4).contains(&level), "the master volume must not change the stream");
+        let cases: [(&[&str], &[&str], [bool; 3]); 6] = [
+            (&[], &[], [true, true, true]),
+            (&["tone-a"], &[], [true, false, false]),
+            (&["tone-a", "tone-b"], &[], [true, true, false]),
+            (&[], &["tone-c"], [true, true, false]),
+            (&[], &["tone-b", "tone-c"], [true, false, false]),
+            (&["tone-a", "tone-b"], &["tone-b"], [true, false, false]),
+        ];
+        for (include, exclude, expected) in cases {
+            let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+            let selection = AudioSelection { enabled: true, include: list(include), exclude: list(exclude) };
+            let sound = record(|stop, sink| run_audio(&selection, stop, sink));
+            let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / 0.002);
+            println!("nur {include:?}, ohne {exclude:?}: {levels:.3?}");
+            for (level, expected) in levels.into_iter().zip(expected) {
+                // The master volume must not change the stream either.
+                assert!(if expected { (0.7..1.4).contains(&level) } else { level < 0.05 });
+            }
+        }
     }
 
     #[test]

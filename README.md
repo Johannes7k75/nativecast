@@ -2,7 +2,7 @@
 
 [![build](https://github.com/gingerthighs/nativecast/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/gingerthighs/nativecast/actions/workflows/build.yml)
 
-**Bildschirm mit Freunden teilen: native Auflösung, bis 60 fps, mit Ton. Für Windows und Linux.**
+**Bildschirm mit Freunden teilen: native Auflösung, bis 240 fps, mit Ton. Für Windows und Linux.**
 
 *Lightweight peer-to-peer desktop streaming for Windows and Linux, written in Rust. The app and this page are in German.*
 
@@ -13,7 +13,8 @@
 
 - **Direkt von PC zu PC**: Ende-zu-Ende verschlüsselt, ohne Account, Port-Forwarding oder eigenen Server.
 - **Sparsam**: Aufnahme und H.264-Encoding laufen auf der Grafikkarte, und nur solange jemand zuschaut. Beim Testen brauchte der Host für 1080p60 rund 12 % eines CPU-Kerns und 85 MB RAM (Windows, AMD-Grafikkarte).
-- **Ohne Discord im Ton**: Übertragen wird alles außer Discord, oder nur ein einzelnes Programm.
+- **Ton nach Wahl**: alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen.
+- **Profile**: Bild, Ton, Bildrate und Qualität unter einem eigenen Namen speichern.
 - **Beides gleichzeitig**: selbst streamen und einen oder mehrere Streams anschauen.
 
 ## Benutzen
@@ -32,8 +33,25 @@ Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung kna
 
 **Gut zu wissen**
 
-- Wer selbst streamt und zugleich zuschaut, wählt beim Ton am besten ein einzelnes Programm. Sonst hören die anderen ein Echo.
+- Wer selbst streamt und zugleich zuschaut, wählt unter Windows beim Ton am besten nur bestimmte Programme. Sonst hören die anderen ein Echo. Unter Linux ist der eigene Ton von nativecast nie im Stream.
+- Mehr als 60 Bilder/s brauchen mehr Qualität (Mbit/s) und bei allen Zuschauern genug Rechenleistung.
 - Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
+
+### Ton auswählen
+
+Fertige Einstellungen sind „Alles außer Discord“, „Alles“ und „Kein Ton“. Mit **Eigene Auswahl** erscheinen zwei Listen:
+
+- **Übertragen**: nur diese Programme. Ist die Liste leer, sind es alle.
+- **Auslassen**: diese Programme nie. Das gilt auch dann, wenn sie in der anderen Liste stehen.
+
+Die Menüs zeigen Programme, die gerade Ton abspielen. Andere lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
+
+### Profile
+
+**Profil → Neues Profil…** speichert die aktuellen Einstellungen unter einem eigenen Namen, zum Beispiel für Filmabende oder ein bestimmtes Spiel. Es gibt beliebig viele Profile, und jedes lässt sich ändern, umbenennen und löschen.
+
+- **Windows**: Das Profil merkt sich Monitor oder Fenster. Ist das Fenster nicht offen, fragt die App nach einem anderen Bild.
+- **Linux**: Beim ersten Start mit einem Profil fragt der Systemdialog nach dem Bild. Erlaubt man dort das Merken, startet das Profil danach ohne Rückfrage. **Neu wählen** öffnet den Dialog beim nächsten Start wieder.
 
 ## Installieren
 
@@ -94,6 +112,8 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | --- | --- |
 | `src/share.rs` | Host: ein Encoder, Verteilung an alle Zuschauer, Bitrate anpassen |
 | `src/watch.rs` | Zuschauer: empfangen, decodieren, anzeigen, abspielen |
+| `src/audio_select.rs`, `src/audio_mix.rs` | Auswahl der Programme, Mischer für Windows |
+| `src/profile.rs`, `src/config.rs` | Profile und Einstellungen |
 | `src/sync.rs` | Wiedergabeuhr, hält Bild und Ton zusammen |
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
 | `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI |

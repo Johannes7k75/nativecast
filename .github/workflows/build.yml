@@ -40,6 +40,7 @@ jobs:
           libxkbcommon libxkbcommon-x11 wayland mesa xorg-server-xvfb xorg-xauth imagemagick
           libxcursor libxi libxrandr
           sway wtype wl-clipboard grim
+          python-gobject
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --release -- -D warnings
@@ -49,6 +50,9 @@ jobs:
       - name: Stream between two local instances
         run: bash ci/e2e-linux.sh
         timeout-minutes: 5
+      - name: Start and stop sharing through the desktop portal
+        run: bash ci/portal-linux.sh --release
+        timeout-minutes: 3
       - name: Copy and paste on Wayland
         run: bash ci/clipboard-linux.sh
         timeout-minutes: 3

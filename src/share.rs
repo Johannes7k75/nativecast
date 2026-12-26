@@ -1,14 +1,16 @@
 //! Host side: one encoder, fanned out to all connected viewers.
 
 use crate::{
+    audio_select::AudioSelection,
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
-    platform::{self, AudioSource, SourceId, VideoConfig, VideoCtl, VideoSink},
+    platform::{self, SourceId, VideoConfig, VideoCtl, VideoSink},
     proto,
 };
 use anyhow::Result;
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, VarInt};
 use std::{
+    ops::RangeInclusive,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -20,12 +22,16 @@ use tokio::sync::{Notify, mpsc};
 pub const CLOSE_ENDED: VarInt = VarInt::from_u32(3);
 const MIN_BITRATE: u32 = 1_500_000;
 
+/// Frame rates and qualities (Mbit/s) that can be chosen.
+pub const FPS: RangeInclusive<u32> = 5..=240;
+pub const MBIT: RangeInclusive<u32> = 3..=60;
+
 #[derive(Clone, Debug)]
 pub struct ShareConfig {
     pub source: SourceId,
     pub fps: u32,
     pub bitrate: u32,
-    pub audio: AudioSource,
+    pub audio: AudioSelection,
     /// Linux: ask the portal to remember the source. Holds the token of the
     /// last time, or nothing to let the user choose.
     pub remember: Option<String>,
@@ -353,7 +359,7 @@ fn start_engine(share: &Arc<Share>, capture: &Arc<platform::Capture>, bitrate: u
             .spawn(move || platform::run_video(&capture, &VideoConfig { fps: share.cfg.fps }, &ctl, share.clone()))
             .expect("spawn encoder thread")
     };
-    if share.cfg.audio != AudioSource::Off {
+    if share.cfg.audio.enabled {
         let (share, ctl) = (Arc::downgrade(share), ctl.clone());
         std::thread::Builder::new()
             .name("audio-capture".into())
@@ -364,7 +370,7 @@ fn start_engine(share: &Arc<Share>, capture: &Arc<platform::Capture>, bitrate: u
 }
 
 fn run_audio(share: Weak<Share>, ctl: &VideoCtl) {
-    let Some(source) = share.upgrade().map(|s| s.cfg.audio.clone()) else { return };
+    let Some(selection) = share.upgrade().map(|s| s.cfg.audio.clone()) else { return };
     let mut encoder = match OpusBlocks::new() {
         Ok(e) => e,
         Err(e) => {
@@ -375,7 +381,7 @@ fn run_audio(share: Weak<Share>, ctl: &VideoCtl) {
         }
     };
     while !ctl.stop.load(Relaxed) {
-        let result = platform::run_audio(&source, &ctl.stop, &mut |samples, pts| {
+        let result = platform::run_audio(&selection, &ctl.stop, &mut |samples, pts| {
             encoder.push(samples, pts, |p| {
                 if let Some(s) = share.upgrade() {
                     s.push_audio(p);

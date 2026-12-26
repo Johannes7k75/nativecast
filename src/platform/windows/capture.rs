@@ -86,6 +86,7 @@ unsafe extern "system" fn on_monitor(monitor: HMONITOR, _: HDC, _: *mut RECT, ou
             sources.push(Source {
                 id: SourceId::Monitor(monitor.0 as isize),
                 label: format!("{main} {number} ({}×{})", mode.dmPelsWidth, mode.dmPelsHeight),
+                key: format!("monitor:{number}"),
             });
         }
     }
@@ -105,7 +106,9 @@ unsafe extern "system" fn on_window(hwnd: HWND, out: LPARAM) -> BOOL {
             let n = GetWindowTextW(hwnd, &mut title) as usize;
             let title = String::from_utf16_lossy(&title[..n]);
             if !title.trim().is_empty() && title != "Program Manager" {
-                sources.push(Source { id: SourceId::Window(hwnd.0 as isize), label: title });
+                let app = super::audio::process_name(pid).unwrap_or_default();
+                let key = format!("window:{app}\t{}", title.replace(['\t', '\n', '\r'], " ").trim());
+                sources.push(Source { id: SourceId::Window(hwnd.0 as isize), label: title, key });
             }
         }
     }

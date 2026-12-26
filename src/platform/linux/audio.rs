@@ -5,12 +5,13 @@
 //! of the applications stay untouched.
 
 use crate::{
+    audio_select::{self, AudioSelection, is_chat},
     clock::now_us,
-    platform::{AudioSource, CHAT_APPS},
 };
 use anyhow::{Context, Result, anyhow};
 use pipewire::{
     self as pw,
+    client::{Client, ClientChangeMask, ClientListener},
     context::ContextRc,
     core::CoreRc,
     keys,
@@ -44,12 +45,41 @@ use std::{
 
 const RATE: u32 = 48_000;
 
+/// What a node or its client tells about the application.
+#[derive(Clone, Default)]
+struct Identity {
+    binary: String,
+    app: String,
+    node: String,
+    pid: u32,
+}
+
+impl Identity {
+    fn new(props: &DictRef) -> Self {
+        let get = |key: &str| props.get(key).unwrap_or_default().to_owned();
+        Self {
+            binary: get("application.process.binary"),
+            app: get("application.name"),
+            node: get("node.name"),
+            pid: get("application.process.id").parse().unwrap_or(0),
+        }
+    }
+}
+
 /// One application's playback stream.
 struct Playback {
+    identity: Identity,
+    client: Option<u32>,
+    /// Passes on what others play, like the channels of a virtual mixer. The
+    /// applications behind it are captured themselves.
+    relay: bool,
+}
+
+/// An application as far as it is known.
+struct App {
     name: String,
-    pid: u32,
-    /// Everything that may identify the application, in lower case.
-    identity: String,
+    chat: bool,
+    own: bool,
 }
 
 struct Port {
@@ -61,39 +91,49 @@ struct Port {
 #[derive(Default)]
 struct Graph {
     playback: HashMap<u32, Playback>,
+    clients: HashMap<u32, Identity>,
     ports: HashMap<u32, Port>,
     /// Keeps the node proxies alive that deliver application details.
     bound: HashMap<u32, (Node, NodeListener)>,
+    bound_clients: HashMap<u32, (Client, ClientListener)>,
     links: HashMap<(u32, u32), Link>,
     mixer: Option<u32>,
     capture: Option<u32>,
 }
 
-fn is_chat(p: &Playback) -> bool {
-    CHAT_APPS.iter().any(|a| p.identity.contains(a)) || p.identity.contains("webrtc voiceengine")
-}
+impl Playback {
+    fn new(props: &DictRef) -> Self {
+        Self {
+            identity: Identity::new(props),
+            client: props.get("client.id").and_then(|v| v.parse().ok()),
+            relay: props.get("node.link-group").is_some(),
+        }
+    }
 
-fn is_self(p: &Playback) -> bool {
-    p.pid == std::process::id() || p.identity.contains("nativecast")
-}
-
-fn wanted(source: &AudioSource, p: &Playback) -> bool {
-    match source {
-        AudioSource::Off => false,
-        // Without a name nobody can tell whether it is Discord.
-        AudioSource::System => !p.name.is_empty() && !is_chat(p) && !is_self(p),
-        AudioSource::App { name, .. } => p.name.eq_ignore_ascii_case(name),
+    /// Streams through ALSA do not name their executable, but their client does.
+    /// The name stays empty until the client has told it.
+    fn app(&self, clients: &HashMap<u32, Identity>) -> App {
+        let own = &self.identity;
+        let client = self.client.and_then(|id| clients.get(&id)).cloned();
+        let waiting = own.binary.is_empty() && self.client.is_some() && client.is_none();
+        let mut client = client.unwrap_or_default();
+        if client.binary.starts_with("pipewire") || client.binary == "wireplumber" {
+            client = Identity::default();
+        }
+        let names = [&own.binary, &client.binary, &own.app, &client.app, &own.node];
+        let name = names.into_iter().find(|s| !s.is_empty() && !waiting).cloned().unwrap_or_default();
+        let all = names.map(String::as_str).join("\n");
+        let pid = std::process::id();
+        App { name, chat: is_chat(&all), own: own.pid == pid || client.pid == pid || all.contains("nativecast") }
     }
 }
 
-fn describe(props: &DictRef) -> Playback {
-    let get = |key: &str| props.get(key).unwrap_or_default().to_owned();
-    let (binary, app, node) = (get("application.process.binary"), get("application.name"), get("node.name"));
-    let name = [&binary, &app, &node].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
-    Playback {
-        name,
-        pid: get("application.process.id").parse().unwrap_or(0),
-        identity: format!("{binary}\n{app}\n{node}").to_lowercase(),
+impl Graph {
+    fn wanted(&self, node: u32, selection: &AudioSelection) -> bool {
+        self.playback.get(&node).is_some_and(|p| {
+            let app = p.app(&self.clients);
+            !p.relay && !app.own && selection.wants(&app.name, app.chat)
+        })
     }
 }
 
@@ -143,12 +183,30 @@ impl Session {
                                 if info.change_mask().contains(NodeChangeMask::PROPS)
                                     && let Some(props) = info.props()
                                 {
-                                    graph2.borrow_mut().playback.insert(id, describe(props));
+                                    graph2.borrow_mut().playback.insert(id, Playback::new(props));
                                     changed();
                                 }
                             })
                             .register();
                         graph.borrow_mut().bound.insert(global.id, (node, listener));
+                    }
+                    ObjectType::Client => {
+                        let Some(client) = registry.upgrade().and_then(|r| r.bind::<Client, _>(global).ok()) else {
+                            return;
+                        };
+                        let (id, graph2, changed) = (global.id, graph.clone(), changed.clone());
+                        let listener = client
+                            .add_listener_local()
+                            .info(move |info| {
+                                if info.change_mask().contains(ClientChangeMask::PROPS)
+                                    && let Some(props) = info.props()
+                                {
+                                    graph2.borrow_mut().clients.insert(id, Identity::new(props));
+                                    changed();
+                                }
+                            })
+                            .register();
+                        graph.borrow_mut().bound_clients.insert(global.id, (client, listener));
                     }
                     ObjectType::Port => {
                         let port = Port {
@@ -166,9 +224,10 @@ impl Session {
                 let (graph, changed) = &removed;
                 let mut g = graph.borrow_mut();
                 g.playback.remove(&id);
+                g.clients.remove(&id);
                 g.ports.remove(&id);
                 g.links.retain(|(output, input), _| *output != id && *input != id);
-                let gone = g.bound.remove(&id);
+                let gone = (g.bound.remove(&id), g.bound_clients.remove(&id));
                 drop(g);
                 drop(gone);
                 changed();
@@ -180,14 +239,16 @@ impl Session {
 /// Creates the links that are missing from wanted streams to the mixer and from
 /// there to our capture stream. The session manager is not asked to attach the
 /// capture, because it may choose the speakers, where Discord plays as well.
-fn relink(core: &CoreRc, graph: &RefCell<Graph>, source: &AudioSource) {
+fn relink(core: &CoreRc, graph: &RefCell<Graph>, selection: &AudioSelection) {
     {
         // An application may tell its name only after it was linked.
-        let Graph { links, ports, playback, .. } = &mut *graph.borrow_mut();
+        let g = &mut *graph.borrow_mut();
+        let mut links = std::mem::take(&mut g.links);
         links.retain(|(output, _), _| {
-            let app = ports.get(output).and_then(|port| playback.get(&port.node));
-            app.is_none_or(|p| wanted(source, p))
+            let node = g.ports.get(output).map(|port| port.node);
+            node.is_none_or(|n| !g.playback.contains_key(&n) || g.wanted(n, selection))
         });
+        g.links = links;
     }
     let mut missing = Vec::new();
     {
@@ -202,7 +263,7 @@ fn relink(core: &CoreRc, graph: &RefCell<Graph>, source: &AudioSource) {
             }
         }
         for (&output, port) in g.ports.iter().filter(|(_, p)| p.output) {
-            if !g.playback.get(&port.node).is_some_and(|p| wanted(source, p)) {
+            if !g.wanted(port.node, selection) {
                 continue;
             }
             for &(&input, target) in &inputs {
@@ -232,7 +293,7 @@ fn relink(core: &CoreRc, graph: &RefCell<Graph>, source: &AudioSource) {
 }
 
 /// Applications that currently play sound.
-pub fn list_audio_apps() -> Vec<AudioSource> {
+pub fn list_audio_apps() -> Vec<String> {
     let result = (|| {
         let session = Session::connect()?;
         let _listener = session.watch(String::new(), String::new(), || {});
@@ -256,31 +317,26 @@ pub fn list_audio_apps() -> Vec<AudioSource> {
         timeout.update_timer(Some(Duration::from_millis(500)), None);
         session.main_loop.run();
         let graph = session.graph.borrow();
-        let apps = graph.playback.values().filter(|p| !is_chat(p) && !is_self(p) && !p.name.is_empty());
-        let mut apps: Vec<_> = apps.map(|p| p.name.clone()).collect();
-        apps.sort_by_key(|n| n.to_lowercase());
-        apps.dedup();
-        anyhow::Ok(apps)
+        let apps = graph.playback.values().filter(|p| !p.relay).map(|p| p.app(&graph.clients));
+        anyhow::Ok(audio_select::menu(apps.filter(|a| !a.own).map(|a| (a.name, a.chat))))
     })();
-    match result {
-        Ok(apps) => apps.into_iter().map(|name| AudioSource::App { pid: 0, name }).collect(),
-        Err(e) => {
-            eprintln!("Audio-Apps: {e:#}");
-            Vec::new()
-        }
-    }
+    result.unwrap_or_else(|e| {
+        eprintln!("Audio-Apps: {e:#}");
+        Vec::new()
+    })
 }
 
 /// Captures 48 kHz stereo until stopped. Blocks the calling thread.
-pub fn run_audio(source: &AudioSource, stop: &AtomicBool, sink: &mut dyn FnMut(&[f32], u64)) -> Result<()> {
-    if *source == AudioSource::Off {
+pub fn run_audio(selection: &AudioSelection, stop: &AtomicBool, sink: &mut dyn FnMut(&[f32], u64)) -> Result<()> {
+    if !selection.enabled {
         return Ok(());
     }
     let (data_tx, data_rx) = mpsc::channel();
     let (quit_tx, quit_rx) = pw::channel::channel::<()>();
-    let source = source.clone();
-    let thread =
-        std::thread::Builder::new().name("pipewire".into()).spawn(move || pipewire_thread(source, data_tx, quit_rx))?;
+    let selection = selection.clone();
+    let thread = std::thread::Builder::new()
+        .name("pipewire".into())
+        .spawn(move || pipewire_thread(selection, data_tx, quit_rx))?;
     while !stop.load(Relaxed) {
         match data_rx.recv_timeout(Duration::from_millis(100)) {
             Ok((samples, pts)) => sink(&samples, pts),
@@ -293,7 +349,7 @@ pub fn run_audio(source: &AudioSource, stop: &AtomicBool, sink: &mut dyn FnMut(&
 }
 
 fn pipewire_thread(
-    source: AudioSource,
+    selection: AudioSelection,
     data: mpsc::Sender<(Vec<f32>, u64)>,
     quit: pw::channel::Receiver<()>,
 ) -> Result<()> {
@@ -323,7 +379,7 @@ fn pipewire_thread(
         let (core, graph) = (session.core.downgrade(), session.graph.clone());
         session.watch(mixer_name, capture_name.clone(), move || {
             if let Some(core) = core.upgrade() {
-                relink(&core, &graph, &source);
+                relink(&core, &graph, &selection);
             }
         })
     };
@@ -377,4 +433,40 @@ fn pipewire_thread(
     let graph = std::mem::take(&mut *session.graph.borrow_mut());
     drop(graph);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(props: &[(&str, &str)]) -> Playback {
+        let mut all = pw::properties::PropertiesBox::new();
+        props.iter().for_each(|(k, v)| all.insert(*k, *v));
+        Playback::new(all.dict())
+    }
+
+    #[test]
+    fn channels_of_a_virtual_mixer_are_no_applications() {
+        let channel =
+            [("node.name", "output.OpenXLR_ch_voicechat_OpenXLR_mix_monitor"), ("node.link-group", "combine-sink-1")];
+        let mut g = Graph::default();
+        g.playback.insert(1, stream(&channel));
+        g.playback.insert(2, stream(&[("application.process.binary", "firefox")]));
+        assert!(!g.wanted(1, &AudioSelection::everything()));
+        assert!(g.wanted(2, &AudioSelection::default()));
+    }
+
+    #[test]
+    fn alsa_streams_are_named_after_their_client() {
+        let alsa = [("application.name", "PipeWire ALSA [ytm-rs]"), ("client.id", "7")];
+        let mut g = Graph::default();
+        g.playback.insert(1, stream(&alsa));
+        // Nobody knows yet whether this is an excluded application.
+        assert!(!g.wanted(1, &AudioSelection::default()));
+        g.clients.insert(7, Identity { binary: "ytm-rs".into(), ..Default::default() });
+        assert_eq!(g.playback[&1].app(&g.clients).name, "ytm-rs");
+        assert!(g.wanted(1, &AudioSelection::default()));
+        let without = AudioSelection { exclude: vec!["ytm-rs".into()], ..AudioSelection::everything() };
+        assert!(!g.wanted(1, &without));
+    }
 }

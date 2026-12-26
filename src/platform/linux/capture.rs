@@ -104,7 +104,7 @@ async fn timed<T>(step: &str, future: impl Future<Output = T>) -> T {
 }
 
 pub fn list_sources() -> Vec<Source> {
-    vec![Source { id: SourceId::Portal, label: "Auswahl im Systemdialog".into() }]
+    vec![Source { id: SourceId::Portal, label: "Auswahl im Systemdialog".into(), key: String::new() }]
 }
 
 /// Shows the desktop's own picker and waits for the user's choice. Dropping the

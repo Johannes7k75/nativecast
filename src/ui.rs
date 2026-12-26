@@ -1,16 +1,21 @@
 //! The window: share controls, viewer list and video tiles.
 
 use crate::{
+    audio_select::{AudioSelection, CHAT},
     config::Config,
     net::{self, Node},
-    platform::{self, AudioSource, Source},
+    platform::{self, Source},
+    profile::{self, Profile},
     proto::ShareCode,
     render::VideoRenderer,
-    share::{Share, ShareConfig},
+    share::{FPS, MBIT, Share, ShareConfig},
     watch::{Watch, WatchStatus},
 };
 use eframe::{
-    egui::{self, Align2, Color32, Key, Rect, RichText, Sense, Vec2, ViewportCommand},
+    egui::{
+        self, Align2, Color32, Key, Rect, RichText, Sense, Vec2, ViewportCommand,
+        containers::menu::{MenuButton, MenuConfig},
+    },
     egui_glow,
 };
 use std::{
@@ -31,6 +36,14 @@ struct Tile {
     remembered: bool,
 }
 
+/// What the line below the profile menu is asking for.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    NewName,
+    Rename,
+    Delete,
+}
+
 type SharedNode = Arc<Mutex<Option<Result<Arc<Node>, String>>>>;
 
 pub struct App {
@@ -42,8 +55,17 @@ pub struct App {
     name: String,
     sources: Vec<Source>,
     source: usize,
-    audio_apps: Vec<AudioSource>,
-    audio: AudioSource,
+    audio_apps: Vec<String>,
+    audio: AudioSelection,
+    /// Shows the lists of applications even if they match a preset.
+    audio_custom: bool,
+    audio_input: String,
+    profiles: Vec<Profile>,
+    profile: Option<usize>,
+    ask: Option<Ask>,
+    name_input: String,
+    /// Profile that waits for the restore token of the running share.
+    renew: Option<String>,
     fps: u32,
     mbit: u32,
     share: Option<Arc<Share>>,
@@ -93,6 +115,7 @@ impl App {
         let mut app = Self::offline(cfg, autostart);
         platform::set_parent_window(app.rt.handle(), cc);
         app.sources = platform::list_sources();
+        app.select_profile(app.cfg.get("last_profile").and_then(|name| profile::find(&app.profiles, name)));
         app.audio_apps = platform::list_audio_apps();
         let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
         app.rt.spawn(async move {
@@ -104,6 +127,7 @@ impl App {
     }
 
     fn offline(cfg: Config, autostart: Option<ShareCode>) -> Self {
+        let profiles = profile::load(&cfg);
         Self {
             rt: crate::runtime(),
             node: Default::default(),
@@ -112,9 +136,16 @@ impl App {
             sources: Vec::new(),
             source: 0,
             audio_apps: Vec::new(),
-            audio: AudioSource::System,
-            fps: cfg.get_num("fps").unwrap_or(60),
-            mbit: cfg.get_num("mbit").unwrap_or(15).clamp(3, 60),
+            audio: AudioSelection::default(),
+            audio_custom: false,
+            audio_input: String::new(),
+            profiles,
+            profile: None,
+            ask: None,
+            name_input: String::new(),
+            renew: None,
+            fps: cfg.get_num("fps").unwrap_or(60).clamp(*FPS.start(), *FPS.end()),
+            mbit: cfg.get_num("mbit").unwrap_or(15).clamp(*MBIT.start(), *MBIT.end()),
             cfg,
             share: None,
             share_error: None,
@@ -137,13 +168,15 @@ impl App {
 
     fn start_share(&mut self, ctx: &egui::Context) {
         let (Some(node), Some(source)) = (self.node(), self.sources.get(self.source)) else { return };
+        let used = self.profile.map(|i| &self.profiles[i]);
         let cfg = ShareConfig {
             source: source.id,
             fps: self.fps,
             bitrate: self.mbit * 1_000_000,
             audio: self.audio.clone(),
-            remember: None,
+            remember: used.map(|p| p.source.clone()),
         };
+        self.renew = used.filter(|_| !cfg!(windows)).map(|p| p.name.clone());
         self.share_error = None;
         let ctx = ctx.clone();
         let share = Share::start(self.rt.handle(), cfg, move || ctx.request_repaint());
@@ -224,65 +257,333 @@ impl App {
         });
     }
 
+    /// Applies a profile, or keeps the current settings without one.
+    fn select_profile(&mut self, index: Option<usize>) {
+        self.profile = index;
+        self.ask = None;
+        let used = index.map(|i| self.profiles[i].clone());
+        self.cfg.set("last_profile", used.as_ref().map_or("", |p| &p.name));
+        let Some(p) = used else { return };
+        self.audio_custom = false;
+        (self.audio, self.fps, self.mbit) = (p.audio, p.fps, p.mbit);
+        if cfg!(windows) && !p.source.is_empty() {
+            // Without a match nothing is selected, rather than something wrong.
+            self.source = platform::find_source(&self.sources, &p.source).unwrap_or(usize::MAX);
+        }
+    }
+
+    /// The current settings under a name.
+    fn as_profile(&self, name: String) -> Profile {
+        let saved = self.profile.map(|i| self.profiles[i].source.clone()).unwrap_or_default();
+        let source = match self.sources.get(self.source) {
+            Some(s) if cfg!(windows) => s.key.clone(),
+            _ => saved,
+        };
+        Profile { name, source, audio: self.audio.clone(), fps: self.fps, mbit: self.mbit }
+    }
+
+    fn profile_changed(&self) -> bool {
+        self.profile.is_some_and(|i| {
+            let saved = &self.profiles[i];
+            let mut now = self.as_profile(saved.name.clone());
+            // A window that only changed its title is still the same.
+            if platform::find_source(&self.sources, &saved.source) == Some(self.source) {
+                now.source.clone_from(&saved.source);
+            }
+            now != *saved
+        })
+    }
+
+    fn save_profile(&mut self) {
+        if let Some(i) = self.profile {
+            self.profiles[i] = self.as_profile(self.profiles[i].name.clone());
+            profile::save(&mut self.cfg, &self.profiles);
+        }
+    }
+
+    /// The portal hands out a new token with every start.
+    fn renew_source(&mut self) {
+        let Some(status) = self.share.as_ref().map(|s| s.status()).filter(|s| s.ready) else { return };
+        if let Some(name) = self.renew.take() {
+            profile::set_source(&mut self.cfg, &name, status.restore_token.unwrap_or_default());
+            self.profiles = profile::load(&self.cfg);
+        }
+    }
+
+    fn profile_row(&mut self, ui: &mut egui::Ui, width: f32) {
+        let mut selected = self.profile;
+        let label = |p: &Profile| shorten(&p.name, 30);
+        let mut text = self.profile.map_or("Kein Profil".into(), |i| label(&self.profiles[i]));
+        let changed = self.profile_changed();
+        if changed {
+            text += " (geändert)";
+        }
+        ui.horizontal(|ui| {
+            let combo = egui::ComboBox::from_id_salt("profile").width(width - 90.0).selected_text(text);
+            combo.show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, None, "Kein Profil");
+                for (i, p) in self.profiles.iter().enumerate() {
+                    ui.selectable_value(&mut selected, Some(i), label(p));
+                }
+            });
+            let used = self.profile.is_some();
+            ui.menu_button("Profil", |ui| {
+                if ui.button("Neues Profil…").clicked() {
+                    self.ask = Some(Ask::NewName);
+                    self.name_input.clear();
+                }
+                if ui.add_enabled(changed, egui::Button::new("Änderungen speichern")).clicked() {
+                    self.save_profile();
+                }
+                if ui.add_enabled(used, egui::Button::new("Umbenennen…")).clicked() {
+                    self.ask = Some(Ask::Rename);
+                    self.name_input = self.profile.map(|i| self.profiles[i].name.clone()).unwrap_or_default();
+                }
+                if ui.add_enabled(used, egui::Button::new("Löschen…")).clicked() {
+                    self.ask = Some(Ask::Delete);
+                }
+            });
+        });
+        if selected != self.profile {
+            self.select_profile(selected);
+        }
+    }
+
+    fn profile_question(&mut self, ui: &mut egui::Ui, ask: Ask) {
+        let mut done = false;
+        if ask == Ask::Delete {
+            let Some(i) = self.profile else { return self.ask = None };
+            ui.horizontal(|ui| {
+                ui.label(format!("„{}“ löschen?", shorten(&self.profiles[i].name, 24)));
+                if ui.button("Löschen").clicked() {
+                    self.profiles.remove(i);
+                    profile::save(&mut self.cfg, &self.profiles);
+                    self.select_profile(None);
+                }
+                done = ui.button("Abbrechen").clicked();
+            });
+        } else {
+            let current = self.profile.filter(|_| ask == Ask::Rename);
+            let name = profile::check_name(&self.profiles, &self.name_input, current);
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.name_input)
+                    .hint_text("Name des Profils")
+                    .char_limit(40)
+                    .desired_width(ui.available_width() - 200.0);
+                let entered = ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let clicked = ui.add_enabled(name.is_ok(), egui::Button::new("Speichern")).clicked();
+                if let Ok(name) = &name
+                    && (clicked || entered)
+                {
+                    match current {
+                        Some(i) => self.profiles[i].name.clone_from(name),
+                        None => {
+                            let mut new = self.as_profile(name.clone());
+                            if !cfg!(windows) {
+                                // A token belongs to one profile, because it works only once.
+                                new.source.clear();
+                            }
+                            self.profiles.push(new);
+                            self.profile = Some(self.profiles.len() - 1);
+                        }
+                    }
+                    profile::save(&mut self.cfg, &self.profiles);
+                    self.cfg.set("last_profile", name);
+                    done = true;
+                }
+                done |= ui.button("Abbrechen").clicked();
+            });
+            if let Err(e) = name
+                && !self.name_input.is_empty()
+            {
+                ui.colored_label(WARN, e);
+            }
+        }
+        if done {
+            self.ask = None;
+        }
+    }
+
+    fn source_row(&mut self, ui: &mut egui::Ui, width: f32) {
+        if !cfg!(windows) {
+            let remembered = self.profile.filter(|&i| !self.profiles[i].source.is_empty());
+            ui.horizontal(|ui| match (remembered, self.profile) {
+                (Some(i), _) => {
+                    ui.label("Wie beim letzten Mal");
+                    let button =
+                        ui.button("Neu wählen").on_hover_text("Beim nächsten Start fragt der Systemdialog wieder");
+                    if button.clicked() {
+                        self.profiles[i].source.clear();
+                        profile::save(&mut self.cfg, &self.profiles);
+                    }
+                }
+                (None, Some(_)) => {
+                    ui.label("Auswahl im Systemdialog, wird im Profil gemerkt");
+                }
+                _ => {
+                    ui.label("Auswahl im Systemdialog");
+                }
+            });
+            return;
+        }
+        let label = |s: &Source| shorten(&s.label, 42);
+        let selected = self.sources.get(self.source).map_or("Bitte wählen".into(), label);
+        let combo = egui::ComboBox::from_id_salt("source").width(width).selected_text(selected);
+        let response = combo.show_ui(ui, |ui| {
+            for (i, s) in self.sources.iter().enumerate() {
+                ui.selectable_value(&mut self.source, i, label(s));
+            }
+        });
+        if response.response.clicked() {
+            let current = self.sources.get(self.source).map(|s| s.id);
+            self.sources = platform::list_sources();
+            self.source = self.sources.iter().position(|s| Some(s.id) == current).unwrap_or(usize::MAX);
+        }
+    }
+
+    fn audio_rows(&mut self, ui: &mut egui::Ui, width: f32) {
+        let current = (0..PRESETS.len()).find(|&i| !self.audio_custom && preset(i) == self.audio);
+        ui.label("Ton");
+        let combo =
+            egui::ComboBox::from_id_salt("audio").width(width).selected_text(current.map_or(CUSTOM, |i| PRESETS[i]));
+        combo.show_ui(ui, |ui| {
+            for (i, name) in PRESETS.into_iter().enumerate() {
+                if ui.selectable_label(current == Some(i), name).clicked() {
+                    self.audio = preset(i);
+                    self.audio_custom = false;
+                }
+            }
+            if ui.selectable_label(current.is_none(), CUSTOM).clicked() {
+                self.audio_custom = true;
+                self.audio.enabled = true;
+            }
+        });
+        ui.end_row();
+        if current.is_some() {
+            return;
+        }
+
+        ui.label("Übertragen");
+        ui.horizontal_wrapped(|ui| {
+            if self.audio.include.is_empty() {
+                ui.weak("alle Programme");
+            }
+            if let Some(name) = chips(ui, &self.audio.include) {
+                self.audio.include.retain(|n| *n != name);
+                self.audio_custom = true;
+            }
+            if let Some(name) =
+                self.app_menu(ui, if self.audio.include.is_empty() { "Nur bestimmte…" } else { "Weitere…" })
+            {
+                self.audio.add_include(&name);
+                self.audio_custom = true;
+            }
+        });
+        ui.end_row();
+
+        ui.label("Auslassen");
+        ui.horizontal_wrapped(|ui| {
+            if let Some(name) = chips(ui, &self.audio.exclude) {
+                self.audio.exclude.retain(|n| *n != name);
+                self.audio_custom = true;
+            }
+            if let Some(name) = self.app_menu(ui, "Hinzufügen…") {
+                self.audio.add_exclude(&name);
+                self.audio_custom = true;
+            }
+        });
+        ui.end_row();
+    }
+
+    /// Menu with the applications that play sound, and a field for others.
+    fn app_menu(&mut self, ui: &mut egui::Ui, title: &str) -> Option<String> {
+        let mut chosen = None;
+        let stay_open = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let (response, _) = MenuButton::new(title).config(stay_open).ui(ui, |ui| {
+            let listed = |n: &String| self.audio.include.contains(n) || self.audio.exclude.contains(n);
+            let chat = CHAT.to_owned();
+            let chat = Some(&chat).filter(|c| !self.audio_apps.contains(c));
+            for name in self.audio_apps.iter().chain(chat).filter(|n| !listed(n)) {
+                if ui.button(shorten(name, 40)).clicked() {
+                    chosen = Some(name.clone());
+                }
+            }
+            ui.separator();
+            let edit = egui::TextEdit::singleline(&mut self.audio_input)
+                .hint_text("Anderes Programm, dann Enter")
+                .char_limit(80)
+                .desired_width(220.0);
+            if ui.add(edit).lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+                && !self.audio_input.trim().is_empty()
+            {
+                chosen = Some(std::mem::take(&mut self.audio_input));
+            }
+            if chosen.is_some() {
+                ui.close();
+            }
+        });
+        if response.clicked() {
+            self.audio_apps = platform::list_audio_apps();
+        }
+        chosen
+    }
+
     fn share_setup(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width() - 90.0;
         egui::Grid::new("setup").num_columns(2).min_col_width(70.0).show(ui, |ui| {
-            ui.label("Bild");
-            let label = |s: &Source| shorten(&s.label, 42);
-            let selected = self.sources.get(self.source).map(label).unwrap_or_default();
-            let combo = egui::ComboBox::from_id_salt("source").width(width).selected_text(selected);
-            let response = combo.show_ui(ui, |ui| {
-                for (i, s) in self.sources.iter().enumerate() {
-                    ui.selectable_value(&mut self.source, i, label(s));
-                }
-            });
-            if response.response.clicked() {
-                let current = self.sources.get(self.source).map(|s| s.id);
-                self.sources = platform::list_sources();
-                self.source = self.sources.iter().position(|s| Some(s.id) == current).unwrap_or(0);
+            ui.label("Profil");
+            self.profile_row(ui, width);
+            ui.end_row();
+            if let Some(ask) = self.ask {
+                ui.label("");
+                ui.vertical(|ui| self.profile_question(ui, ask));
+                ui.end_row();
             }
+
+            ui.label("Bild");
+            self.source_row(ui, width);
             ui.end_row();
 
-            ui.label("Ton");
-            let combo = egui::ComboBox::from_id_salt("audio").width(width).selected_text(audio_label(&self.audio));
-            let response = combo.show_ui(ui, |ui| {
-                for a in [AudioSource::System, AudioSource::Off].iter().chain(&self.audio_apps) {
-                    ui.selectable_value(&mut self.audio, a.clone(), audio_label(a));
-                }
-            });
-            if response.response.clicked() {
-                self.audio_apps = platform::list_audio_apps();
-            }
-            ui.end_row();
+            self.audio_rows(ui, width);
 
             ui.label("Bilder/s");
             ui.horizontal(|ui| {
-                for fps in [30, 60] {
-                    if ui.selectable_value(&mut self.fps, fps, fps.to_string()).clicked() {
-                        self.cfg.set("fps", fps);
-                    }
+                let before = self.fps;
+                ui.add(egui::DragValue::new(&mut self.fps).range(FPS).speed(0.5))
+                    .on_hover_text("Ziehen oder anklicken und eintippen, 5 bis 240");
+                for fps in [30, 60, 120, 144] {
+                    ui.selectable_value(&mut self.fps, fps, fps.to_string());
+                }
+                if self.fps != before && self.profile.is_none() {
+                    self.cfg.set("fps", self.fps);
                 }
             });
             ui.end_row();
 
             ui.label("Qualität");
-            let slider = egui::Slider::new(&mut self.mbit, 3..=60).suffix(" Mbit/s").logarithmic(true);
-            if ui.add(slider).changed() {
+            let slider = egui::Slider::new(&mut self.mbit, MBIT).suffix(" Mbit/s").logarithmic(true);
+            if ui.add(slider).changed() && self.profile.is_none() {
                 self.cfg.set("mbit", self.mbit);
             }
             ui.end_row();
         });
         ui.weak("Upload-Bedarf: Qualität × Zuschauer. Bei Engpässen wird automatisch reduziert.");
-        if self.audio == AudioSource::System && !self.tiles.is_empty() {
+        // On Linux our own playback is never part of the stream.
+        if cfg!(windows) && self.audio.enabled && self.audio.include.is_empty() && !self.tiles.is_empty() {
             ui.colored_label(
                 WARN,
-                "Du schaust gerade selbst zu: Wähle beim Ton eine einzelne App, sonst hören andere ein Echo.",
+                "Du schaust gerade selbst zu: Wähle beim Ton nur bestimmte Programme, sonst hören andere ein Echo.",
             );
+        }
+        let source = self.sources.get(self.source).is_some();
+        if !source && self.profile.is_some() {
+            ui.colored_label(WARN, "Das Bild dieses Profils ist gerade nicht verfügbar. Bitte wähle ein anderes.");
         }
         if let Some(e) = &self.share_error {
             ui.colored_label(BAD, e);
         }
-        let ready = self.node().is_some() && !self.sources.is_empty();
+        let ready = self.node().is_some() && source;
         let button = egui::Button::new(RichText::new("Stream starten").strong().color(Color32::WHITE)).fill(ACCENT);
         let clicked =
             ui.vertical_centered_justified(|ui| ui.add_enabled(ready, button.min_size(Vec2::new(0.0, 34.0))).clicked());
@@ -507,6 +808,7 @@ impl eframe::App for App {
         if !self.fullscreen {
             self.position = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min).or(self.position);
         }
+        self.renew_source();
         let busy = !self.tiles.is_empty() || self.share.is_some();
         if busy != self.awake {
             self.awake = busy;
@@ -580,12 +882,26 @@ fn path_label(relay: bool, rtt_ms: u32) -> RichText {
     }
 }
 
-fn audio_label(a: &AudioSource) -> String {
-    match a {
-        AudioSource::Off => "Kein Ton".into(),
-        AudioSource::System => "Alles außer Discord".into(),
-        AudioSource::App { name, .. } => format!("Nur {name}"),
+const PRESETS: [&str; 3] = ["Alles außer Discord", "Alles", "Kein Ton"];
+const CUSTOM: &str = "Eigene Auswahl";
+
+fn preset(index: usize) -> AudioSelection {
+    match index {
+        0 => AudioSelection::default(),
+        1 => AudioSelection::everything(),
+        _ => AudioSelection::off(),
     }
+}
+
+/// Names with a button to remove them. Returns the clicked one.
+fn chips(ui: &mut egui::Ui, names: &[String]) -> Option<String> {
+    let mut removed = None;
+    for name in names {
+        if ui.button(format!("{} ×", shorten(name, 30))).on_hover_text("Entfernen").clicked() {
+            removed = Some(name.clone());
+        }
+    }
+    removed
 }
 
 fn shorten(s: &str, max: usize) -> String {
@@ -603,6 +919,16 @@ mod tests {
         app: App,
         ctx: egui::Context,
         time: f64,
+        /// Visible texts and where they are.
+        texts: Vec<(String, Pos2)>,
+    }
+
+    fn collect_texts(shape: egui::Shape, out: &mut Vec<(String, Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+            egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| collect_texts(s, out)),
+            _ => {}
+        }
     }
 
     impl Harness {
@@ -616,7 +942,7 @@ mod tests {
                     remembered: false,
                 });
             }
-            let mut h = Self { app, ctx: egui::Context::default(), time: 0.0 };
+            let mut h = Self { app, ctx: egui::Context::default(), time: 0.0, texts: Vec::new() };
             h.frame(vec![]);
             h
         }
@@ -629,6 +955,35 @@ mod tests {
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
             output.textures_delta.clear();
+            self.texts.clear();
+            for clipped in output.shapes {
+                collect_texts(clipped.shape, &mut self.texts);
+            }
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(t, _)| t == text)
+        }
+
+        /// Clicks the last widget with this text, menus being on top.
+        fn click_text(&mut self, text: &str) {
+            let found = self.texts.iter().rev().find(|(t, _)| t == text);
+            let pos = found.unwrap_or_else(|| panic!("{text} not in {:?}", self.texts)).1;
+            self.time += 1.0;
+            self.click(pos);
+            self.frame(vec![]);
+        }
+
+        /// Appends to the focused field and confirms.
+        fn enter(&mut self, text: &str) {
+            for (key, pressed) in [(Key::End, true), (Key::End, false), (Key::Enter, true), (Key::Enter, false)] {
+                if (key, pressed) == (Key::Enter, true) {
+                    self.frame(vec![Event::Text(text.into())]);
+                }
+                let modifiers = Default::default();
+                self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+            }
+            self.frame(vec![]);
         }
 
         fn click(&mut self, pos: Pos2) {
@@ -684,5 +1039,62 @@ mod tests {
         h.time += 1.0;
         h.click(pos2(750.0, 200.0));
         assert_eq!(h.app.zoomed, None);
+    }
+
+    #[test]
+    fn profiles_are_created_changed_renamed_and_deleted() {
+        let mut h = Harness::new(0);
+        h.app.sources = platform::list_sources();
+        h.app.source = 0;
+        assert!(h.app.profiles.is_empty(), "the app brings no profiles of its own");
+        h.app.fps = 144;
+        h.click_text("Profil");
+        h.click_text("Neues Profil…");
+        h.click_text("Name des Profils");
+        h.enter("Filmabend");
+        assert_eq!((h.app.profiles.len(), h.app.profile), (1, Some(0)));
+        assert_eq!((h.app.profiles[0].name.as_str(), h.app.profiles[0].fps), ("Filmabend", 144));
+
+        h.click_text("30");
+        assert!(h.shows("Filmabend (geändert)"));
+        h.click_text("Profil");
+        h.click_text("Änderungen speichern");
+        assert_eq!(profile::load(&h.app.cfg)[0].fps, 30);
+        assert_eq!(h.app.cfg.get("last_profile"), Some("Filmabend"));
+
+        h.click_text("Profil");
+        h.click_text("Umbenennen…");
+        h.click_text("Filmabend");
+        h.enter(" 2");
+        assert_eq!(profile::load(&h.app.cfg)[0].name, "Filmabend 2");
+
+        h.click_text("Profil");
+        h.click_text("Löschen…");
+        h.click_text("Löschen");
+        assert!(profile::load(&h.app.cfg).is_empty() && h.app.profile.is_none());
+    }
+
+    #[test]
+    fn several_applications_can_be_included_and_left_out() {
+        let mut h = Harness::new(0);
+        h.click_text("Alles außer Discord");
+        h.click_text(CUSTOM);
+        assert!(h.shows("Discord ×"));
+        for (button, name) in [("Nur bestimmte…", "firefox"), ("Weitere…", "mpv")] {
+            h.click_text(button);
+            h.click_text("Anderes Programm, dann Enter");
+            h.enter(name);
+        }
+        h.click_text("Hinzufügen…");
+        h.click_text("Anderes Programm, dann Enter");
+        h.enter("ytm-rs");
+        assert_eq!(h.app.audio.include, ["firefox", "mpv"]);
+        assert_eq!(h.app.audio.exclude, ["Discord", "ytm-rs"]);
+        h.click_text("Discord ×");
+        assert_eq!(h.app.audio.exclude, ["ytm-rs"]);
+        h.click_text(CUSTOM);
+        h.click_text("Kein Ton");
+        assert_eq!(h.app.audio, AudioSelection::off());
+        assert!(!h.shows("Auslassen"));
     }
 }

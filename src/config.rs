@@ -50,6 +50,13 @@ impl Config {
         }
     }
 
+    /// Replaces all settings whose names start with `prefix`.
+    pub fn replace(&mut self, prefix: &str, entries: impl IntoIterator<Item = (String, String)>) {
+        self.values.retain(|k, _| !k.starts_with(prefix));
+        self.values.extend(entries.into_iter().map(|(k, v)| (k, v.replace(['\n', '\r'], " "))));
+        self.save();
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let text: String = self.values.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
