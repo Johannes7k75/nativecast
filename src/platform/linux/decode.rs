@@ -24,8 +24,8 @@ const CANDIDATES: [(&str, &str); 5] = [
 /// Skips decoders that turned out not to work on this machine.
 static FIRST: AtomicUsize = AtomicUsize::new(0);
 
-/// Packets a decoder may be behind, about one second.
-const MAX_BACKLOG: u64 = 60;
+/// How far a decoder may be behind.
+const MAX_BACKLOG: gst::ClockTime = gst::ClockTime::SECOND;
 
 /// How often the current decoder was too slow. Once may have been a hiccup.
 static STALLS: AtomicUsize = AtomicUsize::new(0);
@@ -98,7 +98,7 @@ impl Decoder {
             self.give_up();
             bail!(e);
         }
-        if self.input.current_level_buffers() > MAX_BACKLOG {
+        if self.input.current_level_time() > MAX_BACKLOG {
             // Starting over at a keyframe drops the backlog, which would only grow.
             if STALLS.fetch_add(1, Relaxed) > 0 {
                 self.skip();

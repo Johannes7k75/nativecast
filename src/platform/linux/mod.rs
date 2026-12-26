@@ -4,13 +4,20 @@ mod audio;
 mod capture;
 mod decode;
 
-pub use audio::{list_audio_apps, run_audio};
+pub use audio::{list_audio_sources, run_audio};
 pub use capture::{Capture, list_sources, open_source, run_video};
 pub use decode::Decoder;
 
-use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
+use ashpd::{
+    WindowIdentifier,
+    desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
+};
 use gstreamer::{self as gst, prelude::*};
-use std::sync::Mutex;
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use tokio::sync::oneshot;
 
 /// Sets a property if this element version has it and accepts the value.
@@ -35,8 +42,26 @@ fn has_elements(names: &[&str]) -> bool {
     names.iter().all(|n| gst::ElementFactory::find(n).is_some())
 }
 
-/// Keeps the display awake through the desktop portal.
-pub fn keep_awake(on: bool) {
+/// Never dropped, because the window system may be gone first at exit.
+static PARENT: OnceLock<Option<WindowIdentifier>> = OnceLock::new();
+
+/// Makes the picker open in front of our window instead of somewhere behind it.
+pub fn set_parent_window(rt: &tokio::runtime::Handle, window: &(impl HasWindowHandle + HasDisplayHandle)) {
+    let (Ok(handle), Ok(display)) = (window.window_handle(), window.display_handle()) else { return };
+    let (handle, display) = (handle.as_raw(), display.as_raw());
+    let id = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(1), WindowIdentifier::from_raw_handle(&handle, Some(&display))).await
+    });
+    let _ = PARENT.set(id.ok().flatten());
+}
+
+fn parent_window() -> Option<&'static WindowIdentifier> {
+    PARENT.get()?.as_ref()
+}
+
+/// Keeps the display awake through the desktop portal. The runtime has to stay
+/// alive: it drives the D-Bus connection that all portal calls of this process share.
+pub fn keep_awake(rt: &tokio::runtime::Handle, on: bool) {
     static ACTIVE: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
     let mut active = ACTIVE.lock().unwrap();
     // Dropping the sender ends the previous inhibition.
@@ -44,14 +69,11 @@ pub fn keep_awake(on: bool) {
     if on {
         let (tx, rx) = oneshot::channel::<()>();
         *active = Some(tx);
-        std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            let _: ashpd::Result<()> = rt.block_on(async {
-                let options = InhibitOptions::default().set_reason("Stream läuft");
-                let request = InhibitProxy::new().await?.inhibit(None, InhibitFlags::IDLE, options).await?;
-                let _ = rx.await;
-                request.close().await
-            });
+        rt.spawn(async move {
+            let options = InhibitOptions::default().set_reason("Stream läuft");
+            let request = InhibitProxy::new().await?.inhibit(None, InhibitFlags::IDLE, options).await?;
+            let _ = rx.await;
+            request.close().await
         });
     }
 }

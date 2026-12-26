@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering::Relaxed},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -36,6 +36,9 @@ struct Shared {
     failed: AtomicBool,
     parameter_sets: Mutex<Bytes>,
 }
+
+/// An encoder may swallow a picture, so stopping does not wait forever.
+const FINISH_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub struct Encoder {
     shared: Arc<Shared>,
@@ -251,6 +254,16 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        // The encoder of AMD may never return if it is stopped while it still
+        // works on a picture, which takes it a few milliseconds.
+        let start = Instant::now();
+        while self.hardware
+            && self.shared.in_flight.load(Relaxed) > 0
+            && !self.shared.failed.load(Relaxed)
+            && start.elapsed() < FINISH_TIMEOUT
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // Also ends the event thread.
         unsafe { shutdown(self.shared.transform.get()) };
     }
