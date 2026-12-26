@@ -6,6 +6,7 @@ mod audio_select;
 mod clock;
 mod config;
 mod grab;
+mod instance;
 mod media;
 mod net;
 mod platform;
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 const HELP: &str = "\
 nativecast – Desktop-Streaming in nativer Auflösung
 
-  nativecast                       Fenster öffnen
+  nativecast                       Fenster öffnen, oder das schon offene nach vorne holen
   nativecast CODE                  Fenster öffnen und gleich zuschauen
   nativecast sources               Bild- und Tonquellen anzeigen
   nativecast share [Optionen]      ohne Fenster streamen

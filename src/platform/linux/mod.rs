@@ -5,12 +5,14 @@ mod capture;
 mod clipboard;
 mod control;
 mod decode;
+mod instance;
 
 pub use audio::{list_audio_sources, run_audio};
 pub use capture::{Capture, list_sources, open_source, run_video};
 pub use clipboard::open_clipboard;
 pub use control::{Target, open_device};
 pub use decode::Decoder;
+pub use instance::{Listener, connect, listen, window_raiser};
 
 use ashpd::{
     WindowIdentifier,
