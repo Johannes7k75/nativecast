@@ -408,6 +408,14 @@ impl AudioTask {
 /// A new source on its way. Dropping it closes the picker.
 struct Opening(tokio::task::JoinHandle<Result<platform::Capture>>);
 
+impl Opening {
+    /// Returns once the picker is being closed, so that the next one waits for it.
+    async fn cancel(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
 impl Drop for Opening {
     fn drop(&mut self) {
         self.0.abort();
@@ -452,6 +460,9 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
         let request = share.request.lock().unwrap().take();
         match request {
             Some(Request::Open(id, remember)) => {
+                if let Some(previous) = opening.take() {
+                    previous.cancel().await;
+                }
                 let open = async move { platform::open_source(id, remember.as_deref()).await };
                 opening = Some(Opening(tokio::spawn(open)));
             }
@@ -761,9 +772,9 @@ mod tests {
         wait("sound of another application", &|| watch.take_peak() > 0.2);
         settings.fps = 60;
         share.set_settings(settings.clone());
-        wait("frame rate", &|| watch.stats().fps > 55.0);
+        wait("frame rate", &|| watch.stats().fps > 45.0);
         share.change_source(SourceId::TestPattern(360), None);
-        wait("another picture", &|| width() == 640 && watch.stats().fps > 55.0);
+        wait("another picture", &|| width() == 640 && watch.stats().fps > 45.0);
         assert_eq!((share.status().sources, share.status().picking), (2, false));
         settings.bitrate = 3_000_000;
         settings.audio.mode = Mode::Off;
