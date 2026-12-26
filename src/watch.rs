@@ -4,8 +4,9 @@ use crate::{
     clock::now_us,
     media::{AudioPacket, Frame, VideoPacket},
     net::{self, CLOSE_DENIED, CLOSE_OFFLINE, Node},
-    platform::Decoder,
+    platform::{self, Decoder},
     proto::{self, ALPN, ShareCode},
+    remote::Controller,
     share::CLOSE_ENDED,
     sync::{AudioRing, PlayClock},
 };
@@ -26,6 +27,8 @@ use tokio::sync::Notify;
 /// packets instead of decoded pictures keeps memory use small.
 const DECODE_LEAD_US: u64 = 40_000;
 const MIN_DELAY_US: i64 = 150_000;
+/// Remote control has to react quickly, that is worth an occasional hiccup.
+const CONTROL_DELAY_US: i64 = 70_000;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum WatchStatus {
@@ -64,6 +67,7 @@ pub struct Watch {
     /// Loudest received sample since the last reading, as f32 bits.
     peak: AtomicU32,
     repaint: Box<dyn Fn() + Send + Sync>,
+    pub remote: Controller,
 }
 
 impl Watch {
@@ -95,6 +99,7 @@ impl Watch {
             audio_packets: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             repaint: Box::new(repaint),
+            remote: Default::default(),
         })
     }
 
@@ -113,6 +118,12 @@ impl Watch {
 
     pub fn frame(&self) -> Option<Arc<Frame>> {
         self.current.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub fn pretend(&self, frame: Frame) {
+        *self.current.lock().unwrap() = Some(Arc::new(frame));
+        self.set_status(WatchStatus::Playing);
     }
 
     pub fn take_peak(&self) -> f32 {
@@ -276,9 +287,13 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
             (watch.repaint)();
         }
     };
+    let set_delay = |active| clock.set_min_delay(if active { CONTROL_DELAY_US } else { MIN_DELAY_US });
+    let connect = || async { Ok(conn.open_bi().await?) };
+    let remote_control = watch.remote.run(connect, platform::open_clipboard, set_delay, &*watch.repaint);
     tokio::select! {
         r = receive => r,
         r = request_keys => r,
+        r = remote_control => r,
         _ = measure => Ok(()),
         e = conn.closed() => Err(e.into()),
     }

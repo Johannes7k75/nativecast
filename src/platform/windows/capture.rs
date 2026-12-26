@@ -52,6 +52,10 @@ impl Capture {
     pub fn restore_token(&self) -> Option<&str> {
         None
     }
+
+    pub fn target(&self) -> super::Target {
+        self.0
+    }
 }
 
 pub async fn open_source(id: SourceId, _remember: Option<&str>) -> Result<Capture> {

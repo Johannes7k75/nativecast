@@ -37,6 +37,18 @@ impl PlayClock {
         }))
     }
 
+    /// Used at once, unless the network needs a longer delay anyway.
+    pub fn set_min_delay(&self, min_delay_us: i64) {
+        let s = &mut *self.0.lock().unwrap();
+        if s.delay <= s.min_delay {
+            s.delay = min_delay_us;
+            // Jumps with the next packet instead of catching up slowly.
+            s.offset = None;
+        }
+        s.min_delay = min_delay_us;
+        s.delay = s.delay.max(min_delay_us);
+    }
+
     pub fn on_arrival(&self, pts_us: u64, now: u64) {
         let s = &mut *self.0.lock().unwrap();
         let transit = now as i64 - pts_us as i64;
@@ -195,6 +207,22 @@ mod tests {
             c.on_arrival(520_000 + i * 20_000, 620_000 + i * 20_000);
         }
         assert_eq!(c.delay_ms(), 150);
+    }
+
+    #[test]
+    fn a_shorter_delay_is_used_at_once_unless_the_network_is_slow() {
+        let c = PlayClock::new(150_000);
+        c.on_arrival(0, 100_000);
+        c.set_min_delay(70_000);
+        c.on_arrival(10_000, 110_000);
+        assert_eq!(c.due(10_000), Some(180_000));
+        c.set_min_delay(150_000);
+        c.on_arrival(20_000, 120_000);
+        assert_eq!(c.due(20_000), Some(270_000));
+        // 200 ms late, which needs 270 ms.
+        c.on_arrival(30_000, 330_000);
+        c.set_min_delay(70_000);
+        assert_eq!(c.delay_ms(), 270);
     }
 
     #[test]

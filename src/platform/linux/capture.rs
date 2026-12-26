@@ -4,7 +4,7 @@
 //! NVENC (NVIDIA), then software encoders. With VA-API and NVENC the frames
 //! are imported as DMA-BUFs and never touch system memory.
 
-use super::{has_elements, pipeline_error, set_property};
+use super::{Target, has_elements, pipeline_error, set_property};
 use crate::{
     media::VideoPacket,
     platform::{Source, SourceId, VideoConfig, VideoCtl, VideoSink},
@@ -32,7 +32,7 @@ use std::{
 use tokio::{sync::Semaphore, time::timeout};
 
 pub enum Capture {
-    Portal { portal: Portal, node: u32, restore_token: Option<String> },
+    Portal { portal: Portal, node: u32, target: Target, restore_token: Option<String> },
     TestPattern(u32),
 }
 
@@ -42,6 +42,13 @@ impl Capture {
         match self {
             Self::Portal { restore_token, .. } => restore_token.as_deref(),
             Self::TestPattern(_) => None,
+        }
+    }
+
+    pub fn target(&self) -> Target {
+        match self {
+            Self::Portal { target, .. } => *target,
+            Self::TestPattern(_) => Target { position: Some((0, 0)), window: false },
         }
     }
 }
@@ -126,8 +133,10 @@ pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Capture
         .await?
         .response()
         .map_err(|_| anyhow!("Auswahl abgebrochen"))?;
-    let node = streams.streams().first().context("Keine Quelle ausgewählt")?.pipe_wire_node_id();
-    Ok(Capture::Portal { portal, node, restore_token: streams.restore_token().map(str::to_owned) })
+    let stream = streams.streams().first().context("Keine Quelle ausgewählt")?;
+    let node = stream.pipe_wire_node_id();
+    let target = Target { position: stream.position(), window: stream.source_type() == Some(SourceType::WINDOW) };
+    Ok(Capture::Portal { portal, node, target, restore_token: streams.restore_token().map(str::to_owned) })
 }
 
 struct Candidate {

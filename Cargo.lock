@@ -3318,9 +3318,10 @@ dependencies = [
 
 [[package]]
 name = "nativecast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "ashpd",
  "bytes",
  "cpal",
@@ -3330,14 +3331,21 @@ dependencies = [
  "gstreamer-video",
  "if-addrs",
  "iroh",
+ "libc",
  "noq-proto",
  "opus",
  "pipewire",
  "raw-window-handle",
+ "rustix 1.1.7",
  "str0m",
  "tokio",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
  "windows 0.101.0",
  "windows-core 0.101.0",
+ "xkbcommon-dl",
 ]
 
 [[package]]
