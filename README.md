@@ -33,7 +33,7 @@ Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung kna
 
 **Gut zu wissen**
 
-- Wer selbst streamt und zugleich zuschaut, wählt unter Windows beim Ton am besten nur bestimmte Programme. Sonst hören die anderen ein Echo. Unter Linux ist der eigene Ton von nativecast nie im Stream.
+- Wer selbst streamt und zugleich zuschaut, wählt unter Windows beim Ton am besten nur bestimmte Programme. Sonst hören die anderen ein Echo. Unter Linux ist der eigene Ton von nativecast nur dann im Stream, wenn ein Kanal oder Ausgabegerät gewählt ist, auf dem er läuft.
 - Mehr als 60 Bilder/s brauchen mehr Qualität (Mbit/s) und bei allen Zuschauern genug Rechenleistung.
 - Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
 
@@ -47,7 +47,7 @@ Ein Klick auf die Zeile **Ton** öffnet das Menü mit drei Möglichkeiten:
 
 Die Liste zeigt Programme, die gerade Ton abspielen. Spiele unter Wine und Proton stehen dort mit ihrem eigenen Namen. Andere Programme lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
 
-Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel die Kanäle von OpenXLR. Ein gewählter Kanal enthält alles, was dort läuft. Beim ganzen System lässt ein angehakter Kanal die Programme aus, die direkt in ihn spielen.
+Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel die Kanäle von OpenXLR. Ein gewählter Kanal enthält alles, was dort läuft, auch Discord. Mischungen wie „OpenXLR Stream“ enthalten bereits andere Kanäle; wer zusätzlich deren Programme oder Kanäle wählt, überträgt sie doppelt. Beim ganzen System lässt ein angehakter Kanal die Programme aus, die direkt in ihn spielen.
 
 ### Profile
 

@@ -522,7 +522,7 @@ impl App {
             }
         });
         if self.audio.mode == Mode::Only && self.audio.include.iter().any(|e| audio_select::is_device(e)) {
-            ui.colored_label(WARN, "Kanäle und Geräte enthalten alles, was dort läuft, eventuell auch Discord.");
+            ui.colored_label(WARN, "Kanäle und Geräte enthalten alles, was dort läuft, auch Discord oder nativecast. Mischungen wie „OpenXLR Stream“ enthalten schon andere Kanäle. Beides gewählt klingt doppelt.");
         }
     }
 

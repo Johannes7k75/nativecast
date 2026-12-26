@@ -554,6 +554,8 @@ mod tests {
         assert_eq!(heard(&only(&["firefox"])), [1]);
         // Firefox is part of the channel already.
         assert_eq!(heard(&only(&["firefox", "device:Music"])), [10]);
+        // Known limit: only direct connections count. The channel may be muted
+        // on its way to the speakers, and then Firefox would be missing.
         assert_eq!(heard(&only(&["firefox", "device:Speakers"])), [1, 11]);
     }
 
