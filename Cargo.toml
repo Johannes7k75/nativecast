@@ -3,6 +3,8 @@ name = "nativecast"
 version = "0.1.0"
 edition = "2024"
 description = "Lightweight peer-to-peer desktop streaming at native resolution"
+license = "MIT"
+repository = "https://github.com/gingerthighs/nativecast"
 publish = false
 
 [dependencies]

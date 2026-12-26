@@ -7,7 +7,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: never
@@ -45,6 +45,7 @@ jobs:
       - run: cargo clippy --release -- -D warnings
       - run: cargo test --release
       - run: cargo build --release
+      - run: bash ci/licenses.sh
       - name: Stream between two local instances
         run: bash ci/e2e-linux.sh
         timeout-minutes: 5
@@ -60,15 +61,21 @@ jobs:
         with:
           name: nativecast-linux
           path: target/release/nativecast
+      - uses: actions/upload-artifact@v4
+        with:
+          name: licenses
+          path: dist/THIRD-PARTY-LICENSES.txt
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes dist/nativecast-windows/nativecast.exe dist/nativecast-linux/nativecast
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes dist/nativecast-windows/nativecast.exe dist/nativecast-linux/nativecast dist/licenses/THIRD-PARTY-LICENSES.txt
         env:
           GH_TOKEN: ${{ github.token }}

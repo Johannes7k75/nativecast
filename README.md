@@ -103,3 +103,7 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 Encoder unter Linux, in dieser Reihenfolge: VA-API (AMD, Intel), NVENC (NVIDIA), x264 und OpenH264 (Prozessor).
 
 </details>
+
+## Lizenz
+
+[MIT](LICENSE). Die Lizenzen der enthaltenen Bibliotheken liegen jedem Release als `THIRD-PARTY-LICENSES.txt` bei.
