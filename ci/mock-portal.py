@@ -24,6 +24,17 @@ XML = """<node>
  <property name="AvailableSourceTypes" type="u" access="read"/>
  <property name="AvailableCursorModes" type="u" access="read"/>
 </interface>
+<interface name="org.freedesktop.portal.RemoteDesktop">
+ <method name="CreateSession"><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+ <method name="SelectDevices"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+ <method name="Start"><arg type="o" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
+ <method name="NotifyPointerMotionAbsolute"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="u" direction="in"/><arg type="d" direction="in"/><arg type="d" direction="in"/></method>
+ <method name="NotifyPointerButton"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/></method>
+ <method name="NotifyPointerAxis"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="d" direction="in"/><arg type="d" direction="in"/></method>
+ <method name="NotifyKeyboardKeycode"><arg type="o" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/></method>
+ <property name="version" type="u" access="read"/>
+ <property name="AvailableDeviceTypes" type="u" access="read"/>
+</interface>
 <interface name="org.freedesktop.portal.Inhibit">
  <method name="Inhibit"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="a{sv}" direction="in"/><arg type="o" direction="out"/></method>
  <property name="version" type="u" access="read"/>
@@ -69,7 +80,14 @@ def pick(session):
 
 
 def finish(session, sender, request):
-    results = {"streams": GLib.Variant("a(ua{sv})", [(42, {})])}
+    streams = [(42, {})]
+    results = {}
+    if sessions[session]["remote"]:
+        monitors = [(50, (0, 0), (1920, 1080)), (51, (1920, 0), (2560, 1440))]
+        place = lambda at, size: {"position": GLib.Variant("(ii)", at), "size": GLib.Variant("(ii)", size)}
+        streams = [(node, place(at, size)) for node, at, size in monitors]
+        results["devices"] = GLib.Variant("u", 3)
+    results["streams"] = GLib.Variant("a(ua{sv})", streams)
     if sessions[session]["options"].get("persist_mode"):
         token = f"token-{len(tokens)}-{time.monotonic_ns()}"
         tokens.add(token)
@@ -82,6 +100,9 @@ def on_call(_conn, sender, path, interface, method, args, invocation):
     if kind == "Session":
         close_session(path)
         return invocation.return_value(None)
+    if method.startswith("Notify"):
+        log(method, *args[2:])
+        return invocation.return_value(None)
     options = args[-1]
     unique = sender[1:].replace(".", "_")
     request = f"{PATH}/request/{unique}/{options.get('handle_token', 'none')}"
@@ -89,7 +110,7 @@ def on_call(_conn, sender, path, interface, method, args, invocation):
     if method == "CreateSession":
         session = f"{PATH}/session/{unique}/{options['session_handle_token']}"
         registration = conn.register_object(session, INFO["Session"], on_call, None, None)
-        sessions[session] = {"sender": sender, "registration": registration, "options": {}}
+        sessions[session] = {"sender": sender, "registration": registration, "options": {}, "remote": kind == "RemoteDesktop"}
         log("session created, open:", len(sessions))
         GLib.idle_add(respond, sender, request, 0, {"session_handle": GLib.Variant("s", session)})
     elif method == "SelectSources":
@@ -123,7 +144,7 @@ def on_owner_changed(_conn, _sender, _path, _interface, _signal, args):
 
 
 conn = Gio.bus_get_sync(Gio.BusType.SESSION)
-for name in ("ScreenCast", "Inhibit"):
+for name in ("ScreenCast", "RemoteDesktop", "Inhibit"):
     conn.register_object(PATH, INFO[name], on_call, on_property, None)
 conn.signal_subscribe(
     "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, None, Gio.DBusSignalFlags.NONE, on_owner_changed

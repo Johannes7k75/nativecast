@@ -4,7 +4,7 @@ use crate::{
     audio_select::{AudioSelection, Mode},
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
     platform::{self, SourceId, VideoConfig, VideoCtl, VideoSink},
-    proto,
+    proto, remote,
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -109,6 +109,9 @@ pub struct Share {
     closed: AtomicBool,
     stopped: Notify,
     repaint: Box<dyn Fn() + Send + Sync>,
+    pub remote: remote::Host,
+    /// What the viewers see at the moment.
+    target: Mutex<Option<platform::Target>>,
 }
 
 impl Share {
@@ -129,6 +132,8 @@ impl Share {
             closed: AtomicBool::new(false),
             stopped: Notify::new(),
             repaint: Box::new(repaint),
+            remote: remote::Host::new(Box::new(|target| Box::pin(platform::open_device(target)))),
+            target: Default::default(),
         });
         rt.spawn(supervise(share.clone(), cfg.remember));
         share
@@ -173,6 +178,7 @@ impl Share {
 
     fn opened(&self, capture: platform::Capture) -> Arc<platform::Capture> {
         let picking = self.request.lock().unwrap().is_some();
+        *self.target.lock().unwrap() = Some(capture.target());
         let mut s = self.status.lock().unwrap();
         s.ready = true;
         s.sources += 1;
@@ -241,10 +247,21 @@ impl Share {
                 }
             }
         };
+        // One request at a time. Older viewers never open such a stream.
+        let remote_control = async {
+            while let Ok((send, recv)) = conn.accept_bi().await {
+                let share = self.clone();
+                let target = Arc::new(move || *share.target.lock().unwrap());
+                if let Err(e) = self.remote.serve(&viewer.name, send, recv, target, &*self.repaint).await {
+                    eprintln!("Fernsteuerung: {e:#}");
+                }
+            }
+        };
         tokio::select! {
             _ = write_video(&viewer, video_rx) => {}
             _ = write_audio(&conn, audio_rx) => {}
             _ = control_loop => {}
+            _ = remote_control => {}
             _ = conn.closed() => {}
         }
         conn.close(VarInt::from_u32(0), b"");
@@ -798,5 +815,78 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+
+    /// Run by ci/remote-linux.sh, which checks what has arrived.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs an invisible desktop"]
+    fn a_viewer_controls_the_desktop() {
+        use crate::{
+            config::Config,
+            net,
+            remote::{Input, Phase, Policy, Reason},
+            watch::*,
+        };
+        let rt = crate::runtime();
+        let node = |name: &str| {
+            let (secret, token) = net::load_identity(&mut Config::in_memory());
+            rt.block_on(net::Node::start(secret, token, name.into())).unwrap()
+        };
+        let (host, viewer) = (node("host"), node("viewer"));
+        let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
+        let settings = Settings { fps: 30, bitrate: 3_000_000, audio };
+        let cfg = ShareConfig { source: SourceId::TestPattern(360), settings, remember: None };
+        let share = Share::start(rt.handle(), cfg, || {});
+        host.set_share(Some(share.clone()));
+        let watch = Watch::start(rt.handle(), viewer, host.code, || {});
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(25),
+                    "{what}: {:?} {:?}",
+                    watch.status(),
+                    share.remote.error()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!("{what}: {} ms", start.elapsed().as_millis());
+        };
+        wait("picture", &|| watch.frame().is_some());
+        watch.remote.ask();
+        wait("refused", &|| watch.remote.phase() == Phase::Off(Some(Reason::Refused)));
+        share.remote.set_policy(Policy::Accept);
+        watch.remote.ask();
+        wait("control", &|| watch.remote.phase() == Phase::Active);
+        assert_eq!(share.remote.active().as_deref(), Some("viewer"));
+        assert!(watch.stats().delay_ms <= 150);
+
+        let send = |inputs: &[Input]| {
+            for input in inputs {
+                watch.remote.send(*input);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        };
+        let tap = |code| [Input::Key(code, true), Input::Key(code, false)];
+        send(&[Input::Move(16384, 32768), Input::Button(0, true), Input::Button(0, false)]);
+        send(&[Input::Button(4, true), Input::Button(4, false)]);
+        send(&[Input::Wheel(0, -120), Input::Wheel(120, 0), Input::Wheel(0, 40)]);
+        // On a German keyboard: z, question mark and the euro sign.
+        send(&tap(21));
+        for (modifier, code) in [(42, 12), (100, 18)] {
+            send(&[Input::Key(modifier, true)]);
+            send(&tap(code));
+            send(&[Input::Key(modifier, false)]);
+        }
+        // Still held when the host ends it.
+        send(&[Input::Key(29, true), Input::Button(1, true)]);
+        share.remote.end();
+        wait("end", &|| watch.remote.phase() == Phase::Off(Some(Reason::Ended)));
+        assert_eq!(share.remote.active(), None);
+        assert_eq!(watch.status(), WatchStatus::Playing);
+        watch.stop();
+        host.set_share(None);
+        std::thread::sleep(Duration::from_secs(2));
     }
 }

@@ -16,6 +16,7 @@
 - **Ton nach Wahl**: alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen, unter Linux auch einzelne Kanäle virtueller Mischpulte.
 - **Profile**: Bild, Ton, Bildrate und Qualität unter einem eigenen Namen speichern.
 - **Beides gleichzeitig**: selbst streamen und einen oder mehrere Streams anschauen.
+- **Kurz übernehmen**: Zuschauer können um Maus und Tastatur bitten. Kopierter Text wandert dabei automatisch mit.
 
 ## Benutzen
 
@@ -60,6 +61,20 @@ Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel di
 - **Windows**: Das Profil merkt sich Monitor oder Fenster. Ist das Fenster nicht offen, fragt die App nach einem anderen Bild.
 - **Linux**: Beim ersten Start mit einem Profil fragt der Systemdialog nach dem Bild. Erlaubt man dort das Merken, startet das Profil danach ohne Rückfrage. **Neu wählen** öffnet den Dialog beim nächsten Start wieder.
 
+### Fernsteuern
+
+1. Der Zuschauer klickt in der Leiste unter dem Bild auf **Steuern**.
+2. Der Host sieht oben im Fenster, wer fragt, und klickt auf **Erlauben** oder **Ablehnen**.
+3. **Steuerung beenden** oder Strg+Alt+X gibt die Steuerung zurück. Der Host kann sie jederzeit mit **Beenden** wegnehmen.
+
+Es steuert immer nur eine Person. Solange sie steuert, wird kopierter Text in beide Richtungen abgeglichen: hier kopieren, dort einfügen und umgekehrt. Was der Zuschauer zuletzt kopiert hat, geht gleich zu Beginn an den Host. Bilder und Dateien werden nicht übertragen, Texte über 1 MB auch nicht.
+
+**Ohne Rückfrage erlauben** überspringt die Frage. Dann kann jeder, der den Code hat, den PC sofort bedienen. Deshalb ist das ausgeschaltet. Nimmt der Host die Steuerung weg, wird bis zur nächsten Zusage wieder gefragt.
+
+- **Windows**: Programme, die als Administrator laufen, nehmen keine Eingaben an, ebenso die Abfrage der Benutzerkontensteuerung. Ist nur ein Fenster geteilt, gelten Klicks und Tasten nur für dieses Programm. Ein sicherer Schutz ist das nicht, also nur Leuten erlauben, denen man vertraut.
+- **Linux**: Steuern lässt sich nur ein ganzer Monitor, kein einzelnes Fenster. Unter niri, Sway und Hyprland geht es direkt. KDE und GNOME fragen den Host zusätzlich mit einem Systemdialog. Unter GNOME wird die Zwischenablage nicht abgeglichen.
+- Tasten, die das eigene System abfängt, zum Beispiel die Windows-Taste oder Alt+Tab, wirken nur auf dem eigenen PC.
+
 ## Installieren
 
 Fertige Programme gibt es unter [Releases](https://github.com/gingerthighs/nativecast/releases).
@@ -93,7 +108,7 @@ Findet die App keinen Encoder auf der Grafikkarte, rechnet der Prozessor. Das ko
 - Die Verbindung läuft über [iroh](https://iroh.computer) (QUIC). Klappt der direkte Weg nicht, geht der Stream über öffentliche Relays des iroh-Projekts. Die App zeigt dann „über Relay“ an.
 - Relays können nicht mitlesen. Sie sind aber gedrosselt und werden mit vielen anderen geteilt, der Stream kann dort also langsamer sein.
 - Wie bei jeder direkten Verbindung sehen Host und Zuschauer gegenseitig ihre IP-Adresse.
-- **Der Code ist der Schlüssel zu deinem Stream.** Er bleibt immer gleich, und wer ihn hat, kann zuschauen, solange du streamst. Für einen neuen Code nativecast schließen und diese Datei löschen. Das setzt auch Einstellungen und „Zuletzt“ zurück:
+- **Der Code ist der Schlüssel zu deinem Stream.** Er bleibt immer gleich, und wer ihn hat, kann zuschauen und nach der Steuerung fragen, solange du streamst. Für einen neuen Code nativecast schließen und diese Datei löschen. Das setzt auch Einstellungen und „Zuletzt“ zurück:
   - Windows: `%APPDATA%\nativecast\config`
   - Linux: `~/.config/nativecast/config`
 
@@ -119,12 +134,13 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | --- | --- |
 | `src/share.rs` | Host: ein Encoder, Verteilung an alle Zuschauer, Bitrate anpassen |
 | `src/watch.rs` | Zuschauer: empfangen, decodieren, anzeigen, abspielen |
+| `src/remote.rs`, `src/grab.rs` | Fernsteuerung: Regeln und Nachrichten, Eingaben des Zuschauers |
 | `src/audio_select.rs`, `src/audio_mix.rs` | Auswahl der Programme, Mischer für Windows |
 | `src/profile.rs`, `src/config.rs` | Profile und Einstellungen |
 | `src/sync.rs` | Wiedergabeuhr, hält Bild und Ton zusammen |
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
-| `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI |
-| `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire |
+| `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI, SendInput |
+| `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire, virtuelle Eingabegeräte |
 | `src/ui.rs`, `src/render.rs` | Fenster (egui) und Videoausgabe (OpenGL) |
 
 Encoder unter Linux, in dieser Reihenfolge: VA-API (AMD, Intel), NVENC (NVIDIA), x264 und OpenH264 (Prozessor).

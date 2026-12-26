@@ -3,17 +3,19 @@
 use crate::{
     audio_select::{self, AudioSelection, CHAT, Mode},
     config::Config,
+    grab::Grab,
     net::{self, Node},
     platform::{self, Source},
     profile::{self, Profile},
     proto::ShareCode,
+    remote::{Phase, Policy},
     render::VideoRenderer,
     share::{FPS, MBIT, Settings, Share, ShareConfig},
     watch::{Watch, WatchStatus},
 };
 use eframe::{
     egui::{
-        self, Align2, Color32, Key, Rect, RichText, Sense, Vec2, ViewportCommand,
+        self, Align2, Color32, Key, Rect, RichText, Sense, UserAttentionType, Vec2, ViewportCommand,
         containers::menu::{MenuButton, MenuConfig},
     },
     egui_glow,
@@ -29,6 +31,12 @@ const BAD: Color32 = Color32::from_rgb(240, 96, 96);
 const GOOD: Color32 = Color32::from_rgb(90, 200, 130);
 const RECENT: usize = 5;
 const HOME_SIZE: Vec2 = Vec2::new(460.0, 640.0);
+const TITLE: &str = "nativecast";
+const BAR_HEIGHT: f32 = 44.0;
+/// Below this width the numbers would cover the buttons.
+const WIDE_BAR: f32 = 860.0;
+/// A request may appear right under a click that was meant for something else.
+const THINK: Duration = Duration::from_millis(700);
 
 struct Tile {
     watch: Arc<Watch>,
@@ -78,6 +86,14 @@ pub struct App {
     mbit: u32,
     share: Option<Arc<Share>>,
     share_error: Option<String>,
+    /// Viewers get control without being asked about.
+    remote_auto: bool,
+    /// The latest request for control and when it was first shown.
+    request: Option<(u32, Instant)>,
+    title: String,
+    grab: Grab,
+    /// Since when we control another computer.
+    control: Option<Instant>,
     copied: Option<Instant>,
     code_input: String,
     code_error: Option<String>,
@@ -93,7 +109,7 @@ pub struct App {
 pub fn run(autostart: Option<ShareCode>) -> eframe::Result {
     let cfg = Config::load();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("nativecast")
+        .with_title(TITLE)
         .with_app_id("nativecast")
         .with_inner_size(HOME_SIZE)
         .with_min_inner_size([380.0, 320.0])
@@ -155,9 +171,14 @@ impl App {
             seen_sources: 0,
             fps: cfg.get_num("fps").unwrap_or(60).clamp(*FPS.start(), *FPS.end()),
             mbit: cfg.get_num("mbit").unwrap_or(15).clamp(*MBIT.start(), *MBIT.end()),
+            remote_auto: cfg.get("remote_auto") == Some("1"),
             cfg,
             share: None,
             share_error: None,
+            request: None,
+            title: TITLE.into(),
+            grab: Grab::default(),
+            control: None,
             copied: None,
             code_input: String::new(),
             code_error: None,
@@ -189,12 +210,17 @@ impl App {
         self.share_error = None;
         let ctx = ctx.clone();
         let share = Share::start(self.rt.handle(), cfg, move || ctx.request_repaint());
+        share.remote.set_policy(self.policy());
         node.set_share(Some(share.clone()));
         self.share = Some(share);
     }
 
     fn settings(&self) -> Settings {
         Settings { fps: self.fps, bitrate: self.mbit * 1_000_000, audio: self.audio.clone() }
+    }
+
+    fn policy(&self) -> Policy {
+        if self.remote_auto { Policy::Accept } else { Policy::Ask }
     }
 
     fn stop_share(&mut self) {
@@ -642,6 +668,16 @@ impl App {
             }
             ui.end_row();
 
+            ui.label("Steuerung");
+            let auto = ui.checkbox(&mut self.remote_auto, "Ohne Rückfrage erlauben");
+            if auto.on_hover_text("Sonst fragt dich nativecast, wenn ein Zuschauer steuern möchte.").changed() {
+                self.cfg.set("remote_auto", self.remote_auto as u32);
+                if let Some(share) = &self.share {
+                    share.remote.set_policy(self.policy());
+                }
+            }
+            ui.end_row();
+
             // Below the settings, so that nothing moves away under the pointer.
             if self.ask.is_none() && self.profile_changed() {
                 ui.label("");
@@ -657,6 +693,12 @@ impl App {
                 ui.end_row();
             }
         });
+        if self.remote_auto {
+            ui.colored_label(
+                WARN,
+                "Jeder mit deinem Code kann damit sofort deinen PC bedienen: Maus, Tastatur und kopierten Text.",
+            );
+        }
         ui.weak("Upload-Bedarf: Qualität × Zuschauer. Bei Engpässen wird automatisch reduziert.");
         // On Linux our own playback is never part of the stream.
         if cfg!(windows) && self.audio.mode == Mode::System && !self.tiles.is_empty() {
@@ -734,6 +776,9 @@ impl App {
         if let Some(e) = &status.audio_error {
             ui.colored_label(WARN, format!("Ton: {e}"));
         }
+        if let Some(e) = share.remote.error() {
+            ui.colored_label(WARN, format!("Steuerung: {e}"));
+        }
         for v in share.viewers() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&v.name).strong());
@@ -793,9 +838,15 @@ impl App {
     }
 
     fn videos(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let area = ui.max_rect();
+        let mut area = ui.max_rect();
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
-        let shown: Vec<usize> = match self.zoomed {
+        let controlled = self.controlled();
+        // The bar must not cover the picture then, so it gets its own place.
+        let bar = Rect::from_min_max(egui::pos2(area.left(), area.bottom() - BAR_HEIGHT), area.max);
+        if controlled.is_some() && !self.fullscreen {
+            area.max.y -= BAR_HEIGHT;
+        }
+        let shown: Vec<usize> = match controlled.or(self.zoomed) {
             Some(i) if i < self.tiles.len() => vec![i],
             _ => (0..self.tiles.len()).collect(),
         };
@@ -808,10 +859,13 @@ impl App {
             self.last_motion = Instant::now();
         }
         let idle = self.last_motion.elapsed();
-        let controls = idle < Duration::from_millis(2500) || self.menu;
+        let controls = match controlled {
+            Some(_) => !self.fullscreen,
+            None => idle < Duration::from_millis(2500) || self.menu,
+        };
         if controls {
             ui.ctx().request_repaint_after(Duration::from_millis(2600).saturating_sub(idle));
-        } else if self.fullscreen {
+        } else if self.fullscreen && controlled.is_none() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
 
@@ -825,9 +879,24 @@ impl App {
             } else if response.clicked() && self.tiles.len() > 1 {
                 self.zoomed = if self.zoomed.is_some() { None } else { Some(i) };
             }
-            paint_tile(ui, rect, &self.tiles[i]);
-            if controls && self.tile_controls(ui, rect, i) {
+            let picture = paint_tile(ui, rect, &self.tiles[i]);
+            if controlled.is_some() {
+                self.grab.picture = picture;
+            }
+            let bar = if controlled.is_some() { bar } else { rect.with_min_y(rect.bottom() - BAR_HEIGHT) };
+            if controls && self.tile_controls(ui, bar, i) {
                 close = Some(i);
+            }
+            let notice = match self.tiles[i].watch.remote.phase() {
+                Phase::Asking => Some("Warte, bis der Host die Steuerung erlaubt…"),
+                Phase::Off(Some(reason)) if controls => Some(reason.text()),
+                Phase::Active if self.control.is_some_and(|c| c.elapsed() < Duration::from_secs(5)) => {
+                    Some("Du steuerst diesen PC. Strg+Alt+X beendet das.")
+                }
+                _ => None,
+            };
+            if let Some(notice) = notice {
+                paint_notice(ui, rect, notice);
             }
         }
         if let Some(i) = close {
@@ -836,10 +905,9 @@ impl App {
     }
 
     /// Overlay bar of one video. Returns true if it should be closed.
-    fn tile_controls(&mut self, ui: &mut egui::Ui, rect: Rect, index: usize) -> bool {
+    fn tile_controls(&mut self, ui: &mut egui::Ui, bar: Rect, index: usize) -> bool {
         let mut close = false;
         let mut toggle_fullscreen = false;
-        let bar = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 44.0), rect.max);
         ui.painter().rect_filled(bar, 0.0, Color32::from_black_alpha(170));
         let mut bar_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -857,7 +925,7 @@ impl App {
             watch.set_volume(volume / 100.0);
         }
         let s = watch.stats();
-        if s.width > 0 {
+        if s.width > 0 && bar.width() > WIDE_BAR {
             let text = format!("{}×{}  {:.0} fps  {:.1} Mbit/s", s.width, s.height, s.fps, s.mbps);
             bar_ui.label(text).on_hover_text(format!("Puffer {} ms, {} Bilder ausgelassen", s.delay_ms, s.skipped));
             bar_ui.label(path_label(s.relay, s.rtt_ms));
@@ -865,6 +933,29 @@ impl App {
         bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             close = ui.button("Trennen").clicked();
             toggle_fullscreen = ui.button("Vollbild").on_hover_text("F11 oder Doppelklick").clicked();
+            match watch.remote.phase() {
+                Phase::Off(_) => {
+                    let ready = watch.status() == WatchStatus::Playing;
+                    let ask = ui.add_enabled(ready, egui::Button::new("Steuern")).on_hover_text(
+                        "Bittet den Host um Maus und Tastatur. Kopierter Text wird dabei in beide Richtungen abgeglichen.",
+                    );
+                    if ask.clicked() {
+                        self.tiles.iter().for_each(|t| t.watch.remote.stop());
+                        watch.remote.ask();
+                    }
+                }
+                Phase::Asking => {
+                    if ui.button("Anfrage abbrechen").clicked() {
+                        watch.remote.stop();
+                    }
+                }
+                Phase::Active => {
+                    let button = egui::Button::new(RichText::new("Steuerung beenden").color(Color32::WHITE)).fill(ACCENT);
+                    if ui.add(button).on_hover_text("Strg+Alt+X").clicked() {
+                        watch.remote.stop();
+                    }
+                }
+            }
         });
         if toggle_fullscreen {
             self.set_fullscreen(ui.ctx(), !self.fullscreen);
@@ -886,6 +977,60 @@ impl App {
         }
     }
 
+    /// The stream whose computer we control.
+    fn controlled(&self) -> Option<usize> {
+        self.tiles.iter().position(|t| t.watch.remote.phase() == Phase::Active)
+    }
+
+    /// Asks the host about viewers who want control, and shows who has it.
+    fn control_banner(&mut self, ui: &mut egui::Ui) {
+        let share = self.share.clone();
+        let active = share.as_ref().and_then(|s| s.remote.active());
+        let title = active.as_ref().map_or(TITLE.to_owned(), |name| format!("{name} steuert deinen PC – {TITLE}"));
+        // Also visible in the taskbar while the window is behind others.
+        if title != self.title {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        let Some(share) = share else { return };
+        let asking = share.remote.asking();
+        if asking.is_empty() && active.is_none() {
+            return;
+        }
+        if let Some((id, _)) = asking.last()
+            && self.request.is_none_or(|(seen, _)| seen != *id)
+        {
+            self.request = Some((*id, Instant::now()));
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
+            ui.ctx().request_repaint_after(THINK);
+        }
+        let considered = self.request.is_none_or(|(_, since)| since.elapsed() >= THINK);
+        let frame = egui::Frame::new().fill(Color32::from_rgb(70, 50, 10)).inner_margin(10.0);
+        egui::Panel::top("control").frame(frame).show(ui, |ui| {
+            if let Some(name) = active {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{name} steuert deinen PC")).strong());
+                    if ui.add(egui::Button::new(RichText::new("Beenden").color(Color32::WHITE)).fill(BAD)).clicked() {
+                        share.remote.end();
+                    }
+                });
+            }
+            for (id, name) in asking {
+                ui.label(RichText::new(format!("{name} möchte deinen PC steuern")).strong());
+                ui.label("Das gilt für Maus, Tastatur und kopierten Text. Du kannst es jederzeit beenden.");
+                ui.add_enabled_ui(considered, |ui| {
+                    ui.horizontal(|ui| {
+                        for (text, accept) in [("Erlauben", true), ("Ablehnen", false)] {
+                            if ui.button(text).clicked() {
+                                share.remote.answer(id, accept);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
+
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
@@ -893,6 +1038,35 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs before egui sees the input.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let Some(index) = self.controlled() else {
+            if self.control.take().is_some() {
+                self.grab = Grab::default();
+            }
+            return;
+        };
+        if self.control.is_none() {
+            self.control = Some(Instant::now());
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
+        let remote = &self.tiles[index].watch.remote;
+        let focused = ctx.memory(|m| m.focused());
+        let typing = focused.is_some();
+        let mut clicked = false;
+        let stop = self.grab.take(input, typing, &mut |i| {
+            clicked |= matches!(i, crate::remote::Input::Button(_, true));
+            remote.send(i)
+        });
+        // A click on the picture takes the keyboard away from our text fields.
+        if let Some(id) = focused.filter(|_| clicked) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        if stop {
+            remote.stop();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.node().is_some()
@@ -921,6 +1095,7 @@ impl eframe::App for App {
             platform::keep_awake(self.rt.handle(), busy);
         }
 
+        self.control_banner(ui);
         if self.tiles.is_empty() {
             egui::CentralPanel::default().show(ui, |ui| self.home(ui));
             return;
@@ -950,7 +1125,8 @@ impl eframe::App for App {
     }
 }
 
-fn paint_tile(ui: &egui::Ui, rect: Rect, tile: &Tile) {
+/// Returns where the picture is.
+fn paint_tile(ui: &egui::Ui, rect: Rect, tile: &Tile) -> Option<Rect> {
     if let Some(frame) = tile.watch.frame() {
         let picture = Vec2::new(frame.width as f32, frame.height as f32);
         let scale = (rect.width() / picture.x).min(rect.height() / picture.y);
@@ -960,7 +1136,7 @@ fn paint_tile(ui: &egui::Ui, rect: Rect, tile: &Tile) {
             renderer.lock().unwrap().paint(painter.gl(), &frame);
         });
         ui.painter().add(egui::PaintCallback { rect: target, callback: Arc::new(callback) });
-        return;
+        return Some(target);
     }
     let text = match tile.watch.status() {
         WatchStatus::Connecting => "Verbinde…".to_owned(),
@@ -969,6 +1145,15 @@ fn paint_tile(ui: &egui::Ui, rect: Rect, tile: &Tile) {
         WatchStatus::Failed(reason) => reason,
     };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(18.0), Color32::GRAY);
+    None
+}
+
+fn paint_notice(ui: &egui::Ui, rect: Rect, text: &str) {
+    let font = egui::FontId::proportional(16.0);
+    let galley = ui.painter().layout(text.to_owned(), font, Color32::WHITE, rect.width() - 40.0);
+    let place = Align2::CENTER_TOP.anchor_size(rect.center_top() + Vec2::new(0.0, 16.0), galley.size());
+    ui.painter().rect_filled(place.expand(8.0), 6.0, Color32::from_black_alpha(190));
+    ui.painter().galley(place.min, galley, Color32::WHITE);
 }
 
 fn card(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
@@ -1034,9 +1219,10 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.05;
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, SIZE));
-            let input = RawInput { screen_rect, time: Some(self.time), events, ..Default::default() };
+            let mut input = RawInput { screen_rect, time: Some(self.time), events, ..Default::default() };
             let mut frame = eframe::Frame::_new_kittest();
             let app = &mut self.app;
+            eframe::App::raw_input_hook(app, &self.ctx, &mut input);
             let mut output = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
             output.textures_delta.clear();
             self.texts.clear();
@@ -1113,6 +1299,110 @@ mod tests {
             modifiers: Default::default(),
         }]);
         assert!(!h.app.fullscreen);
+    }
+
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn controlling_sends_clicks_and_keys_to_the_other_computer() {
+        let mut h = Harness::new(2);
+        for tile in &h.app.tiles {
+            let data = vec![0; 200 * 100 * 3 / 2];
+            tile.watch.pretend(crate::media::Frame {
+                width: 200,
+                height: 100,
+                stride: 200,
+                pts_us: 0,
+                uv_offset: 200 * 100,
+                data,
+                pool: None,
+            });
+            tile.watch.remote.pretend(Phase::Off(None));
+        }
+        let watch = h.app.tiles[1].watch.clone();
+        h.frame(vec![Event::PointerMoved(pos2(750.0, 200.0))]);
+        h.click_text("Steuern");
+        assert_eq!(watch.remote.phase(), Phase::Asking);
+        assert!(h.shows("Warte, bis der Host die Steuerung erlaubt…"));
+        assert_eq!(h.app.tiles[0].watch.remote.phase(), Phase::Off(None));
+
+        watch.remote.pretend(Phase::Active);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        // Only this picture is left, above the bar: 1000 by 500 of 556.
+        assert!(h.shows("Steuerung beenden") && !h.shows("Steuern"));
+        assert_eq!(h.app.grab.picture.map(|p| p.height().round()), Some(500.0));
+        h.click(pos2(500.0, 278.0));
+        h.click(pos2(500.0, 278.0));
+        use crate::remote::Input;
+        let click = [Input::Move(32768, 32768), Input::Button(0, true), Input::Button(0, false)];
+        assert_eq!(watch.remote.take_queue(), [click, click].concat());
+        h.frame(vec![key(Key::F11, true), key(Key::F11, false), key(Key::Tab, true), key(Key::Tab, false)]);
+        let keys = [(87, true), (87, false), (15, true), (15, false)].map(|(c, d)| Input::Key(c, d));
+        assert_eq!(watch.remote.take_queue(), keys);
+        assert!(!h.app.fullscreen && h.app.zoomed.is_none());
+
+        // Our own controls still work.
+        assert!(!watch.remote.is_stopping());
+        h.click_text("Steuerung beenden");
+        assert!(watch.remote.is_stopping() && watch.remote.take_queue().is_empty());
+        h.frame(vec![key(Key::ControlLeft, true), key(Key::AltLeft, true), key(Key::X, true)]);
+        assert!(watch.remote.is_stopping());
+
+        watch.remote.pretend(Phase::Off(Some(crate::remote::Reason::Ended)));
+        h.frame(vec![Event::PointerMoved(pos2(750.0, 200.0))]);
+        assert!(h.shows("Steuerung beendet"));
+        assert_eq!(h.app.control, None);
+    }
+
+    #[test]
+    fn the_host_is_asked_before_someone_gets_control() {
+        let mut h = Harness::new(0);
+        #[cfg(windows)]
+        let source = platform::SourceId::Monitor(0);
+        #[cfg(target_os = "linux")]
+        let source = platform::SourceId::TestPattern(720);
+        let cfg = ShareConfig { source, settings: h.app.settings(), remember: None };
+        let share = Share::start(h.app.rt.handle(), cfg, || {});
+        while !share.status().ready {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.app.share = Some(share.clone());
+        // Nobody is asked and nobody gets in as long as it is not allowed.
+        share.remote.pretend_request("Eve");
+        assert!(share.remote.asking().is_empty());
+
+        share.remote.set_policy(h.app.policy());
+        share.remote.pretend_request("Anna");
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.shows("Anna möchte deinen PC steuern"));
+        // A click that was on its way when the question appeared does not count.
+        h.click_text("Erlauben");
+        assert_eq!(share.remote.active(), None);
+        h.app.request.as_mut().unwrap().1 -= THINK;
+        h.frame(vec![]);
+        h.click_text("Ablehnen");
+        assert!(share.remote.active().is_none() && share.remote.asking().is_empty());
+
+        share.remote.pretend_request("Ben");
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.app.request.as_mut().unwrap().1 -= THINK;
+        h.frame(vec![]);
+        h.click_text("Erlauben");
+        assert_eq!(share.remote.active().as_deref(), Some("Ben"));
+        assert!(h.shows("Ben steuert deinen PC") && h.app.title.starts_with("Ben steuert"));
+        h.click_text("Beenden");
+
+        // The setting is off at first and says what it means.
+        assert_eq!(h.app.policy(), Policy::Ask);
+        h.click_text("Ohne Rückfrage erlauben");
+        assert!(h.app.policy() == Policy::Accept && h.app.cfg.get("remote_auto") == Some("1"));
+        assert!(h.texts.iter().any(|(t, _)| t.starts_with("Jeder mit deinem Code")));
+        h.app.stop_share();
     }
 
     #[test]

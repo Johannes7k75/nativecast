@@ -20,6 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --release -- -D warnings
       - run: cargo test --release
+      # Takes over mouse, keyboard and clipboard.
+      - run: cargo test --release reach_windows -- --ignored --nocapture
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
@@ -39,7 +41,7 @@ jobs:
           gst-plugin-pipewire gst-plugin-va
           libxkbcommon libxkbcommon-x11 wayland mesa xorg-server-xvfb xorg-xauth imagemagick
           libxcursor libxi libxrandr
-          sway wtype wl-clipboard grim
+          sway wtype wl-clipboard grim wev
           python-gobject
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -56,6 +58,9 @@ jobs:
       - name: Copy and paste on Wayland
         run: bash ci/clipboard-linux.sh
         timeout-minutes: 3
+      - name: Control another desktop
+        run: bash ci/remote-linux.sh
+        timeout-minutes: 5
       - uses: actions/upload-artifact@v4
         if: always()
         with:
