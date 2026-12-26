@@ -5,7 +5,7 @@ mod capture;
 mod decode;
 mod encode;
 
-pub use audio::{list_audio_apps, run_audio};
+pub use audio::{list_audio_sources, run_audio};
 pub use capture::{Capture, list_sources, open_source, run_video};
 pub use decode::Decoder;
 

@@ -1,7 +1,7 @@
 //! The window: share controls, viewer list and video tiles.
 
 use crate::{
-    audio_select::{AudioSelection, CHAT},
+    audio_select::{self, AudioSelection, CHAT, Mode},
     config::Config,
     net::{self, Node},
     platform::{self, Source},
@@ -55,10 +55,8 @@ pub struct App {
     name: String,
     sources: Vec<Source>,
     source: usize,
-    audio_apps: Vec<String>,
+    audio_sources: Vec<String>,
     audio: AudioSelection,
-    /// Shows the lists of applications even if they match a preset.
-    audio_custom: bool,
     audio_input: String,
     profiles: Vec<Profile>,
     profile: Option<usize>,
@@ -116,7 +114,7 @@ impl App {
         platform::set_parent_window(app.rt.handle(), cc);
         app.sources = platform::list_sources();
         app.select_profile(app.cfg.get("last_profile").and_then(|name| profile::find(&app.profiles, name)));
-        app.audio_apps = platform::list_audio_apps();
+        app.audio_sources = platform::list_audio_sources();
         let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
         app.rt.spawn(async move {
             let result = Node::start(secret, token, name).await.map_err(|e| format!("{e:#}"));
@@ -135,9 +133,8 @@ impl App {
             name: cfg.get("name").map(str::to_owned).unwrap_or_else(crate::default_name),
             sources: Vec::new(),
             source: 0,
-            audio_apps: Vec::new(),
+            audio_sources: Vec::new(),
             audio: AudioSelection::default(),
-            audio_custom: false,
             audio_input: String::new(),
             profiles,
             profile: None,
@@ -264,7 +261,6 @@ impl App {
         let used = index.map(|i| self.profiles[i].clone());
         self.cfg.set("last_profile", used.as_ref().map_or("", |p| &p.name));
         let Some(p) = used else { return };
-        self.audio_custom = false;
         (self.audio, self.fps, self.mbit) = (p.audio, p.fps, p.mbit);
         if cfg!(windows) && !p.source.is_empty() {
             // Without a match nothing is selected, rather than something wrong.
@@ -441,92 +437,93 @@ impl App {
         }
     }
 
-    fn audio_rows(&mut self, ui: &mut egui::Ui, width: f32) {
-        let current = (0..PRESETS.len()).find(|&i| !self.audio_custom && preset(i) == self.audio);
-        ui.label("Ton");
-        let combo =
-            egui::ComboBox::from_id_salt("audio").width(width).selected_text(current.map_or(CUSTOM, |i| PRESETS[i]));
-        combo.show_ui(ui, |ui| {
-            for (i, name) in PRESETS.into_iter().enumerate() {
-                if ui.selectable_label(current == Some(i), name).clicked() {
-                    self.audio = preset(i);
-                    self.audio_custom = false;
-                }
-            }
-            if ui.selectable_label(current.is_none(), CUSTOM).clicked() {
-                self.audio_custom = true;
-                self.audio.enabled = true;
-            }
+    fn audio_row(&mut self, ui: &mut egui::Ui, width: f32) {
+        let stay_open = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let text = egui::Button::new(self.audio.summary()).truncate().right_text(" ").min_size(Vec2::new(width, 0.0));
+        let button = ui.scope(|ui| {
+            ui.set_max_width(width);
+            MenuButton::from_button(text).config(stay_open).ui(ui, |ui| self.audio_menu(ui, width)).0
         });
-        ui.end_row();
-        if current.is_some() {
-            return;
+        // The same arrow as in the profile list, which no font contains.
+        let center = button.inner.rect.right_center() - Vec2::new(16.0, 0.0);
+        let arrow = [Vec2::new(-5.0, -3.0), Vec2::new(5.0, -3.0), Vec2::new(0.0, 3.0)].map(|v| center + v);
+        let color = ui.visuals().text_color();
+        ui.painter().add(egui::Shape::convex_polygon(arrow.to_vec(), color, egui::Stroke::NONE));
+        if button.inner.clicked() {
+            self.audio_sources = platform::list_audio_sources();
         }
-
-        ui.label("Übertragen");
-        ui.horizontal_wrapped(|ui| {
-            if self.audio.include.is_empty() {
-                ui.weak("alle Programme");
-            }
-            if let Some(name) = chips(ui, &self.audio.include) {
-                self.audio.include.retain(|n| *n != name);
-                self.audio_custom = true;
-            }
-            if let Some(name) =
-                self.app_menu(ui, if self.audio.include.is_empty() { "Nur bestimmte…" } else { "Weitere…" })
-            {
-                self.audio.add_include(&name);
-                self.audio_custom = true;
-            }
-        });
-        ui.end_row();
-
-        ui.label("Auslassen");
-        ui.horizontal_wrapped(|ui| {
-            if let Some(name) = chips(ui, &self.audio.exclude) {
-                self.audio.exclude.retain(|n| *n != name);
-                self.audio_custom = true;
-            }
-            if let Some(name) = self.app_menu(ui, "Hinzufügen…") {
-                self.audio.add_exclude(&name);
-                self.audio_custom = true;
-            }
-        });
-        ui.end_row();
     }
 
-    /// Menu with the applications that play sound, and a field for others.
-    fn app_menu(&mut self, ui: &mut egui::Ui, title: &str) -> Option<String> {
-        let mut chosen = None;
-        let stay_open = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        let (response, _) = MenuButton::new(title).config(stay_open).ui(ui, |ui| {
-            let listed = |n: &String| self.audio.include.contains(n) || self.audio.exclude.contains(n);
-            let chat = CHAT.to_owned();
-            let chat = Some(&chat).filter(|c| !self.audio_apps.contains(c));
-            for name in self.audio_apps.iter().chain(chat).filter(|n| !listed(n)) {
-                if ui.button(shorten(name, 40)).clicked() {
-                    chosen = Some(name.clone());
-                }
-            }
-            ui.separator();
-            let edit = egui::TextEdit::singleline(&mut self.audio_input)
-                .hint_text("Anderes Programm, dann Enter")
-                .char_limit(80)
-                .desired_width(220.0);
-            if ui.add(edit).lost_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter))
-                && !self.audio_input.trim().is_empty()
+    /// What is transmitted, and one list of sources that fits to it.
+    fn audio_menu(&mut self, ui: &mut egui::Ui, width: f32) {
+        ui.set_width(width);
+        ui.horizontal(|ui| {
+            for (mode, name) in [(Mode::System, "Ganzes System"), (Mode::Only, "Nur Auswahl"), (Mode::Off, "Kein Ton")]
             {
-                chosen = Some(std::mem::take(&mut self.audio_input));
-            }
-            if chosen.is_some() {
-                ui.close();
+                ui.selectable_value(&mut self.audio.mode, mode, name);
             }
         });
-        if response.clicked() {
-            self.audio_apps = platform::list_audio_apps();
+        let hint = match self.audio.mode {
+            Mode::System => "Alles wird übertragen, außer was hier angehakt ist:",
+            Mode::Only => "Nur was hier angehakt ist, wird übertragen:",
+            Mode::Off => return,
+        };
+        ui.separator();
+        ui.weak(hint);
+
+        // Chosen entries stay visible when they are not running.
+        let mut entries = self.audio_sources.clone();
+        let missing = self.audio.list().iter().filter(|e| !audio_select::contains(&self.audio_sources, e));
+        entries.extend(missing.cloned());
+        if !audio_select::contains(&entries, CHAT) {
+            entries.push(CHAT.into());
         }
-        chosen
+        let (mut devices, mut apps): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| audio_select::is_device(e));
+        for list in [&mut devices, &mut apps] {
+            list.sort_by_key(|e| e.to_lowercase());
+        }
+
+        egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (title, list) in [("Programme", apps), ("Kanäle und Ausgabegeräte", devices)] {
+                if list.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(title).strong());
+                for entry in list {
+                    let mut on = audio_select::contains(self.audio.list(), &entry);
+                    let mut text = RichText::new(shorten(audio_select::label(&entry), 40));
+                    let running = audio_select::contains(&self.audio_sources, &entry);
+                    if !running {
+                        text = text.weak();
+                    }
+                    let mut response = ui.checkbox(&mut on, text);
+                    if !running {
+                        response = response.on_hover_text("Spielt gerade keinen Ton");
+                    }
+                    if response.changed() {
+                        self.audio.set(&entry, on);
+                    }
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.audio_input)
+                .hint_text("Anderes Programm")
+                .char_limit(80)
+                .desired_width(ui.available_width() - 180.0);
+            let entered = ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Dazu").clicked() || entered {
+                self.audio.set(&std::mem::take(&mut self.audio_input), true);
+            }
+            if ui.button("Neu laden").clicked() {
+                self.audio_sources = platform::list_audio_sources();
+            }
+        });
+        if self.audio.mode == Mode::Only && self.audio.include.iter().any(|e| audio_select::is_device(e)) {
+            ui.colored_label(WARN, "Kanäle und Geräte enthalten alles, was dort läuft, eventuell auch Discord.");
+        }
     }
 
     fn share_setup(&mut self, ui: &mut egui::Ui) {
@@ -545,7 +542,9 @@ impl App {
             self.source_row(ui, width);
             ui.end_row();
 
-            self.audio_rows(ui, width);
+            ui.label("Ton");
+            self.audio_row(ui, width);
+            ui.end_row();
 
             ui.label("Bilder/s");
             ui.horizontal(|ui| {
@@ -570,7 +569,7 @@ impl App {
         });
         ui.weak("Upload-Bedarf: Qualität × Zuschauer. Bei Engpässen wird automatisch reduziert.");
         // On Linux our own playback is never part of the stream.
-        if cfg!(windows) && self.audio.enabled && self.audio.include.is_empty() && !self.tiles.is_empty() {
+        if cfg!(windows) && self.audio.mode == Mode::System && !self.tiles.is_empty() {
             ui.colored_label(
                 WARN,
                 "Du schaust gerade selbst zu: Wähle beim Ton nur bestimmte Programme, sonst hören andere ein Echo.",
@@ -882,28 +881,6 @@ fn path_label(relay: bool, rtt_ms: u32) -> RichText {
     }
 }
 
-const PRESETS: [&str; 3] = ["Alles außer Discord", "Alles", "Kein Ton"];
-const CUSTOM: &str = "Eigene Auswahl";
-
-fn preset(index: usize) -> AudioSelection {
-    match index {
-        0 => AudioSelection::default(),
-        1 => AudioSelection::everything(),
-        _ => AudioSelection::off(),
-    }
-}
-
-/// Names with a button to remove them. Returns the clicked one.
-fn chips(ui: &mut egui::Ui, names: &[String]) -> Option<String> {
-    let mut removed = None;
-    for name in names {
-        if ui.button(format!("{} ×", shorten(name, 30))).on_hover_text("Entfernen").clicked() {
-            removed = Some(name.clone());
-        }
-    }
-    removed
-}
-
 fn shorten(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_owned() } else { s.chars().take(max - 1).chain(['…']).collect() }
 }
@@ -1075,26 +1052,30 @@ mod tests {
     }
 
     #[test]
-    fn several_applications_can_be_included_and_left_out() {
+    fn sound_menu_has_one_list_for_each_mode() {
         let mut h = Harness::new(0);
-        h.click_text("Alles außer Discord");
-        h.click_text(CUSTOM);
-        assert!(h.shows("Discord ×"));
-        for (button, name) in [("Nur bestimmte…", "firefox"), ("Weitere…", "mpv")] {
-            h.click_text(button);
-            h.click_text("Anderes Programm, dann Enter");
-            h.enter(name);
-        }
-        h.click_text("Hinzufügen…");
-        h.click_text("Anderes Programm, dann Enter");
+        h.app.audio_sources = ["firefox", "mpv", "device:OpenXLR Music"].map(String::from).into();
+        h.frame(vec![]);
+        h.click_text("Ganzes System ohne Discord");
+        // Opening the menu asks the real system.
+        h.app.audio_sources = ["firefox", "mpv", "device:OpenXLR Music"].map(String::from).into();
+        h.frame(vec![]);
+        assert!(h.shows("Programme") && h.shows("Kanäle und Ausgabegeräte"));
+        h.click_text("mpv");
+        assert_eq!(h.app.audio.exclude, ["Discord", "mpv"]);
+
+        h.click_text("Nur Auswahl");
+        h.click_text("firefox");
+        h.click_text("OpenXLR Music");
+        h.click_text("Anderes Programm");
         h.enter("ytm-rs");
-        assert_eq!(h.app.audio.include, ["firefox", "mpv"]);
-        assert_eq!(h.app.audio.exclude, ["Discord", "ytm-rs"]);
-        h.click_text("Discord ×");
-        assert_eq!(h.app.audio.exclude, ["ytm-rs"]);
-        h.click_text(CUSTOM);
+        assert_eq!(h.app.audio.include, ["firefox", "device:OpenXLR Music", "ytm-rs"]);
+        assert!(h.shows("ytm-rs"), "stays visible although it is not running");
+        h.click_text("firefox");
+        assert_eq!(h.app.audio.include, ["device:OpenXLR Music", "ytm-rs"]);
+        assert_eq!(h.app.audio.exclude, ["Discord", "mpv"], "the other list is kept");
+
         h.click_text("Kein Ton");
-        assert_eq!(h.app.audio, AudioSelection::off());
-        assert!(!h.shows("Auslassen"));
+        assert!(!h.app.audio.wants(&["ytm-rs"], false) && !h.shows("Programme"));
     }
 }

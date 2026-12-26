@@ -3,7 +3,7 @@
 //!
 //! The decisions are kept free of Windows calls so that they can be tested anywhere.
 
-use crate::audio_select::{AudioSelection, is_chat};
+use crate::audio_select::{AudioSelection, Mode, covers, is_chat};
 use std::collections::{HashMap, VecDeque};
 
 pub struct Process {
@@ -40,10 +40,10 @@ pub fn tree_root(map: &Processes, mut pid: u32) -> u32 {
 
 /// Decides what to record. `sessions` are the processes that own an audio session.
 pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: u32) -> Plan {
-    let excluded = AudioSelection { enabled: true, include: selection.exclude.clone(), exclude: Vec::new() };
-    let is_excluded = |p: &Process| !selection.exclude.is_empty() && excluded.wants(&p.name, is_chat(&p.name));
+    let is_excluded =
+        |p: &Process| selection.mode == Mode::System && covers(&selection.exclude, &[&p.name], is_chat(&p.name));
 
-    if selection.include.is_empty() {
+    if selection.mode == Mode::System {
         let mut roots: Vec<_> =
             map.iter().filter(|(_, p)| is_excluded(p)).map(|(&pid, _)| tree_root(map, pid)).collect();
         roots.sort_unstable();
@@ -61,7 +61,7 @@ pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: 
     for (&pid, _) in map.iter().filter(|(_, p)| is_excluded(p)) {
         tainted.extend(ancestors(map, pid));
     }
-    let wanted = |pid: &u32| map.get(pid).is_some_and(|p| selection.wants(&p.name, is_chat(&p.name)));
+    let wanted = |pid: &u32| map.get(pid).is_some_and(|p| selection.wants(&[&p.name], is_chat(&p.name)));
     let mut pids: Vec<u32> = sessions.iter().copied().filter(|p| wanted(p) && !tainted.contains(p)).collect();
     pids.sort_unstable();
     pids.dedup();
@@ -156,34 +156,34 @@ mod tests {
         list.into_iter().map(|(pid, parent, name)| (pid, Process { parent, name: name.into() })).collect()
     }
 
-    fn check(include: &[&str], exclude: &[&str]) -> Plan {
-        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
-        let s = AudioSelection { enabled: true, include: list(include), exclude: list(exclude) };
+    fn check(mode: Mode, entries: &[&str]) -> Plan {
+        let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
+        let s = AudioSelection { mode, include: list.clone(), exclude: list };
         plan(&s, &processes(), &[1, 11, 21, 30, 40, 41, OWN], OWN)
     }
 
     #[test]
     fn one_exclusion_needs_only_one_recording() {
-        assert_eq!(check(&[], &["Discord"]), Plan::Except(10));
-        assert_eq!(check(&[], &["not running"]), Plan::Except(OWN));
-        assert_eq!(check(&[], &[]), Plan::Except(OWN));
+        assert_eq!(check(Mode::System, &["Discord"]), Plan::Except(10));
+        assert_eq!(check(Mode::System, &["not running"]), Plan::Except(OWN));
+        assert_eq!(check(Mode::System, &[]), Plan::Except(OWN));
     }
 
     #[test]
     fn several_apps_are_recorded_one_by_one() {
-        assert_eq!(check(&["Firefox", "ytm-rs"], &["Discord"]), Plan::Only(vec![21, 30]));
+        assert_eq!(check(Mode::Only, &["Firefox", "ytm-rs"]), Plan::Only(vec![21, 30]));
         // Explorer started everything, so recording it would bring back Discord.
-        assert_eq!(check(&[], &["Discord", "ytm-rs"]), Plan::Only(vec![21, 40]));
-        assert_eq!(check(&["steam", "game"], &[]), Plan::Only(vec![40]));
-        assert_eq!(check(&["steam", "firefox"], &["game"]), Plan::Only(vec![21]));
-        assert_eq!(check(&["not running"], &[]), Plan::Only(vec![]));
+        assert_eq!(check(Mode::System, &["Discord", "ytm-rs"]), Plan::Only(vec![21, 40]));
+        assert_eq!(check(Mode::Only, &["steam", "game"]), Plan::Only(vec![40]));
+        assert_eq!(check(Mode::System, &["Discord", "game"]), Plan::Only(vec![21, 30]));
+        assert_eq!(check(Mode::Only, &["not running"]), Plan::Only(vec![]));
     }
 
     #[test]
     fn circular_parents_do_not_hang() {
         let map: Processes =
             [(1, 2), (2, 1)].into_iter().map(|(pid, parent)| (pid, Process { parent, name: "a".into() })).collect();
-        let s = AudioSelection { include: vec!["a".into()], ..AudioSelection::everything() };
+        let s = AudioSelection { mode: Mode::Only, include: vec!["a".into()], exclude: vec![] };
         plan(&s, &map, &[1, 2], OWN);
         tree_root(&map, 1);
     }

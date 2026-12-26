@@ -1,7 +1,7 @@
 //! Named sets of share settings that the user creates.
 
 use crate::{
-    audio_select::AudioSelection,
+    audio_select::{AudioSelection, Mode},
     config::Config,
     share::{FPS, MBIT},
 };
@@ -30,7 +30,11 @@ pub fn load(cfg: &Config) -> Vec<Profile> {
             name: get("name")?.to_owned(),
             source: get("source").unwrap_or_default().to_owned(),
             audio: AudioSelection {
-                enabled: get("audio") != Some("off"),
+                mode: match get("audio") {
+                    Some("off") => Mode::Off,
+                    Some("only") => Mode::Only,
+                    _ => Mode::System,
+                },
                 include: list(get("include").unwrap_or_default()),
                 exclude: list(get("exclude").unwrap_or_default()),
             },
@@ -47,7 +51,14 @@ pub fn save(cfg: &mut Config, profiles: &[Profile]) {
         [
             ("name", p.name.clone()),
             ("source", p.source.clone()),
-            ("audio", if p.audio.enabled { "on".into() } else { "off".into() }),
+            (
+                "audio",
+                match p.audio.mode {
+                    Mode::System => "system".into(),
+                    Mode::Only => "only".into(),
+                    Mode::Off => "off".into(),
+                },
+            ),
             ("include", list(&p.audio.include)),
             ("exclude", list(&p.audio.exclude)),
             ("fps", p.fps.to_string()),
@@ -98,7 +109,7 @@ mod tests {
         assert!(load(&cfg).is_empty());
         let mut custom = profile("Mit = Zeichen");
         custom.audio.include = vec!["firefox".into(), "Mein Spiel, Teil 2".into()];
-        custom.audio.enabled = false;
+        custom.audio.mode = Mode::Only;
         custom.fps = 144;
         let mut all = vec![profile("Eins"), custom];
         save(&mut cfg, &all);

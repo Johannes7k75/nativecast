@@ -1,7 +1,7 @@
 //! Host side: one encoder, fanned out to all connected viewers.
 
 use crate::{
-    audio_select::AudioSelection,
+    audio_select::{AudioSelection, Mode},
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
     platform::{self, SourceId, VideoConfig, VideoCtl, VideoSink},
     proto,
@@ -359,7 +359,7 @@ fn start_engine(share: &Arc<Share>, capture: &Arc<platform::Capture>, bitrate: u
             .spawn(move || platform::run_video(&capture, &VideoConfig { fps: share.cfg.fps }, &ctl, share.clone()))
             .expect("spawn encoder thread")
     };
-    if share.cfg.audio.enabled {
+    if share.cfg.audio.mode != Mode::Off {
         let (share, ctl) = (Arc::downgrade(share), ctl.clone());
         std::thread::Builder::new()
             .name("audio-capture".into())

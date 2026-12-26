@@ -54,7 +54,7 @@ run() {
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 14 --snapshot "$out/music.ppm" > "$out/watch-music.txt" 2>&1
   kill $tone_pid
   # Like OpenXLR: a virtual channel that passes its sound on to the speakers.
-  pw-loopback -n channel -i '{ node.name=channel media.class=Audio/Sink }' -o '{ node.name=channel-output }' &
+  pw-loopback -n channel -i '{ node.name=channel node.description=channel media.class=Audio/Sink }' -o '{ node.name=channel-output }' &
   channel_pid=$!
   sleep 1
   tone Discord channel
@@ -68,21 +68,31 @@ run() {
   kill $tone_pid $host_pid
 
   # Two applications are wanted, a third one is not, neither directly nor through the channel.
-  host lists --audio-include Firefox,mpv --audio-exclude ytm-rs
+  host lists --audio-include Firefox,mpv
   tone mpv channel
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 12 > "$out/watch-included.txt" 2>&1
   kill $tone_pid
   tone ytm-rs channel
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 8 > "$out/watch-excluded.txt" 2>&1
   kill $tone_pid
-  kill $host_pid $channel_pid
+  kill $host_pid
+
+  # The channel itself, together with an application that plays there.
+  host channel --audio-include device:channel,mpv
+  tone mpv channel
+  NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 14 > "$out/watch-channel.txt" 2>&1
+  kill $host_pid
+  # Everything but what plays into the channel.
+  host rest --audio-exclude device:channel
+  NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 14 > "$out/watch-rest.txt" 2>&1
+  kill $tone_pid $host_pid $channel_pid
 }
 export -f run tone host fail peaks
 export bin out
 dbus-run-session -- bash -c run || exit 1
 
 magick "$out/music.ppm" "$out/picture.png" && rm "$out/music.ppm"
-cat "$out/share.txt" "$out/watch-music.txt" "$out/watch-discord.txt" "$out/watch-excluded.txt" "$out/watch-included.txt" "$out/window.txt"
+cat "$out/share.txt" "$out/watch-music.txt" "$out/watch-discord.txt" "$out/watch-excluded.txt" "$out/watch-included.txt" "$out/watch-channel.txt" "$out/watch-rest.txt" "$out/window.txt"
 
 fps=$(grep -o '[0-9.]* fps' "$out/watch-music.txt" | tail -n 1 | cut -d. -f1)
 [ "${fps:-0}" -ge 50 ] || fail "nur ${fps:-0} fps"
@@ -90,7 +100,7 @@ fps=$(grep -o '[0-9.]* fps' "$out/watch-music.txt" | tail -n 1 | cut -d. -f1)
 loudest() { peaks "$1" | sort -g | tail -n 1; }
 between() { awk -v v="$(loudest "$1")" "BEGIN { exit !(v != \"\" && v >= $2 && v <= $3) }"; }
 # Silence only counts if sound was transmitted at all.
-for f in discord excluded; do
+for f in discord excluded rest; do
   [ "$(grep -o 'Tonpakete [0-9]*' "$out/watch-$f.txt" | tail -n 1 | cut -d' ' -f2)" -ge 100 ] || fail "kein Ton bei $f"
 done
 between watch-music.txt 0.2 1 || fail "Musik fehlt im Stream"
@@ -98,4 +108,6 @@ between watch-discord.txt 0 0.01 || fail "Discord ist im Stream zu hören"
 between watch-excluded.txt 0 0.01 || fail "Ein ausgelassenes Programm ist im Stream zu hören"
 # The same tone as the music, so it would be twice as loud if the channel was recorded, too.
 between watch-included.txt 0.2 0.7 || fail "Ein gewähltes Programm fehlt oder ist doppelt zu hören"
+between watch-channel.txt 0.2 0.7 || fail "Ein gewählter Kanal fehlt oder ist doppelt zu hören"
+between watch-rest.txt 0 0.01 || fail "Ein ausgelassener Kanal ist im Stream zu hören"
 echo "OK: ${fps} fps, Musik übertragen, Discord und gewählte Programme ausgelassen"

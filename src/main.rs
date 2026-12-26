@@ -17,7 +17,7 @@ mod ui;
 mod watch;
 
 use anyhow::{Context, Result, bail};
-use audio_select::AudioSelection;
+use audio_select::{AudioSelection, Mode};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
@@ -25,14 +25,14 @@ nativecast – Desktop-Streaming in nativer Auflösung
 
   nativecast                       Fenster öffnen
   nativecast CODE                  Fenster öffnen und gleich zuschauen
-  nativecast sources               Bildquellen anzeigen
+  nativecast sources               Bild- und Tonquellen anzeigen
   nativecast share [Optionen]      ohne Fenster streamen
       --profile P   Einstellungen eines gespeicherten Profils verwenden
       --source N    Quelle aus der Liste (Standard: 0)
       --fps N       Bilder pro Sekunde, 5 bis 240 (Standard: 60)
       --mbit N      Bitrate (Standard: 15)
-      --audio-include A,B  nur diese Programme übertragen
-      --audio-exclude A,B  diese Programme auslassen (Standard: Discord)
+      --audio-include A,B  nur diese Tonquellen übertragen, siehe „sources“
+      --audio-exclude A,B  diese Tonquellen auslassen (Standard: Discord)
       --no-audio    ohne Ton
   nativecast watch CODE [Optionen] ohne Fenster empfangen, zeigt Messwerte
       --mute        ohne Ton
@@ -97,7 +97,7 @@ fn main() -> Result<()> {
             for (i, s) in platform::list_sources().iter().enumerate() {
                 println!("{i}: {}", s.label);
             }
-            for a in platform::list_audio_apps() {
+            for a in platform::list_audio_sources() {
                 println!("Ton: {a}");
             }
             Ok(())
@@ -149,13 +149,15 @@ fn cli_share(mut args: Args) -> Result<()> {
     let mut audio = saved.as_ref().map_or_else(AudioSelection::default, |p| p.audio.clone());
     let names = |list: String| list.split(',').map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect();
     if let Some(list) = args.value("--audio-include")? {
-        audio = AudioSelection { include: names(list), ..AudioSelection::everything() };
+        (audio.mode, audio.include) = (Mode::Only, names(list));
     }
     if let Some(list) = args.value("--audio-exclude")? {
         audio.exclude = names(list);
+        let excluded = audio.exclude.clone();
+        audio.include.retain(|e| !audio_select::contains(&excluded, e));
     }
     if args.flag("--no-audio") {
-        audio = AudioSelection::off();
+        audio.mode = Mode::Off;
     }
     let cfg = share::ShareConfig {
         source: source.id,

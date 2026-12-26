@@ -13,7 +13,7 @@
 
 - **Direkt von PC zu PC**: Ende-zu-Ende verschlüsselt, ohne Account, Port-Forwarding oder eigenen Server.
 - **Sparsam**: Aufnahme und H.264-Encoding laufen auf der Grafikkarte, und nur solange jemand zuschaut. Beim Testen brauchte der Host für 1080p60 rund 12 % eines CPU-Kerns und 85 MB RAM (Windows, AMD-Grafikkarte).
-- **Ton nach Wahl**: alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen.
+- **Ton nach Wahl**: alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen, unter Linux auch einzelne Kanäle virtueller Mischpulte.
 - **Profile**: Bild, Ton, Bildrate und Qualität unter einem eigenen Namen speichern.
 - **Beides gleichzeitig**: selbst streamen und einen oder mehrere Streams anschauen.
 
@@ -39,12 +39,15 @@ Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung kna
 
 ### Ton auswählen
 
-Fertige Einstellungen sind „Alles außer Discord“, „Alles“ und „Kein Ton“. Mit **Eigene Auswahl** erscheinen zwei Listen:
+Ein Klick auf die Zeile **Ton** öffnet das Menü mit drei Möglichkeiten:
 
-- **Übertragen**: nur diese Programme. Ist die Liste leer, sind es alle.
-- **Auslassen**: diese Programme nie. Das gilt auch dann, wenn sie in der anderen Liste stehen.
+- **Ganzes System**: alles außer dem, was angehakt ist. Voreingestellt ist Discord.
+- **Nur Auswahl**: nur, was angehakt ist.
+- **Kein Ton**
 
-Die Menüs zeigen Programme, die gerade Ton abspielen. Andere lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
+Die Liste zeigt Programme, die gerade Ton abspielen. Spiele unter Wine und Proton stehen dort mit ihrem eigenen Namen. Andere Programme lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
+
+Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel die Kanäle von OpenXLR. Ein gewählter Kanal enthält alles, was dort läuft. Beim ganzen System lässt ein angehakter Kanal die Programme aus, die direkt in ihn spielen.
 
 ### Profile
 

@@ -7,7 +7,7 @@
 use super::init_thread;
 use crate::{
     audio_mix::{Mixer, Plan, Process, Processes, plan},
-    audio_select::{self, AudioSelection, is_chat},
+    audio_select::{self, AudioSelection, Mode, is_chat},
     clock::now_us,
 };
 use anyhow::{Context, Result, anyhow};
@@ -83,7 +83,7 @@ fn sessions() -> Result<Vec<u32>> {
 }
 
 /// Applications that currently own an audio session.
-pub fn list_audio_apps() -> Vec<String> {
+pub fn list_audio_sources() -> Vec<String> {
     let pids = init_thread().and_then(|_| sessions()).unwrap_or_else(|e| {
         eprintln!("Audio-Apps: {e:#}");
         Vec::new()
@@ -146,6 +146,10 @@ const IMPOSSIBLE_PEAK: f32 = 3.0;
 /// Largest amplification, reached when Windows is turned down to -60 dB.
 const MAX_GAIN: f32 = 1000.0;
 
+/// Learned by one recording and used by all, so that several applications keep
+/// their loudness relative to each other.
+static FULL_VOLUME: AtomicBool = AtomicBool::new(false);
+
 /// Takes the Windows master volume back out of the captured sound. Otherwise
 /// viewers would hear less whenever the host turns down their own speakers.
 /// Not documented, and possibly up to the driver, so `Gain` checks the result.
@@ -167,13 +171,18 @@ impl MasterVolume {
             let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
             let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-            Some(volume)
+            // A volume control in the hardware comes after the point of recording.
+            let hardware = volume.QueryHardwareSupport().unwrap_or(0) & ENDPOINT_HARDWARE_SUPPORT_VOLUME != 0;
+            (!hardware).then_some(volume)
         })();
     }
 
     fn undo<'a>(&'a mut self, samples: &[f32]) -> &'a [f32] {
         let level = self.endpoint.as_ref().and_then(|e| unsafe { e.GetMasterVolumeLevel() }.ok());
-        self.gain.apply(level.map_or(1.0, |db| 10f32.powf(-db / 20.0).clamp(0.0, MAX_GAIN)), samples)
+        self.gain.unneeded |= FULL_VOLUME.load(Relaxed);
+        self.gain.apply(level.map_or(1.0, |db| 10f32.powf(-db / 20.0).clamp(0.0, MAX_GAIN)), samples);
+        FULL_VOLUME.fetch_or(self.gain.unneeded, Relaxed);
+        &self.gain.out
     }
 }
 
@@ -209,10 +218,11 @@ impl Gain {
 
 /// Captures 48 kHz stereo until stopped. Blocks the calling thread.
 pub fn run_audio(selection: &AudioSelection, stop: &AtomicBool, sink: &mut dyn FnMut(&[f32], u64)) -> Result<()> {
-    if !selection.enabled {
+    if selection.mode == Mode::Off {
         return Ok(());
     }
     init_thread()?;
+    FULL_VOLUME.store(false, Relaxed);
     let current = || plan(selection, &processes(), &sessions().unwrap_or_default(), std::process::id());
     while !stop.load(Relaxed) {
         match current() {
@@ -459,25 +469,25 @@ mod tests {
         let tones = [("tone-a", 1000), ("tone-b", 1700), ("tone-c", 2300)];
         tones.iter().for_each(|(name, hz)| play(name, *hz));
         std::thread::sleep(Duration::from_millis(4000));
-        let apps = list_audio_apps();
+        let apps = list_audio_sources();
         assert!(["tone-a", "tone-b", "tone-c"].iter().all(|t| apps.iter().any(|a| a == t)), "{apps:?}");
 
-        let cases: [(&[&str], &[&str], [bool; 3]); 6] = [
-            (&[], &[], [true, true, true]),
-            (&["tone-a"], &[], [true, false, false]),
-            (&["tone-a", "tone-b"], &[], [true, true, false]),
-            (&[], &["tone-c"], [true, true, false]),
-            (&[], &["tone-b", "tone-c"], [true, false, false]),
-            (&["tone-a", "tone-b"], &["tone-b"], [true, false, false]),
+        use Mode::{Only, System};
+        let cases: [(Mode, &[&str], [bool; 3]); 6] = [
+            (System, &[], [true, true, true]),
+            (Only, &["tone-a"], [true, false, false]),
+            (Only, &["tone-a", "tone-b"], [true, true, false]),
+            (System, &["tone-c"], [true, true, false]),
+            (System, &["tone-b", "tone-c"], [true, false, false]),
+            (Only, &["tone-c", "not running"], [false, false, true]),
         ];
-        for (include, exclude, expected) in cases {
-            let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
-            let selection = AudioSelection { enabled: true, include: list(include), exclude: list(exclude) };
+        for (mode, entries, expected) in cases {
+            let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
+            let selection = AudioSelection { mode, include: list.clone(), exclude: list };
             let sound = record(|stop, sink| run_audio(&selection, stop, sink));
             let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / LEVEL);
-            println!("nur {include:?}, ohne {exclude:?}: {levels:.3?}");
+            println!("{mode:?} {entries:?}: {levels:.3?}");
             for (level, expected) in levels.into_iter().zip(expected) {
-                // The master volume must not change the stream either.
                 assert!(if expected { (0.7..1.4).contains(&level) } else { level < 0.05 });
             }
         }

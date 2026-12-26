@@ -5,7 +5,7 @@
 //! of the applications stay untouched.
 
 use crate::{
-    audio_select::{self, AudioSelection, is_chat},
+    audio_select::{self, AudioSelection, Mode, contains, device_entry, is_chat, is_device, same},
     clock::now_us,
 };
 use anyhow::{Context, Result, anyhow};
@@ -77,7 +77,9 @@ struct Playback {
 
 /// An application as far as it is known.
 struct App {
+    /// For the user: what the application calls itself, if that means anything.
     name: String,
+    binary: String,
     chat: bool,
     own: bool,
 }
@@ -96,6 +98,10 @@ struct Graph {
     /// Keeps the node proxies alive that deliver application details.
     bound: HashMap<u32, (Node, NodeListener)>,
     bound_clients: HashMap<u32, (Client, ClientListener)>,
+    /// Channels of virtual mixers and output devices, by their description.
+    devices: HashMap<u32, String>,
+    /// All links in the system, from node to node.
+    routes: HashMap<u32, (u32, u32)>,
     links: HashMap<(u32, u32), Link>,
     mixer: Option<u32>,
     capture: Option<u32>,
@@ -114,26 +120,84 @@ impl Playback {
     /// The name stays empty until the client has told it.
     fn app(&self, clients: &HashMap<u32, Identity>) -> App {
         let own = &self.identity;
-        let client = self.client.and_then(|id| clients.get(&id)).cloned();
+        let client = self.client.and_then(|id| clients.get(&id));
         let waiting = own.binary.is_empty() && self.client.is_some() && client.is_none();
-        let mut client = client.unwrap_or_default();
+        let mut client = client.cloned().unwrap_or_default();
         if client.binary.starts_with("pipewire") || client.binary == "wireplumber" {
             client = Identity::default();
         }
-        let names = [&own.binary, &client.binary, &own.app, &client.app, &own.node];
-        let name = names.into_iter().find(|s| !s.is_empty() && !waiting).cloned().unwrap_or_default();
-        let all = names.map(String::as_str).join("\n");
-        let pid = std::process::id();
-        App { name, chat: is_chat(&all), own: own.pid == pid || client.pid == pid || all.contains("nativecast") }
+        let first = |names: [&String; 2]| names.into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
+        let binary = first([&own.binary, &client.binary]);
+        let pid = if own.pid != 0 { own.pid } else { client.pid };
+        let all = [&own.binary, &client.binary, &own.app, &client.app, &own.node].map(String::as_str).join("\n");
+        let me = std::process::id();
+        App {
+            name: if waiting {
+                String::new()
+            } else {
+                friendly_name(&first([&own.app, &client.app]), &binary, &own.node, pid)
+            },
+            chat: is_chat(&all),
+            own: own.pid == me || client.pid == me || all.contains("nativecast"),
+            binary,
+        }
     }
+}
+
+/// Games under Wine and Proton all run in the same executable, but tell their
+/// name. For others the executable says more than a name like "Chromium".
+fn friendly_name(app: &str, binary: &str, node: &str, pid: u32) -> String {
+    let wine = binary.starts_with("wine");
+    let meaningless = app.is_empty()
+        || app.starts_with("PipeWire ALSA [")
+        || (app == "Chromium" && !binary.contains("chrom"))
+        || (wine && app.starts_with("wine"));
+    if !meaningless {
+        return app.to_owned();
+    }
+    let game = wine.then(|| windows_program(pid)).flatten();
+    let alsa = app.strip_prefix("PipeWire ALSA [").and_then(|a| a.strip_suffix(']')).unwrap_or(app);
+    let names = [game.as_deref().unwrap_or_default(), binary, alsa, node];
+    names.into_iter().find(|n| !n.is_empty()).unwrap_or_default().to_owned()
+}
+
+/// Name of the Windows program that a Wine process runs.
+fn windows_program(pid: u32) -> Option<String> {
+    program_in(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+}
+
+fn program_in(cmdline: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(cmdline);
+    let path = text.split('\0').find(|a| a.to_lowercase().ends_with(".exe"))?;
+    let file = path.rsplit(['\\', '/']).next()?;
+    Some(file[..file.len() - 4].to_owned()).filter(|n| !n.is_empty())
 }
 
 impl Graph {
     fn wanted(&self, node: u32, selection: &AudioSelection) -> bool {
-        self.playback.get(&node).is_some_and(|p| {
-            let app = p.app(&self.clients);
-            !p.relay && !app.own && selection.wants(&app.name, app.chat)
-        })
+        if let Some(name) = self.devices.get(&node) {
+            return selection.mode == Mode::Only && contains(&selection.include, &device_entry(name));
+        }
+        let Some(p) = self.playback.get(&node) else { return false };
+        let app = p.app(&self.clients);
+        if p.relay || app.own || !selection.wants(&[&app.name, &app.binary], app.chat) {
+            return false;
+        }
+        let listed: Vec<_> = selection.list().iter().filter(|e| is_device(e)).collect();
+        if listed.is_empty() {
+            return true;
+        }
+        // Either the application plays into a channel that is left out, or into
+        // one that is recorded itself and would make it twice as loud.
+        let mut outputs =
+            self.routes.values().filter(|(from, _)| *from == node).filter_map(|(_, to)| self.devices.get(to));
+        let mut known = false;
+        let clash = outputs.any(|name| {
+            known = true;
+            listed.iter().any(|e| same(e, &device_entry(name)))
+        });
+        // Before its first link nobody knows where the application plays.
+        !clash && known
     }
 }
 
@@ -169,6 +233,17 @@ impl Session {
                     }
                     ObjectType::Node if props.get("node.name") == Some(&capture) => {
                         graph.borrow_mut().capture = Some(global.id);
+                    }
+                    ObjectType::Node if props.get("media.class") == Some("Audio/Sink") => {
+                        let name = ["node.description", "node.nick", "node.name"].iter().find_map(|k| props.get(k));
+                        graph.borrow_mut().devices.insert(global.id, name.unwrap_or_default().to_owned());
+                    }
+                    ObjectType::Link => {
+                        let node = |key| props.get(key).and_then(|v| v.parse().ok());
+                        let (Some(from), Some(to)) = (node("link.output.node"), node("link.input.node")) else {
+                            return;
+                        };
+                        graph.borrow_mut().routes.insert(global.id, (from, to));
                     }
                     ObjectType::Node if props.get("media.class") == Some("Stream/Output/Audio") => {
                         // The registry only knows part of the properties.
@@ -225,6 +300,8 @@ impl Session {
                 let mut g = graph.borrow_mut();
                 g.playback.remove(&id);
                 g.clients.remove(&id);
+                g.devices.remove(&id);
+                g.routes.remove(&id);
                 g.ports.remove(&id);
                 g.links.retain(|(output, input), _| *output != id && *input != id);
                 let gone = (g.bound.remove(&id), g.bound_clients.remove(&id));
@@ -246,7 +323,8 @@ fn relink(core: &CoreRc, graph: &RefCell<Graph>, selection: &AudioSelection) {
         let mut links = std::mem::take(&mut g.links);
         links.retain(|(output, _), _| {
             let node = g.ports.get(output).map(|port| port.node);
-            node.is_none_or(|n| !g.playback.contains_key(&n) || g.wanted(n, selection))
+            let source = |n| g.playback.contains_key(&n) || g.devices.contains_key(&n);
+            node.is_none_or(|n| !source(n) || g.wanted(n, selection))
         });
         g.links = links;
     }
@@ -292,8 +370,8 @@ fn relink(core: &CoreRc, graph: &RefCell<Graph>, selection: &AudioSelection) {
     }
 }
 
-/// Applications that currently play sound.
-pub fn list_audio_apps() -> Vec<String> {
+/// Applications that currently play sound, then channels and devices.
+pub fn list_audio_sources() -> Vec<String> {
     let result = (|| {
         let session = Session::connect()?;
         let _listener = session.watch(String::new(), String::new(), || {});
@@ -318,7 +396,9 @@ pub fn list_audio_apps() -> Vec<String> {
         session.main_loop.run();
         let graph = session.graph.borrow();
         let apps = graph.playback.values().filter(|p| !p.relay).map(|p| p.app(&graph.clients));
-        anyhow::Ok(audio_select::menu(apps.filter(|a| !a.own).map(|a| (a.name, a.chat))))
+        let mut list = audio_select::menu(apps.filter(|a| !a.own).map(|a| (a.name, a.chat)));
+        list.extend(audio_select::menu(graph.devices.values().map(|name| (device_entry(name), false))));
+        anyhow::Ok(list)
     })();
     result.unwrap_or_else(|e| {
         eprintln!("Audio-Apps: {e:#}");
@@ -328,7 +408,7 @@ pub fn list_audio_apps() -> Vec<String> {
 
 /// Captures 48 kHz stereo until stopped. Blocks the calling thread.
 pub fn run_audio(selection: &AudioSelection, stop: &AtomicBool, sink: &mut dyn FnMut(&[f32], u64)) -> Result<()> {
-    if !selection.enabled {
+    if selection.mode == Mode::Off {
         return Ok(());
     }
     let (data_tx, data_rx) = mpsc::channel();
@@ -445,15 +525,45 @@ mod tests {
         Playback::new(all.dict())
     }
 
-    #[test]
-    fn channels_of_a_virtual_mixer_are_no_applications() {
-        let channel =
-            [("node.name", "output.OpenXLR_ch_voicechat_OpenXLR_mix_monitor"), ("node.link-group", "combine-sink-1")];
+    fn only(entries: &[&str]) -> AudioSelection {
+        AudioSelection { mode: Mode::Only, include: entries.iter().map(|e| e.to_string()).collect(), exclude: vec![] }
+    }
+
+    fn without(entries: &[&str]) -> AudioSelection {
+        AudioSelection { mode: Mode::System, include: vec![], exclude: entries.iter().map(|e| e.to_string()).collect() }
+    }
+
+    /// Firefox (1) plays into a mixer channel (10), which passes it on (2) to the speakers (11).
+    fn mixer() -> Graph {
         let mut g = Graph::default();
-        g.playback.insert(1, stream(&channel));
-        g.playback.insert(2, stream(&[("application.process.binary", "firefox")]));
-        assert!(!g.wanted(1, &AudioSelection::everything()));
-        assert!(g.wanted(2, &AudioSelection::default()));
+        g.playback.insert(1, stream(&[("application.process.binary", "firefox")]));
+        g.playback.insert(2, stream(&[("node.name", "output.Music_Speakers"), ("node.link-group", "combine-sink-1")]));
+        g.devices.insert(10, "Music".into());
+        g.devices.insert(11, "Speakers".into());
+        g.routes.insert(50, (1, 10));
+        g.routes.insert(51, (2, 11));
+        g
+    }
+
+    #[test]
+    fn channels_are_recorded_only_if_chosen() {
+        let g = mixer();
+        let heard = |s: &AudioSelection| [1, 2, 10, 11].into_iter().filter(|&n| g.wanted(n, s)).collect::<Vec<_>>();
+        assert_eq!(heard(&without(&[])), [1]);
+        assert_eq!(heard(&only(&["device:Music"])), [10]);
+        assert_eq!(heard(&only(&["firefox"])), [1]);
+        // Firefox is part of the channel already.
+        assert_eq!(heard(&only(&["firefox", "device:Music"])), [10]);
+        assert_eq!(heard(&only(&["firefox", "device:Speakers"])), [1, 11]);
+    }
+
+    #[test]
+    fn leaving_out_a_channel_leaves_out_what_plays_there() {
+        let mut g = mixer();
+        assert!(!g.wanted(1, &without(&["device:Music"])));
+        assert!(g.wanted(1, &without(&["device:Speakers"])));
+        g.routes.clear();
+        assert!(!g.wanted(1, &without(&["device:Music"])), "may turn out to play there");
     }
 
     #[test]
@@ -465,8 +575,19 @@ mod tests {
         assert!(!g.wanted(1, &AudioSelection::default()));
         g.clients.insert(7, Identity { binary: "ytm-rs".into(), ..Default::default() });
         assert_eq!(g.playback[&1].app(&g.clients).name, "ytm-rs");
-        assert!(g.wanted(1, &AudioSelection::default()));
-        let without = AudioSelection { exclude: vec!["ytm-rs".into()], ..AudioSelection::everything() };
-        assert!(!g.wanted(1, &without));
+        assert!(g.wanted(1, &AudioSelection::default()) && !g.wanted(1, &without(&["ytm-rs"])));
+    }
+
+    #[test]
+    fn games_are_not_called_wine() {
+        assert_eq!(friendly_name("DataCenter Tycoon", "wine64-preloader", "", 0), "DataCenter Tycoon");
+        assert_eq!(friendly_name("Chromium", "spotify", "", 0), "spotify");
+        assert_eq!(friendly_name("Chromium", "chromium", "", 0), "Chromium");
+        assert_eq!(program_in(b"Z:\\Games\\My Game.exe\0-windowed\0").unwrap(), "My Game");
+        // The executable keeps working as a name.
+        let game = stream(&[("application.name", "My Game"), ("application.process.binary", "wine64-preloader")]);
+        let mut g = Graph::default();
+        g.playback.insert(1, game);
+        assert!(g.wanted(1, &only(&["my game"])) && g.wanted(1, &only(&["wine64-preloader"])));
     }
 }
