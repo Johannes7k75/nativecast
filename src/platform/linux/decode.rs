@@ -11,16 +11,24 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
+/// Vulkan comes after the CPU decoder: AMD drivers hand out its pictures in
+/// memory that is slow to read, which limits 1080p to less than 40 fps.
 const CANDIDATES: [(&str, &str); 5] = [
     ("vah264dec", ""),
     ("nvh264dec", ""),
-    ("vulkanh264dec", "vulkandownload !"),
     ("avdec_h264", "videoconvert n-threads=2 !"),
+    ("vulkanh264dec", "vulkandownload !"),
     ("openh264dec", "videoconvert n-threads=2 !"),
 ];
 
 /// Skips decoders that turned out not to work on this machine.
 static FIRST: AtomicUsize = AtomicUsize::new(0);
+
+/// Packets a decoder may be behind, about one second.
+const MAX_BACKLOG: u64 = 60;
+
+/// How often the current decoder was too slow. Once may have been a hiccup.
+static STALLS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Decoder {
     pipeline: gst::Pipeline,
@@ -90,6 +98,13 @@ impl Decoder {
             self.give_up();
             bail!(e);
         }
+        if self.input.current_level_buffers() > MAX_BACKLOG {
+            // Starting over at a keyframe drops the backlog, which would only grow.
+            if STALLS.fetch_add(1, Relaxed) > 0 {
+                self.skip();
+            }
+            bail!("zu langsam");
+        }
         let mut buffer = gst::Buffer::from_slice(packet.data.clone());
         let pts = gst::ClockTime::from_useconds(packet.pts_us);
         buffer.get_mut().unwrap().set_pts(pts);
@@ -99,8 +114,16 @@ impl Decoder {
 
     /// A decoder that never produced a picture is not tried again.
     fn give_up(&self) {
-        if !self.delivered.load(Relaxed) && self.index + 1 < CANDIDATES.len() {
+        if !self.delivered.load(Relaxed) {
+            self.skip();
+        }
+    }
+
+    /// Moves on to the next decoder, if there is another one.
+    fn skip(&self) {
+        if CANDIDATES[self.index + 1..].iter().any(|(d, _)| has_elements(&[d])) {
             FIRST.store(self.index + 1, Relaxed);
+            STALLS.store(0, Relaxed);
         }
     }
 }
