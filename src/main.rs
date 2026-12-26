@@ -82,6 +82,26 @@ impl Args {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    // NVIDIA's libraries may wait forever in their exit handlers if a stream
+    // has just ended, so those are skipped once everything is saved.
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        unsafe extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        if let Err(e) = &result {
+            eprintln!("Error: {e:?}");
+        }
+        let _ = std::io::stdout().flush();
+        unsafe { _exit(result.is_err() as i32) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    result
+}
+
+fn run() -> Result<()> {
     let mut args = Args(std::env::args().skip(1).collect());
     let code = args.0.first().and_then(|a| a.parse::<proto::ShareCode>().ok());
     if args.0.is_empty() || code.is_some() {
@@ -141,7 +161,7 @@ fn cli_share(mut args: Args) -> Result<()> {
     let source = sources.get(index).context("Quelle nicht gefunden")?.clone();
     #[cfg(target_os = "linux")]
     let source = if args.flag("--test-pattern") {
-        platform::Source { id: platform::SourceId::TestPattern, label: "Testbild".into(), key: String::new() }
+        platform::Source { id: platform::SourceId::TestPattern(720), label: "Testbild".into(), key: String::new() }
     } else {
         source
     };
@@ -161,9 +181,11 @@ fn cli_share(mut args: Args) -> Result<()> {
     }
     let cfg = share::ShareConfig {
         source: source.id,
-        fps: args.number("--fps", fps)?.clamp(*share::FPS.start(), *share::FPS.end()),
-        bitrate: args.number("--mbit", mbit)?.clamp(1, 200) * 1_000_000,
-        audio,
+        settings: share::Settings {
+            fps: args.number("--fps", fps)?.clamp(*share::FPS.start(), *share::FPS.end()),
+            bitrate: args.number("--mbit", mbit)?.clamp(1, 200) * 1_000_000,
+            audio,
+        },
         remember: saved.map(|p| p.source),
     };
     let seconds = args.number("--seconds", u32::MAX)?;

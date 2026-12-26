@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc};
@@ -26,12 +27,18 @@ const MIN_BITRATE: u32 = 1_500_000;
 pub const FPS: RangeInclusive<u32> = 5..=240;
 pub const MBIT: RangeInclusive<u32> = 3..=60;
 
-#[derive(Clone, Debug)]
-pub struct ShareConfig {
-    pub source: SourceId,
+/// What can be changed at any time.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Settings {
     pub fps: u32,
     pub bitrate: u32,
     pub audio: AudioSelection,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShareConfig {
+    pub source: SourceId,
+    pub settings: Settings,
     /// Linux: ask the portal to remember the source. Holds the token of the
     /// last time, or nothing to let the user choose.
     pub remember: Option<String>,
@@ -41,6 +48,12 @@ pub struct ShareConfig {
 pub struct ShareStatus {
     /// The source has been chosen.
     pub ready: bool,
+    /// How many sources have been opened. Grows when another one was chosen.
+    pub sources: u32,
+    /// Another source is being chosen.
+    pub picking: bool,
+    /// Why the last change of the source failed.
+    pub source_error: Option<String>,
     /// Shares the same source again without asking, see [`ShareConfig::remember`].
     pub restore_token: Option<String>,
     /// Resolution and encoder name while encoding.
@@ -68,8 +81,26 @@ struct Viewer {
     abort_epoch: Notify,
 }
 
+impl Viewer {
+    fn queued(&self) -> usize {
+        self.video.max_capacity() - self.video.capacity()
+    }
+}
+
+/// Half a second of video; beyond that a viewer skips to a keyframe.
+fn queue_limit(fps: u32) -> usize {
+    (fps as usize / 2).max(10)
+}
+
+enum Request {
+    Open(SourceId, Option<String>),
+    Cancel,
+}
+
 pub struct Share {
-    pub cfg: ShareConfig,
+    settings: Mutex<Settings>,
+    source: Mutex<SourceId>,
+    request: Mutex<Option<Request>>,
     status: Mutex<ShareStatus>,
     viewers: Mutex<Vec<Arc<Viewer>>>,
     ctl: Mutex<Arc<VideoCtl>>,
@@ -87,7 +118,9 @@ impl Share {
         repaint: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         let share = Arc::new(Self {
-            cfg,
+            settings: Mutex::new(cfg.settings),
+            source: Mutex::new(cfg.source),
+            request: Default::default(),
             status: Default::default(),
             viewers: Default::default(),
             ctl: Default::default(),
@@ -97,7 +130,7 @@ impl Share {
             stopped: Notify::new(),
             repaint: Box::new(repaint),
         });
-        rt.spawn(supervise(share.clone()));
+        rt.spawn(supervise(share.clone(), cfg.remember));
         share
     }
 
@@ -108,6 +141,56 @@ impl Share {
         for v in self.viewers.lock().unwrap().drain(..) {
             v.conn.close(CLOSE_ENDED, b"ended");
         }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+
+    /// Used after a moment, while viewers stay connected.
+    pub fn set_settings(&self, settings: Settings) {
+        *self.settings.lock().unwrap() = settings;
+    }
+
+    /// The source that was asked for last.
+    pub fn source(&self) -> SourceId {
+        *self.source.lock().unwrap()
+    }
+
+    /// Opens another source. The current one goes on until that has worked.
+    pub fn change_source(&self, id: SourceId, remember: Option<String>) {
+        *self.source.lock().unwrap() = id;
+        *self.request.lock().unwrap() = Some(Request::Open(id, remember));
+        let mut s = self.status.lock().unwrap();
+        s.picking = true;
+        s.source_error = None;
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn cancel_change(&self) {
+        *self.request.lock().unwrap() = Some(Request::Cancel);
+    }
+
+    fn opened(&self, capture: platform::Capture) -> Arc<platform::Capture> {
+        let picking = self.request.lock().unwrap().is_some();
+        let mut s = self.status.lock().unwrap();
+        s.ready = true;
+        s.sources += 1;
+        s.picking = picking;
+        s.error = None;
+        s.restore_token = capture.restore_token().map(str::to_owned);
+        drop(s);
+        (self.repaint)();
+        Arc::new(capture)
+    }
+
+    fn not_opened(&self, error: String) {
+        let picking = self.request.lock().unwrap().is_some();
+        let mut s = self.status.lock().unwrap();
+        s.picking = picking;
+        s.source_error = Some(error);
+        drop(s);
+        (self.repaint)();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -131,8 +214,8 @@ impl Share {
 
     /// Serves one authenticated viewer until it disconnects.
     pub async fn serve(self: Arc<Self>, conn: Connection, name: String, mut control: RecvStream) {
-        // Half a second of video; beyond that the viewer skips to a keyframe.
-        let (video_tx, video_rx) = mpsc::channel((self.cfg.fps as usize / 2).max(10));
+        // Room for the highest frame rate, `queue_limit` stops earlier.
+        let (video_tx, video_rx) = mpsc::channel(queue_limit(*FPS.end()));
         let (audio_tx, audio_rx) = mpsc::channel(100);
         let viewer = Arc::new(Viewer {
             name,
@@ -195,12 +278,13 @@ impl VideoSink for Share {
         // Decoders can only join at keyframes that carry their parameter sets.
         let joinable = packet.key && annexb_has_nal(&packet.data[..packet.data.len().min(256)], NAL_SPS);
         let mut need_key = false;
+        let limit = queue_limit(self.settings.lock().unwrap().fps);
         for v in self.viewers.lock().unwrap().iter() {
             let new_epoch = v.skipping.load(Relaxed);
             if new_epoch && !joinable {
                 continue;
             }
-            if v.video.try_send((packet.clone(), new_epoch)).is_ok() {
+            if v.queued() < limit && v.video.try_send((packet.clone(), new_epoch)).is_ok() {
                 v.skipping.store(false, Relaxed);
             } else {
                 if !new_epoch {
@@ -255,25 +339,92 @@ async fn write_audio(conn: &Connection, mut rx: mpsc::Receiver<AudioPacket>) -> 
     Ok(())
 }
 
+/// How long settings have to stay the same before they are used, so that
+/// dragging a slider or ticking several boxes counts as one change.
+const SETTLE: Duration = Duration::from_millis(300);
+
 struct Engine {
     ctl: Arc<VideoCtl>,
-    video: std::thread::JoinHandle<Result<()>>,
+    video: JoinHandle<Result<()>>,
+    audio: Option<AudioTask>,
 }
 
-/// Runs the encoder only while someone is watching and adapts its bitrate.
-async fn supervise(share: Arc<Share>) {
+struct AudioTask {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Engine {
+    fn start(share: &Arc<Share>, capture: &Arc<platform::Capture>, settings: &Settings, bitrate: u32) -> Self {
+        let (ctl, video) = start_video(share, capture, settings.fps, bitrate);
+        Self { ctl, video, audio: AudioTask::start(share, &settings.audio) }
+    }
+
+    /// Viewers stay connected and go on with the first picture of the new encoder.
+    async fn restart_video(&mut self, share: &Arc<Share>, capture: &Arc<platform::Capture>, fps: u32, bitrate: u32) {
+        self.ctl.stop.store(true, Relaxed);
+        wait_for(&self.video).await;
+        (self.ctl, self.video) = start_video(share, capture, fps, bitrate);
+    }
+
+    async fn restart_audio(&mut self, share: &Arc<Share>, selection: &AudioSelection) {
+        if let Some(a) = self.audio.take() {
+            a.stop.store(true, Relaxed);
+            wait_for(&a.thread).await;
+        }
+        share.status.lock().unwrap().audio_error = None;
+        self.audio = AudioTask::start(share, selection);
+    }
+
+    fn stop(&self) {
+        self.ctl.stop.store(true, Relaxed);
+        if let Some(a) = &self.audio {
+            a.stop.store(true, Relaxed);
+        }
+    }
+}
+
+async fn wait_for<T>(thread: &JoinHandle<T>) {
+    while !thread.is_finished() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+impl AudioTask {
+    fn start(share: &Arc<Share>, selection: &AudioSelection) -> Option<Self> {
+        if selection.mode == Mode::Off {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (share, selection, stop2) = (Arc::downgrade(share), selection.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("audio-capture".into())
+            .spawn(move || run_audio(share, &selection, &stop2))
+            .expect("spawn audio thread");
+        Some(Self { stop, thread })
+    }
+}
+
+/// A new source on its way. Dropping it closes the picker.
+struct Opening(tokio::task::JoinHandle<Result<platform::Capture>>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs the encoder only while someone is watching, adapts its bitrate and
+/// follows changed settings.
+async fn supervise(share: Arc<Share>, remember: Option<String>) {
+    let source = share.source();
     let opened = tokio::select! {
-        opened = platform::open_source(share.cfg.source, share.cfg.remember.as_deref()) => opened,
+        opened = platform::open_source(source, remember.as_deref()) => opened,
         // Dropping the request closes the picker.
         _ = share.stopped.notified() => return,
     };
-    let capture = match opened {
-        Ok(c) => {
-            let mut s = share.status.lock().unwrap();
-            s.ready = true;
-            s.restore_token = c.restore_token().map(str::to_owned);
-            Arc::new(c)
-        }
+    let mut capture = match opened {
+        Ok(c) => share.opened(c),
         Err(e) => {
             share.status.lock().unwrap().error = Some(format!("{e:#}"));
             share.stop();
@@ -281,12 +432,15 @@ async fn supervise(share: Arc<Share>) {
             return;
         }
     };
-    (share.repaint)();
     let mut engine: Option<Engine> = None;
     let mut last_viewer = Instant::now();
     let mut last_rate = Instant::now();
     let mut retry_at = Instant::now();
-    let mut rate = RateControl::new(share.cfg.bitrate);
+    let mut opening: Option<Opening> = None;
+    let mut active = share.settings();
+    let mut wanted = active.clone();
+    let mut wanted_since = Instant::now();
+    let mut rate = RateControl::new(active.bitrate);
 
     while !share.is_closed() {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -295,9 +449,53 @@ async fn supervise(share: Arc<Share>) {
             last_viewer = Instant::now();
         }
 
+        let request = share.request.lock().unwrap().take();
+        match request {
+            Some(Request::Open(id, remember)) => {
+                let open = async move { platform::open_source(id, remember.as_deref()).await };
+                opening = Some(Opening(tokio::spawn(open)));
+            }
+            Some(Request::Cancel) => {
+                opening = None;
+                share.status.lock().unwrap().picking = false;
+                (share.repaint)();
+            }
+            None => {}
+        }
+        let mut new_video = false;
+        if opening.as_ref().is_some_and(|o| o.0.is_finished())
+            && let Some(mut o) = opening.take()
+        {
+            match (&mut o.0).await {
+                Ok(Ok(c)) => {
+                    capture = share.opened(c);
+                    retry_at = Instant::now();
+                    new_video = true;
+                }
+                // The previous picture goes on.
+                Ok(Err(e)) => share.not_opened(format!("{e:#}")),
+                Err(e) => share.not_opened(e.to_string()),
+            }
+        }
+
+        let now = share.settings();
+        if now != wanted {
+            wanted = now;
+            wanted_since = Instant::now();
+        }
+        let mut new_audio = false;
+        if wanted != active && wanted_since.elapsed() >= SETTLE {
+            if wanted.bitrate != active.bitrate {
+                rate = RateControl::new(wanted.bitrate);
+            }
+            new_video |= wanted.fps != active.fps;
+            new_audio = wanted.audio != active.audio;
+            active = wanted.clone();
+        }
+
         if engine.as_ref().is_some_and(|e| e.video.is_finished()) {
             let e = engine.take().unwrap();
-            e.ctl.stop.store(true, Relaxed);
+            e.stop();
             let message = match e.video.join() {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(format!("{e:#}")),
@@ -307,20 +505,29 @@ async fn supervise(share: Arc<Share>) {
             s.format = None;
             s.error = message;
             drop(s);
-            retry_at = Instant::now() + Duration::from_secs(2);
+            // A new source or frame rate may work right away.
+            retry_at = Instant::now() + if new_video { Duration::ZERO } else { Duration::from_secs(2) };
             (share.repaint)();
         }
 
         if engine.is_none() && watched && Instant::now() >= retry_at {
-            engine = Some(start_engine(&share, &capture, rate.current));
+            engine = Some(Engine::start(&share, &capture, &active, rate.current));
         } else if last_viewer.elapsed() > Duration::from_secs(3)
             && let Some(e) = engine.take()
         {
-            e.ctl.stop.store(true, Relaxed);
-            let _ = tokio::task::spawn_blocking(move || e.video.join()).await;
+            e.stop();
+            wait_for(&e.video).await;
             share.status.lock().unwrap().format = None;
-            rate = RateControl::new(share.cfg.bitrate);
+            rate = RateControl::new(active.bitrate);
             (share.repaint)();
+        } else if let Some(e) = &mut engine {
+            e.ctl.bitrate.store(rate.current, Relaxed);
+            if new_audio {
+                e.restart_audio(&share, &active.audio).await;
+            }
+            if new_video {
+                e.restart_video(&share, &capture, active.fps, rate.current).await;
+            }
         }
 
         let elapsed = last_rate.elapsed();
@@ -332,9 +539,10 @@ async fn supervise(share: Arc<Share>) {
             drop(s);
             if let Some(e) = &engine {
                 let (mut overrun, mut backlog) = (false, 0f32);
+                let limit = queue_limit(active.fps) as f32;
                 for v in share.viewers.lock().unwrap().iter() {
                     overrun |= v.overruns.swap(0, Relaxed) > 0;
-                    backlog = backlog.max(1.0 - v.video.capacity() as f32 / v.video.max_capacity() as f32);
+                    backlog = backlog.max(v.queued() as f32 / limit);
                 }
                 e.ctl.bitrate.store(rate.update(overrun, backlog), Relaxed);
                 (share.repaint)();
@@ -342,35 +550,29 @@ async fn supervise(share: Arc<Share>) {
         }
     }
     if let Some(e) = engine {
-        e.ctl.stop.store(true, Relaxed);
+        e.stop();
     }
 }
 
-fn start_engine(share: &Arc<Share>, capture: &Arc<platform::Capture>, bitrate: u32) -> Engine {
+fn start_video(
+    share: &Arc<Share>,
+    capture: &Arc<platform::Capture>,
+    fps: u32,
+    bitrate: u32,
+) -> (Arc<VideoCtl>, JoinHandle<Result<()>>) {
     let ctl = Arc::new(VideoCtl::default());
     ctl.bitrate.store(bitrate, Relaxed);
     ctl.want_key.store(true, Relaxed);
     *share.ctl.lock().unwrap() = ctl.clone();
-
-    let video = {
-        let (share, ctl, capture) = (share.clone(), ctl.clone(), capture.clone());
-        std::thread::Builder::new()
-            .name("encode".into())
-            .spawn(move || platform::run_video(&capture, &VideoConfig { fps: share.cfg.fps }, &ctl, share.clone()))
-            .expect("spawn encoder thread")
-    };
-    if share.cfg.audio.mode != Mode::Off {
-        let (share, ctl) = (Arc::downgrade(share), ctl.clone());
-        std::thread::Builder::new()
-            .name("audio-capture".into())
-            .spawn(move || run_audio(share, &ctl))
-            .expect("spawn audio thread");
-    }
-    Engine { ctl, video }
+    let (share, ctl2, capture) = (share.clone(), ctl.clone(), capture.clone());
+    let video = std::thread::Builder::new()
+        .name("encode".into())
+        .spawn(move || platform::run_video(&capture, &VideoConfig { fps }, &ctl2, share))
+        .expect("spawn encoder thread");
+    (ctl, video)
 }
 
-fn run_audio(share: Weak<Share>, ctl: &VideoCtl) {
-    let Some(selection) = share.upgrade().map(|s| s.cfg.audio.clone()) else { return };
+fn run_audio(share: Weak<Share>, selection: &AudioSelection, stop: &AtomicBool) {
     let mut encoder = match OpusBlocks::new() {
         Ok(e) => e,
         Err(e) => {
@@ -380,8 +582,8 @@ fn run_audio(share: Weak<Share>, ctl: &VideoCtl) {
             return;
         }
     };
-    while !ctl.stop.load(Relaxed) {
-        let result = platform::run_audio(&selection, &ctl.stop, &mut |samples, pts| {
+    while !stop.load(Relaxed) {
+        let result = platform::run_audio(selection, stop, &mut |samples, pts| {
             encoder.push(samples, pts, |p| {
                 if let Some(s) = share.upgrade() {
                     s.push_audio(p);
@@ -392,7 +594,7 @@ fn run_audio(share: Weak<Share>, ctl: &VideoCtl) {
         s.status.lock().unwrap().audio_error = result.err().map(|e| format!("{e:#}"));
         drop(s);
         for _ in 0..20 {
-            if !ctl.stop.load(Relaxed) {
+            if !stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -508,5 +710,82 @@ mod tests {
         assert_eq!(pts, [1_000_000, 1_020_000, 1_040_000, 1_060_000, 1_080_000]);
         enc.push(&[0.0; 1920], 5_000_000, |p| pts.push(p.pts_us));
         assert_eq!(pts.last(), Some(&5_000_000));
+    }
+
+    /// Run by ci/e2e-linux.sh, which plays a tone as `mpv`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs PipeWire and a tone"]
+    fn settings_change_while_someone_watches() {
+        use crate::{config::Config, net, watch::*};
+        let rt = crate::runtime();
+        let node = |name: &str| {
+            let (secret, token) = net::load_identity(&mut Config::in_memory());
+            rt.block_on(net::Node::start(secret, token, name.into())).unwrap()
+        };
+        let (host, viewer) = (node("host"), node("viewer"));
+        let only = |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![] };
+        let mut settings = Settings { fps: 30, bitrate: 5_000_000, audio: only("firefox") };
+        let source = SourceId::TestPattern(720);
+        let share =
+            Share::start(rt.handle(), ShareConfig { source, settings: settings.clone(), remember: None }, || {});
+        host.set_share(Some(share.clone()));
+        let watch = Watch::start(rt.handle(), viewer, host.code, || {});
+        watch.set_volume(0.0);
+
+        let started = std::cell::Cell::new(false);
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                let limit = if started.get() { 6 } else { 25 };
+                assert!(
+                    start.elapsed() < Duration::from_secs(limit),
+                    "{what}: {:?} {:?}",
+                    watch.stats(),
+                    share.status()
+                );
+                // Nobody is thrown out by a change.
+                assert!(!started.get() || watch.status() == WatchStatus::Playing);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!("{what}: {} ms", start.elapsed().as_millis());
+        };
+        let width = || watch.frame().map_or(0, |f| f.width);
+        wait("start", &|| width() == 1280 && (25.0..35.0).contains(&watch.stats().fps));
+        started.set(true);
+        wait("silence", &|| watch.audio_packets.load(Relaxed) > 100);
+        assert!(watch.take_peak() < 0.01);
+
+        settings.audio = only("mpv");
+        share.set_settings(settings.clone());
+        wait("sound of another application", &|| watch.take_peak() > 0.2);
+        settings.fps = 60;
+        share.set_settings(settings.clone());
+        wait("frame rate", &|| watch.stats().fps > 55.0);
+        share.change_source(SourceId::TestPattern(360), None);
+        wait("another picture", &|| width() == 640 && watch.stats().fps > 55.0);
+        assert_eq!((share.status().sources, share.status().picking), (2, false));
+        settings.bitrate = 3_000_000;
+        settings.audio.mode = Mode::Off;
+        share.set_settings(settings.clone());
+        std::thread::sleep(Duration::from_secs(1));
+        let packets = watch.audio_packets.load(Relaxed);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(watch.audio_packets.load(Relaxed), packets);
+        watch.take_peak();
+        assert_eq!(share.ctl.lock().unwrap().bitrate.load(Relaxed), 3_000_000);
+        settings.audio = only("mpv");
+        share.set_settings(settings);
+        wait("sound again", &|| watch.take_peak() > 0.2);
+        assert_eq!(share.viewers().len(), 1);
+        watch.stop();
+        host.set_share(None);
+        // See `main` for what happens if the process ends too early.
+        let start = Instant::now();
+        while Arc::strong_count(&share) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
