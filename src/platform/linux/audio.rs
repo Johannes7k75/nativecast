@@ -322,7 +322,7 @@ fn pipewire_thread(
                 let (offset, size) = (d.chunk().offset() as usize, d.chunk().size() as usize);
                 let Some(raw) = d.data().and_then(|raw| raw.get(offset..offset + size)) else { continue };
                 let samples: Vec<f32> =
-                    raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+                    raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                 let duration = samples.len() as u64 / 2 * 1_000_000 / RATE as u64;
                 let _ = data.send((samples, now_us().saturating_sub(duration)));
             }
