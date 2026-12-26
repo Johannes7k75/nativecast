@@ -55,15 +55,16 @@ Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel di
 
 Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
 
-1. Seite bauen und starten. Nötig sind Rust mit dem Ziel `wasm32-unknown-unknown`, clang und `wasm-bindgen`:
+1. Seite bauen und starten, zusammen mit einem Tunnel über den eigenen [Pangolin](https://github.com/fosrl/pangolin)-Server. Nötig sind Docker, der Quelltext von `pangolin-route` und dessen Einrichtung mit `pangolin-route setup`:
 
    ```sh
-   web/build.sh
-   docker build -t nativecast-web web
-   docker run -d -p 8080:80 nativecast-web
+   cd web
+   docker compose up --build
    ```
 
-   Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Alternativ holt Caddy das Zertifikat selbst: `-p 80:80 -p 443:443 -e SITE_ADDRESS=cast.example.com`. Jeder andere Webserver geht auch, wenn er für `/t/…` die `web/dist/index.html` liefert.
+   Die Adresse steht danach in der Ausgabe. Sie ist ohne Anmeldung erreichbar, solange die Container laufen. Name, Port und Pfade lassen sich in `web/.env` ändern, siehe `web/.env.example`.
+
+   Ohne Tunnel startet `docker compose up --build web` nur die Seite unter `http://localhost:8080`. Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Ohne Docker baut `web/build.sh` die Dateien nach `web/dist`. Jeder Webserver geht, wenn er für `/t/…` die `index.html` liefert.
 2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Beim Streamen gibt es dann **Link für den Browser kopieren**.
 
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.

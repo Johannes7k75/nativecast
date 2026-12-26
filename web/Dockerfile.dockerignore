@@ -1,0 +1,7 @@
+*
+!src/proto.rs
+!src/sync.rs
+!web
+web/dist
+web/client/target
+web/.env

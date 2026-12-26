@@ -1,4 +1,14 @@
-# Run ./build.sh first.
+# Built from the repository root, because the page shares code with the app:
+#   docker build -f web/Dockerfile -t nativecast-web .
+FROM rust:1-alpine AS build
+RUN apk add --no-cache bash clang musl-dev && rustup target add wasm32-unknown-unknown
+WORKDIR /src
+COPY web/client/Cargo.toml web/client/
+RUN cargo install --locked wasm-bindgen-cli --version "$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' web/client/Cargo.toml)"
+COPY src/proto.rs src/sync.rs src/
+COPY web web
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/web/client/target web/build.sh
+
 FROM caddy:2-alpine
-COPY Caddyfile /etc/caddy/Caddyfile
-COPY dist /srv
+COPY web/Caddyfile /etc/caddy/Caddyfile
+COPY --from=build /src/web/dist /srv
