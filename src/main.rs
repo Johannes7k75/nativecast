@@ -162,8 +162,7 @@ fn cli_watch(mut args: Args) -> Result<()> {
     let mute = args.flag("--mute");
     let snapshot = args.value("--snapshot")?;
     let seconds = args.number("--seconds", u32::MAX)?;
-    let code = args.0.first().and_then(|a| a.parse::<proto::ShareCode>().ok());
-    if args.0.is_empty() || code.is_some() {
+    if args.0.is_empty() {
         bail!("Code fehlt");
     }
     let code = args.0.remove(0).parse()?;

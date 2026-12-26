@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
     tags: ["v*"]
   pull_request:
 
@@ -18,6 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo clippy --release -- -D warnings
       - run: cargo test --release
       - run: cargo build --release
@@ -41,6 +43,8 @@ jobs:
           libxcursor libxi libxrandr
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo clippy --release -- -D warnings
       - run: cargo test --release
       - run: cargo build --release

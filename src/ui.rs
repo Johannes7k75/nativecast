@@ -156,7 +156,10 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1120.0, 630.0)));
         }
         let repaint = ctx.clone();
-        let watch = Watch::start(self.rt.handle(), node, code, move || repaint.request_repaint());
+        let watch = Watch::start(self.rt.handle(), node, code, move || {
+            // An immediate request would draw every picture twice.
+            repaint.request_repaint_after(Duration::from_nanos(1))
+        });
         self.tiles.push(Tile { watch, renderer: Default::default(), remembered: false });
         self.code_input.clear();
         self.code_error = None;
@@ -273,7 +276,9 @@ impl App {
         }
         let ready = self.node().is_some() && !self.sources.is_empty();
         let button = egui::Button::new(RichText::new("Stream starten").strong().color(Color32::WHITE)).fill(ACCENT);
-        if ui.add_enabled(ready, button.min_size(Vec2::new(ui.available_width(), 34.0))).clicked() {
+        let clicked =
+            ui.vertical_centered_justified(|ui| ui.add_enabled(ready, button.min_size(Vec2::new(0.0, 34.0))).clicked());
+        if clicked.inner {
             self.start_share(&ui.ctx().clone());
         }
     }
@@ -372,7 +377,8 @@ impl App {
         let rows = shown.len().div_ceil(columns.max(1));
         let cell = Vec2::new(area.width() / columns as f32, area.height() / rows as f32);
 
-        if ui.input(|i| i.pointer.velocity() != Vec2::ZERO || i.pointer.any_down()) {
+        let moved = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. });
+        if ui.input(|i| i.events.iter().any(moved) || i.pointer.any_down()) {
             self.last_motion = Instant::now();
         }
         let idle = self.last_motion.elapsed();
