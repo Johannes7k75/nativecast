@@ -4,7 +4,10 @@
 //! The decisions are kept free of Windows calls so that they can be tested anywhere.
 
 use crate::audio_select::{AudioSelection, Mode, covers, is_chat};
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+};
 
 pub struct Process {
     pub parent: u32,
@@ -13,12 +16,13 @@ pub struct Process {
 
 pub type Processes = HashMap<u32, Process>;
 
-#[derive(Clone, PartialEq, Debug)]
-pub enum Plan {
-    /// One recording that leaves out a process tree.
-    Except(u32),
-    /// One recording for each of these process trees.
-    Only(Vec<u32>),
+/// What one recording contains.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Part {
+    /// A process with its children.
+    Tree(u32),
+    /// Everything except a process with its children.
+    Rest(u32),
 }
 
 fn ancestors(map: &Processes, pid: u32) -> impl Iterator<Item = u32> {
@@ -38,8 +42,10 @@ pub fn tree_root(map: &Processes, mut pid: u32) -> u32 {
     pid
 }
 
-/// Decides what to record. `sessions` are the processes that own an audio session.
-pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: u32) -> Plan {
+/// Decides what to record, to be mixed if it is more than one part. `sessions` are
+/// the processes that own an audio session. `playing` tells whether our own process
+/// `own` can be heard.
+pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: u32, playing: bool) -> Vec<Part> {
     let is_excluded =
         |p: &Process| selection.mode == Mode::System && covers(&selection.exclude, &[&p.name], is_chat(&p.name));
 
@@ -49,25 +55,32 @@ pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: 
         roots.sort_unstable();
         roots.dedup();
         match roots[..] {
-            [] => return Plan::Except(own),
-            [pid] => return Plan::Except(pid),
+            // There is no recording of everything.
+            [] if playing && selection.own => return vec![Part::Rest(own), Part::Tree(own)],
+            [] => return vec![Part::Rest(own)],
+            [pid] if !playing || selection.own => return vec![Part::Rest(pid)],
             _ => {}
         }
     }
 
     // A recording also contains child processes, so it must not have excluded ones.
-    let mut tainted: Vec<u32> = vec![own];
-    tainted.extend(ancestors(map, own));
+    let mut tainted: Vec<u32> = Vec::new();
+    if !selection.own {
+        tainted.push(own);
+        tainted.extend(ancestors(map, own));
+    }
     for (&pid, _) in map.iter().filter(|(_, p)| is_excluded(p)) {
         tainted.extend(ancestors(map, pid));
     }
-    let wanted = |pid: &u32| map.get(pid).is_some_and(|p| selection.wants(&[&p.name], is_chat(&p.name)));
-    let mut pids: Vec<u32> = sessions.iter().copied().filter(|p| wanted(p) && !tainted.contains(p)).collect();
+    let wanted = |pid: &u32| *pid != own && map.get(pid).is_some_and(|p| selection.wants(&[&p.name], is_chat(&p.name)));
+    let ours = (playing && selection.own).then_some(own);
+    let mut pids: Vec<u32> = sessions.iter().copied().filter(wanted).chain(ours).collect();
+    pids.retain(|p| !tainted.contains(p));
     pids.sort_unstable();
     pids.dedup();
     let all = pids.clone();
     pids.retain(|&pid| !ancestors(map, pid).any(|a| a != pid && all.contains(&a)));
-    Plan::Only(pids)
+    pids.into_iter().map(Part::Tree).collect()
 }
 
 /// How long to wait for the sound of all applications.
@@ -76,25 +89,25 @@ const LATENCY_US: u64 = 40_000;
 /// Largest deviation of a timestamp that still counts as uninterrupted sound, 10 ms.
 const JITTER: u64 = 480;
 
-/// Adds up recordings by their timestamps, 48 kHz stereo.
-pub struct Mixer {
+/// Adds up recordings by their timestamps, 48 kHz stereo. `K` tells them apart.
+pub struct Mixer<K> {
     /// Position of `sum[0]` in frames since the clock started.
     start: u64,
     sum: VecDeque<[f32; 2]>,
     /// Where the next packet of each recording belongs.
-    next: HashMap<u32, u64>,
+    next: HashMap<K, u64>,
 }
 
 fn to_frames(us: u64) -> u64 {
     us * 48 / 1000
 }
 
-impl Mixer {
+impl<K: Eq + Hash> Mixer<K> {
     pub fn new(now_us: u64) -> Self {
         Self { start: to_frames(now_us.saturating_sub(LATENCY_US)), sum: VecDeque::new(), next: HashMap::new() }
     }
 
-    pub fn add(&mut self, source: u32, pts_us: u64, interleaved: &[f32]) {
+    pub fn add(&mut self, source: K, pts_us: u64, interleaved: &[f32]) {
         let stamp = to_frames(pts_us);
         let at = self.next.get(&source).copied().filter(|n| n.abs_diff(stamp) <= JITTER).unwrap_or(stamp);
         let frames = interleaved.as_chunks::<2>().0;
@@ -114,7 +127,7 @@ impl Mixer {
         }
     }
 
-    pub fn remove(&mut self, source: u32) {
+    pub fn remove(&mut self, source: K) {
         self.next.remove(&source);
     }
 
@@ -156,35 +169,70 @@ mod tests {
         list.into_iter().map(|(pid, parent, name)| (pid, Process { parent, name: name.into() })).collect()
     }
 
-    fn check(mode: Mode, entries: &[&str]) -> Plan {
+    fn trees(pids: &[u32]) -> Vec<Part> {
+        pids.iter().map(|&p| Part::Tree(p)).collect()
+    }
+
+    /// The plan for a selection, as long as we do not play a stream ourselves.
+    fn check(mode: Mode, entries: &[&str]) -> Vec<Part> {
+        check_own(false, false, mode, entries)
+    }
+
+    fn check_own(playing: bool, own: bool, mode: Mode, entries: &[&str]) -> Vec<Part> {
         let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
-        let s = AudioSelection { mode, include: list.clone(), exclude: list };
-        plan(&s, &processes(), &[1, 11, 21, 30, 40, 41, OWN], OWN)
+        let s = AudioSelection { mode, include: list.clone(), exclude: list, own };
+        plan(&s, &processes(), &[1, 11, 21, 30, 40, 41, OWN], OWN, playing)
     }
 
     #[test]
     fn one_exclusion_needs_only_one_recording() {
-        assert_eq!(check(Mode::System, &["Discord"]), Plan::Except(10));
-        assert_eq!(check(Mode::System, &["not running"]), Plan::Except(OWN));
-        assert_eq!(check(Mode::System, &[]), Plan::Except(OWN));
+        assert_eq!(check(Mode::System, &["Discord"]), [Part::Rest(10)]);
+        assert_eq!(check(Mode::System, &["not running"]), [Part::Rest(OWN)]);
+        assert_eq!(check(Mode::System, &[]), [Part::Rest(OWN)]);
+    }
+
+    #[test]
+    fn our_own_playback_is_left_out() {
+        let check = |mode, entries: &[&str]| check_own(true, false, mode, entries);
+        // One recording cannot leave out Discord and nativecast.
+        assert_eq!(check(Mode::System, &["Discord"]), trees(&[21, 30, 40]));
+        assert_eq!(check(Mode::System, &["Discord", "ytm-rs"]), trees(&[21, 40]));
+        assert_eq!(check(Mode::System, &["not running"]), [Part::Rest(OWN)]);
+        assert_eq!(check(Mode::System, &[]), [Part::Rest(OWN)]);
+        assert_eq!(check(Mode::Only, &["firefox"]), trees(&[21]));
+    }
+
+    #[test]
+    fn our_own_playback_can_be_wanted() {
+        let check = |mode, entries: &[&str]| check_own(true, true, mode, entries);
+        assert_eq!(check(Mode::System, &["Discord"]), [Part::Rest(10)]);
+        assert_eq!(check(Mode::System, &[]), [Part::Rest(OWN), Part::Tree(OWN)]);
+        assert_eq!(check(Mode::System, &["Discord", "ytm-rs"]), trees(&[21, 40, OWN]));
+        assert_eq!(check(Mode::Only, &["firefox"]), trees(&[21, OWN]));
+        assert_eq!(check(Mode::Only, &[]), trees(&[OWN]));
+        // Whoever started us is recorded together with us.
+        assert_eq!(check(Mode::Only, &["explorer"]), trees(&[1]));
+        // Without playback there is nothing to add.
+        assert_eq!(check_own(false, true, Mode::System, &[]), [Part::Rest(OWN)]);
+        assert_eq!(check_own(false, true, Mode::Only, &["firefox"]), trees(&[21]));
     }
 
     #[test]
     fn several_apps_are_recorded_one_by_one() {
-        assert_eq!(check(Mode::Only, &["Firefox", "ytm-rs"]), Plan::Only(vec![21, 30]));
+        assert_eq!(check(Mode::Only, &["Firefox", "ytm-rs"]), trees(&[21, 30]));
         // Explorer started everything, so recording it would bring back Discord.
-        assert_eq!(check(Mode::System, &["Discord", "ytm-rs"]), Plan::Only(vec![21, 40]));
-        assert_eq!(check(Mode::Only, &["steam", "game"]), Plan::Only(vec![40]));
-        assert_eq!(check(Mode::System, &["Discord", "game"]), Plan::Only(vec![21, 30]));
-        assert_eq!(check(Mode::Only, &["not running"]), Plan::Only(vec![]));
+        assert_eq!(check(Mode::System, &["Discord", "ytm-rs"]), trees(&[21, 40]));
+        assert_eq!(check(Mode::Only, &["steam", "game"]), trees(&[40]));
+        assert_eq!(check(Mode::System, &["Discord", "game"]), trees(&[21, 30]));
+        assert_eq!(check(Mode::Only, &["not running"]), []);
     }
 
     #[test]
     fn circular_parents_do_not_hang() {
         let map: Processes =
             [(1, 2), (2, 1)].into_iter().map(|(pid, parent)| (pid, Process { parent, name: "a".into() })).collect();
-        let s = AudioSelection { mode: Mode::Only, include: vec!["a".into()], exclude: vec![] };
-        plan(&s, &map, &[1, 2], OWN);
+        let s = AudioSelection { mode: Mode::Only, include: vec!["a".into()], exclude: vec![], own: false };
+        plan(&s, &map, &[1, 2], OWN, false);
         tree_root(&map, 1);
     }
 

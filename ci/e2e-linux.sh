@@ -74,10 +74,15 @@ run() {
   tone mpv channel
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 12 > "$out/watch-included.txt" 2>&1
   kill $tone_pid
+  tone nativecast channel
+  own_pid=$tone_pid
   tone ytm-rs channel
   NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 8 > "$out/watch-excluded.txt" 2>&1
-  kill $tone_pid
-  kill $host_pid
+  kill $tone_pid $host_pid
+  # What we play ourselves is only transmitted on request.
+  host own --audio-own
+  NATIVECAST_CONFIG=$HOME/viewer "$bin" watch "$code" --mute --seconds 12 > "$out/watch-own.txt" 2>&1
+  kill $own_pid $host_pid
 
   # The channel itself, together with an application that plays there.
   host channel --audio-include device:channel,mpv
@@ -105,7 +110,7 @@ export bin out tests
 dbus-run-session -- bash -c run || exit 1
 
 magick "$out/music.ppm" "$out/picture.png" && rm "$out/music.ppm"
-cat "$out/share.txt" "$out/watch-music.txt" "$out/watch-discord.txt" "$out/watch-excluded.txt" "$out/watch-included.txt" "$out/watch-channel.txt" "$out/watch-rest.txt" "$out/window.txt"
+cat "$out/share.txt" "$out/watch-music.txt" "$out/watch-discord.txt" "$out/watch-excluded.txt" "$out/watch-included.txt" "$out/watch-own.txt" "$out/watch-channel.txt" "$out/watch-rest.txt" "$out/window.txt"
 
 fps=$(grep -o '[0-9.]* fps' "$out/watch-music.txt" | tail -n 1 | cut -d. -f1)
 [ "${fps:-0}" -ge 50 ] || fail "nur ${fps:-0} fps"
@@ -121,6 +126,7 @@ between watch-discord.txt 0 0.01 || fail "Discord ist im Stream zu hören"
 between watch-excluded.txt 0 0.01 || fail "Ein ausgelassenes Programm ist im Stream zu hören"
 # The same tone as the music, so it would be twice as loud if the channel was recorded, too.
 between watch-included.txt 0.2 0.7 || fail "Ein gewähltes Programm fehlt oder ist doppelt zu hören"
+between watch-own.txt 0.2 0.7 || fail "Der eigene Ton fehlt, obwohl er gewünscht ist"
 between watch-channel.txt 0.2 0.7 || fail "Ein gewählter Kanal fehlt oder ist doppelt zu hören"
 between watch-rest.txt 0 0.01 || fail "Ein ausgelassener Kanal ist im Stream zu hören"
 grep -q "1 passed" "$out/live.txt" && grep -q "^exit 0" "$out/live.txt" || fail "Änderungen im laufenden Stream"

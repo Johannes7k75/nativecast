@@ -971,6 +971,9 @@ impl App {
             Mode::Only => "Nur was hier angehakt ist, wird übertragen:",
             Mode::Off => return,
         };
+        ui.checkbox(&mut self.audio.own, "Auch nativecast selbst übertragen").on_hover_text(
+            "Der Ton der Streams, die du gerade anschaust. Wem du zuschaust, der hört sich dann selbst.",
+        );
         ui.separator();
         ui.weak(hint);
 
@@ -1113,11 +1116,10 @@ impl App {
             n => format!("Upload-Bedarf: {} Mbit/s je Zuschauer ({n} Bilder × {}).", n * self.mbit, self.mbit),
         };
         ui.weak(need + " Bei Engpässen wird automatisch reduziert.");
-        // On Linux our own playback is never part of the stream.
-        if cfg!(windows) && self.audio.mode == Mode::System && !self.tiles.is_empty() {
+        if self.audio.own && self.audio.mode != Mode::Off && !self.tiles.is_empty() {
             ui.colored_label(
                 WARN,
-                "Du schaust gerade selbst zu: Wähle beim Ton nur bestimmte Programme, sonst hören andere ein Echo.",
+                "Du überträgst auch den Ton von nativecast: Wem du gerade zuschaust, der hört sich selbst.",
             );
         }
         if self.selected.is_empty() && self.profile.is_some() {
@@ -2267,8 +2269,13 @@ mod tests {
         assert_eq!(h.app.audio.include, ["device:OpenXLR Music", "ytm-rs"]);
         assert_eq!(h.app.audio.exclude, ["Discord", "mpv"], "the other list is kept");
 
+        assert!(!h.app.audio.own);
+        h.click_text("Auch nativecast selbst übertragen");
+        assert!(h.app.audio.own && h.shows("Nur OpenXLR Music, ytm-rs, nativecast"));
+
         h.click_text("Kein Ton");
         assert!(!h.app.audio.wants(&["ytm-rs"], false) && !h.shows("Programme"));
+        assert!(!h.shows("Auch nativecast selbst übertragen"));
     }
 
     #[cfg(target_os = "linux")]

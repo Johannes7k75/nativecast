@@ -1253,7 +1253,8 @@ mod tests {
         use crate::{net::Node, watch::*};
         let rt = crate::runtime();
         let (host, viewer) = (Node::for_test(&rt, "host"), Node::for_test(&rt, "viewer"));
-        let only = |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![] };
+        let only =
+            |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![], own: false };
         let mut settings = Settings { fps: 30, bitrate: 5_000_000, limit: Limit::NONE, audio: only("firefox") };
         let sources = vec![SourceId::TestPattern(720)];
         let share =

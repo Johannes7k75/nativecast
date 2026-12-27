@@ -180,7 +180,11 @@ impl Graph {
         }
         let Some(p) = self.playback.get(&node) else { return false };
         let app = p.app(&self.clients);
-        if p.relay || app.own || !selection.wants(&[&app.name, &app.binary], app.chat) {
+        let wants = match app.own {
+            true => selection.own && selection.mode != Mode::Off,
+            false => selection.wants(&[&app.name, &app.binary], app.chat),
+        };
+        if p.relay || !wants {
             return false;
         }
         let listed: Vec<_> = selection.list().iter().filter(|e| is_device(e)).collect();
@@ -526,11 +530,13 @@ mod tests {
     }
 
     fn only(entries: &[&str]) -> AudioSelection {
-        AudioSelection { mode: Mode::Only, include: entries.iter().map(|e| e.to_string()).collect(), exclude: vec![] }
+        let include = entries.iter().map(|e| e.to_string()).collect();
+        AudioSelection { mode: Mode::Only, include, exclude: vec![], own: false }
     }
 
     fn without(entries: &[&str]) -> AudioSelection {
-        AudioSelection { mode: Mode::System, include: vec![], exclude: entries.iter().map(|e| e.to_string()).collect() }
+        let exclude = entries.iter().map(|e| e.to_string()).collect();
+        AudioSelection { mode: Mode::System, include: vec![], exclude, own: false }
     }
 
     /// Firefox (1) plays into a mixer channel (10), which passes it on (2) to the speakers (11).
@@ -566,6 +572,21 @@ mod tests {
         assert!(g.wanted(1, &without(&["device:Speakers"])));
         g.routes.clear();
         assert!(!g.wanted(1, &without(&["device:Music"])), "may turn out to play there");
+    }
+
+    #[test]
+    fn our_own_playback_is_recorded_only_if_wanted() {
+        let mut g = mixer();
+        let own = Identity { binary: "nativecast".into(), pid: std::process::id(), ..Default::default() };
+        g.clients.insert(7, own);
+        g.playback.insert(3, stream(&[("application.name", "PipeWire ALSA [nativecast]"), ("client.id", "7")]));
+        g.routes.insert(52, (3, 10));
+        let own = |s| AudioSelection { own: true, ..s };
+        assert!(!g.wanted(3, &without(&[])) && !g.wanted(3, &only(&["nativecast"])));
+        assert!(g.wanted(3, &own(without(&["Discord"]))) && g.wanted(3, &own(only(&["firefox"]))));
+        // The channel is left out, or contains us already.
+        assert!(!g.wanted(3, &own(without(&["device:Music"]))) && !g.wanted(3, &own(only(&["device:Music"]))));
+        assert!(!g.wanted(3, &AudioSelection { mode: Mode::Off, ..own(without(&[])) }));
     }
 
     #[test]
