@@ -49,9 +49,17 @@ const MAX_MESSAGE: usize = 64 << 10;
 /// They only tell us our own public address. The page uses the same ones.
 const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 
-/// Unacknowledged data. More allows a higher bitrate over long distances, but
-/// also makes congestion noticeable later.
+/// The most unacknowledged data, for video and sound together.
 const SEND_BUFFER: usize = 1 << 20;
+/// How much video may wait in there, on top of what is on its way. The rest stays
+/// in the queue of the viewer, where it lowers the bitrate and can be discarded.
+/// What is in the buffer has to arrive, so the picture would lag behind.
+const BUFFERED: Duration = Duration::from_millis(100);
+/// Longer round trips come from congestion, and more data would add to it.
+const MAX_ROUND_TRIP: Duration = Duration::from_millis(300);
+/// Connections start slowly. Over long distances that would look like congestion,
+/// so the whole buffer may be used at first.
+const START: Duration = Duration::from_millis(1500);
 /// Each address costs both sides time to try.
 const MAX_ADDRESSES: usize = 8;
 /// All browsers accept messages of this size.
@@ -334,9 +342,14 @@ impl Peer {
         let mut audio_out = Outgoing::default();
         // After an overflow everything up to the next epoch is discarded.
         let mut discarding = false;
+        let started = Instant::now();
+        // Not every browser tells it.
+        let mut round_trip = MAX_ROUND_TRIP;
         loop {
-            let sent =
-                audio_out.write(&mut self.rtc, audio_channel)? | video_out.write(&mut self.rtc, video_channel)?;
+            let video_limit =
+                if started.elapsed() < START { SEND_BUFFER } else { video_buffer(share.bitrate(), round_trip) };
+            let sent = audio_out.write(&mut self.rtc, audio_channel, SEND_BUFFER)?
+                | video_out.write(&mut self.rtc, video_channel, video_limit)?;
             let due = self.poll().await?;
             if sent {
                 // Sending may have made room for more.
@@ -364,6 +377,7 @@ impl Peer {
                     (ROUND_TRIP, body) => {
                         let ms = String::from_utf8_lossy(&body).parse().unwrap_or(0);
                         viewer.direct_rtt.store(ms, Relaxed);
+                        round_trip = Duration::from_millis(ms.into());
                     }
                     (USE_RELAY, reason) => {
                         log_relay(&String::from_utf8_lossy(&reason));
@@ -374,6 +388,12 @@ impl Peer {
             }
         }
     }
+}
+
+/// How many bytes of video may wait for a confirmation from the browser.
+fn video_buffer(bitrate: u32, round_trip: Duration) -> usize {
+    let time = BUFFERED + round_trip.min(MAX_ROUND_TRIP);
+    ((bitrate as f64 / 8.0 * time.as_secs_f64()) as usize).min(SEND_BUFFER)
 }
 
 /// One media packet on its way into a data channel, cut into messages. The first
@@ -394,11 +414,15 @@ impl Outgoing {
         self.head.is_none() && self.data.is_empty()
     }
 
-    /// Hands over as much as fits. Returns whether that was anything.
-    fn write(&mut self, rtc: &mut Rtc, channel: ChannelId) -> Result<bool> {
+    /// Hands over as much as fits, until `limit` bytes wait for a confirmation.
+    /// Returns whether that was anything.
+    fn write(&mut self, rtc: &mut Rtc, channel: ChannelId, limit: usize) -> Result<bool> {
         let mut any = false;
         while !self.is_empty() {
             let mut channel = rtc.channel(channel).context("Kanal geschlossen")?;
+            if channel.buffered_amount() >= limit {
+                break;
+            }
             let mut m = vec![self.head.is_some() as u8];
             m.extend(self.head.iter().flatten());
             let n = self.data.len().min(CHUNK - m.len());
@@ -546,6 +570,18 @@ mod tests {
         assert_eq!(link(" cast.example.com/ ", &code), expected);
         assert_eq!(link("https://cast.example.com", &code), expected);
         assert_eq!(link("  ", &code), None);
+    }
+
+    #[test]
+    fn buffered_video_follows_the_bitrate_and_the_distance() {
+        let ms = Duration::from_millis;
+        assert_eq!(video_buffer(8_000_000, ms(0)), 100_000);
+        assert_eq!(video_buffer(4_000_000, ms(0)), 50_000);
+        // Data on its way is not waiting.
+        assert_eq!(video_buffer(8_000_000, ms(150)), 250_000);
+        // Congestion must not allow for more and more.
+        assert_eq!(video_buffer(8_000_000, ms(5000)), 400_000);
+        assert_eq!(video_buffer(200_000_000, ms(300)), SEND_BUFFER);
     }
 
     #[tokio::test]

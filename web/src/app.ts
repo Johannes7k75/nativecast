@@ -24,8 +24,8 @@ const OWN_RELAY_TIMEOUT = 4000;
 const PING_TIMEOUT = 3000;
 /** Skip ahead if the stream lags by more than this (ms) for no reason … */
 const MAX_LAG = 500;
-/** … which is the case after so many seconds without late packets. */
-const CALM = 10;
+/** … which is the case after so many seconds without late packets, at first. */
+const CALM = 4;
 
 const REASONS = {
   offline: ["Der Stream ist gerade offline", "Es geht von selbst los, sobald er startet."],
