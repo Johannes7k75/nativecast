@@ -325,4 +325,38 @@ mod tests {
         host.set_share(None);
         share.wait_for_end();
     }
+
+    #[test]
+    fn viewers_in_browsers_are_gone_once_they_disconnect() {
+        let rt = crate::runtime();
+        let host = Node::for_test(&rt, "host");
+        let share = Share::for_test(rt.handle());
+        host.set_share(Some(share.clone()));
+        let count = async |expected| {
+            let reached = async {
+                while share.viewers().len() != expected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), reached).await.expect("Falsche Zahl von Zuschauern");
+        };
+        rt.block_on(async {
+            let ep = Endpoint::bind(presets::Minimal).await.unwrap();
+            // Several tasks notice the end, and the first one is up to chance.
+            for _ in 0..12 {
+                let conn = ep.connect(host.ep.addr(), web::ALPN).await.unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                proto::write_hello(&mut send, &host.friends.list()[0].token, "").await.unwrap();
+                proto::read_name(&mut recv).await.unwrap();
+                // Goes without a direct connection.
+                send.write_all(&proto::message(b'R', b"")).await.unwrap();
+                count(1).await;
+                conn.close(0u32.into(), b"");
+                count(0).await;
+            }
+            ep.close().await;
+        });
+        host.set_share(None);
+        share.wait_for_end();
+    }
 }

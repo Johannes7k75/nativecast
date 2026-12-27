@@ -13,7 +13,7 @@ use crate::{
     friends::Guest,
     media::AudioPacket,
     proto::{self, Wish},
-    share::{Lane, Packets, Path, Share, Viewer},
+    share::{self, Lane, Packets, Path, Share, Viewer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -107,7 +107,6 @@ pub async fn serve(
                 r = peer.run(&share, &viewer, audio, &mut send, &mut messages) => r,
                 _ = conn.closed() => Ok(Ended::Done),
             };
-            share.leave(&viewer);
             if let Ended::Done = result? {
                 return Ok(());
             }
@@ -120,7 +119,7 @@ pub async fn serve(
                 }
             }
         };
-        share.serve_streams(&viewer, audio, &mut send, control).await;
+        share::serve_streams(&viewer, audio, &mut send, control).await;
         anyhow::Ok(())
     };
     // Can come at any time, also while the way for the stream is not clear yet.

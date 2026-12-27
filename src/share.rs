@@ -14,7 +14,7 @@ use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use std::{
     collections::VecDeque,
-    ops::RangeInclusive,
+    ops::{Deref, RangeInclusive},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -169,6 +169,28 @@ pub struct Viewer {
     pub changed: Notify,
     /// What this viewer can make use of, see [`Wish::Size`].
     sizes: Mutex<Vec<(u8, Option<Limit>)>>,
+}
+
+/// A viewer who is in the list until this is dropped. That way nobody stays there
+/// for good, no matter how serving them ends.
+pub struct Joined {
+    share: Arc<Share>,
+    viewer: Arc<Viewer>,
+}
+
+impl Deref for Joined {
+    type Target = Arc<Viewer>;
+
+    fn deref(&self) -> &Arc<Viewer> {
+        &self.viewer
+    }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        self.share.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, &self.viewer));
+        (self.share.repaint)();
+    }
 }
 
 /// One picture on its way to one viewer.
@@ -480,39 +502,19 @@ impl Share {
                 _ = remote_control => {}
             }
         };
-        self.serve_streams(&viewer, audio, &mut send, control).await;
+        serve_streams(&viewer, audio, &mut send, control).await;
         conn.close(VarInt::from_u32(0), b"");
-    }
-
-    /// Sends pictures and sound over the connection until `control` or the connection
-    /// ends. The list of pictures goes to `send`.
-    pub async fn serve_streams(
-        &self,
-        viewer: &Arc<Viewer>,
-        audio: mpsc::Receiver<AudioPacket>,
-        send: &mut SendStream,
-        control: impl Future<Output = ()>,
-    ) {
-        tokio::select! {
-            // Browsers read the streams in this order, and one of video may never end.
-            biased;
-            _ = write_audio(&viewer.conn, audio) => {}
-            _ = write_pictures(viewer, send) => {}
-            _ = control => {}
-            _ = viewer.conn.closed() => {}
-        }
-        self.leave(viewer);
     }
 
     /// Adds a viewer. The sound arrives in the returned queue, the pictures in
     /// those of the lanes. See [`Viewer::numbered`].
     pub fn join(
-        &self,
+        self: &Arc<Self>,
         conn: &Connection,
         guest: Guest,
         path: Path,
         numbered: bool,
-    ) -> (Arc<Viewer>, mpsc::Receiver<AudioPacket>) {
+    ) -> (Joined, mpsc::Receiver<AudioPacket>) {
         let (audio, audio_rx) = mpsc::channel(100);
         // Pages say what they want as soon as they know the list. Some of them can
         // only take one picture.
@@ -538,12 +540,7 @@ impl Share {
         // Something may have changed since the handshake.
         viewer.check();
         (self.repaint)();
-        (viewer, audio_rx)
-    }
-
-    pub fn leave(&self, viewer: &Arc<Viewer>) {
-        self.viewers.lock().unwrap().retain(|v| !Arc::ptr_eq(v, viewer));
-        (self.repaint)();
+        (Joined { share: self.clone(), viewer }, audio_rx)
     }
 
     /// Does what a viewer asks for.
@@ -701,6 +698,24 @@ impl VideoSink for Sink {
         if need_key {
             picture.request_key();
         }
+    }
+}
+
+/// Sends pictures and sound over the connection until `control` or the connection
+/// ends. The list of pictures goes to `send`.
+pub async fn serve_streams(
+    viewer: &Arc<Viewer>,
+    audio: mpsc::Receiver<AudioPacket>,
+    send: &mut SendStream,
+    control: impl Future<Output = ()>,
+) {
+    tokio::select! {
+        // Browsers read the streams in this order, and one of video may never end.
+        biased;
+        _ = write_audio(&viewer.conn, audio) => {}
+        _ = write_pictures(viewer, send) => {}
+        _ = control => {}
+        _ = viewer.conn.closed() => {}
     }
 }
 
