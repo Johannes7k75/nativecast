@@ -383,6 +383,11 @@ impl Share {
         if only_relays { bitrate.min(RELAY_BITRATE) } else { bitrate }
     }
 
+    /// What the encoder is told to produce at the moment.
+    pub fn bitrate(&self) -> u32 {
+        self.ctl.lock().unwrap().bitrate.load(Relaxed)
+    }
+
     pub fn request_key(&self) {
         self.ctl.lock().unwrap().want_key.store(true, Relaxed);
     }
