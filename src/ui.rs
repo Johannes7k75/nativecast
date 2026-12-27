@@ -205,6 +205,7 @@ pub fn run(code: Option<ShareCode>) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("nativecast")
+        .with_icon(icon())
         .with_inner_size(HOME_SIZE)
         .with_min_inner_size([380.0, 320.0])
         // Lets automated tests open the window without stealing focus.
@@ -215,6 +216,10 @@ pub fn run(code: Option<ShareCode>) -> eframe::Result {
     let start = Start { rt, cfg, secret, listener, code };
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("nativecast", options, Box::new(|cc| Ok(Box::new(App::new(cc, start)))))
+}
+
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("icon")
 }
 
 fn parse_pos(s: &str) -> Option<egui::Pos2> {
