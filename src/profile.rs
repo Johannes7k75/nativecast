@@ -3,21 +3,25 @@
 use crate::{
     audio_select::{AudioSelection, Mode},
     config::Config,
-    share::{FPS, MBIT, check_height},
+    share::{FPS, MAX_PICTURES, MBIT, check_height},
 };
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Profile {
     pub name: String,
-    /// What to show. Windows: a `Source::key`. Linux: the portal's restore
-    /// token, which changes with every use. Empty if nothing is remembered.
-    pub source: String,
+    /// What to show. Windows: a `Source::key` for each picture. Linux: the
+    /// portal's restore token for all of them, which changes with every use.
+    /// Empty if nothing is remembered.
+    pub sources: Vec<String>,
     pub audio: AudioSelection,
     pub fps: u32,
     pub mbit: u32,
     /// Largest height that is transmitted, 0 for the original size.
     pub height: u32,
 }
+
+/// The first one had no number when there could only be one.
+const SOURCES: [&str; MAX_PICTURES] = ["source", "source2", "source3", "source4"];
 
 const PREFIX: &str = "profile";
 /// Cannot be typed into a name.
@@ -30,7 +34,7 @@ pub fn load(cfg: &Config) -> Vec<Profile> {
         let number = |field, default| get(field).and_then(|v| v.parse().ok()).unwrap_or(default);
         Some(Profile {
             name: get("name")?.to_owned(),
-            source: get("source").unwrap_or_default().to_owned(),
+            sources: SOURCES.into_iter().filter_map(get).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
             audio: AudioSelection {
                 mode: match get("audio") {
                     Some("off") => Mode::Off,
@@ -51,9 +55,8 @@ pub fn load(cfg: &Config) -> Vec<Profile> {
 pub fn save(cfg: &mut Config, profiles: &[Profile]) {
     let entries = profiles.iter().enumerate().flat_map(|(i, p)| {
         let list = |names: &[String]| names.join(&SEPARATOR.to_string());
-        [
+        let rest = [
             ("name", p.name.clone()),
-            ("source", p.source.clone()),
             (
                 "audio",
                 match p.audio.mode {
@@ -67,18 +70,24 @@ pub fn save(cfg: &mut Config, profiles: &[Profile]) {
             ("fps", p.fps.to_string()),
             ("mbit", p.mbit.to_string()),
             ("height", p.height.to_string()),
-        ]
-        .map(|(field, value)| (format!("{PREFIX}{i}.{field}"), value))
+        ];
+        let sources = SOURCES.into_iter().zip(p.sources.iter().cloned());
+        sources.chain(rest).map(move |(field, value)| (format!("{PREFIX}{i}.{field}"), value))
     });
     cfg.replace(PREFIX, entries);
 }
 
-/// Remembers a new source for one profile, if it still exists.
+/// A restore token in the form that [`Profile::sources`] has. There may be none.
+pub fn token_sources(token: String) -> Vec<String> {
+    Vec::from_iter(Some(token).filter(|t| !t.is_empty()))
+}
+
+/// Remembers a new restore token for one profile, if it still exists.
 #[cfg_attr(windows, allow(dead_code))]
-pub fn set_source(cfg: &mut Config, name: &str, source: String) {
+pub fn set_token(cfg: &mut Config, name: &str, token: String) {
     let mut profiles = load(cfg);
     if let Some(i) = find(&profiles, name) {
-        profiles[i].source = source;
+        profiles[i].sources = token_sources(token);
         save(cfg, &profiles);
     }
 }
@@ -114,7 +123,7 @@ mod tests {
     fn profile(name: &str) -> Profile {
         Profile {
             name: name.into(),
-            source: "a=b".into(),
+            sources: vec!["a=b".into()],
             audio: AudioSelection::default(),
             fps: 60,
             mbit: 15,
@@ -132,7 +141,10 @@ mod tests {
         custom.audio.mode = Mode::Only;
         custom.fps = 144;
         custom.height = 1080;
-        let mut all = vec![profile("Eins"), custom];
+        custom.sources.push("window:app\ttitle".into());
+        let mut nothing = profile("Ohne Bild");
+        nothing.sources.clear();
+        let mut all = vec![profile("Eins"), custom, nothing];
         save(&mut cfg, &all);
         assert_eq!(load(&cfg), all);
         all.remove(0);

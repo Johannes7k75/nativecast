@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -39,6 +39,9 @@ pub enum Input {
     Wheel(i16, i16),
     /// Position on the keyboard as a Linux key code.
     Key(u16, bool),
+    /// Number of the picture that all positions from now on belong to. Until then
+    /// it is the first one. Older hosts only have that one and do not know this.
+    Picture(u8),
 }
 
 pub const BUTTONS: u8 = 5;
@@ -99,6 +102,7 @@ impl Message {
             }
             Self::Granted => out.push(5),
             Self::Ended(reason) => out.extend([6, *reason as u8]),
+            Self::Input(Input::Picture(number)) => out.extend([7, *number]),
         }
     }
 
@@ -137,6 +141,7 @@ impl Message {
                 2 => Reason::Unavailable,
                 _ => Reason::Ended,
             }),
+            7 => Self::Input(Input::Picture(from.read_u8().await?)),
             other => bail!("Unbekannte Nachricht {other}"),
         })
     }
@@ -292,6 +297,8 @@ pub trait Asker: Send + Sync {
 pub type Open = Box<dyn Fn(TargetFn) -> OpenFuture + Send + Sync>;
 pub type OpenFuture = std::pin::Pin<Box<dyn Future<Output = Result<Device>> + Send>>;
 pub type TargetFn = Arc<dyn Fn() -> Option<Target> + Send + Sync>;
+/// What a viewer sees under a number, see `Input::Picture`.
+pub type PicturesFn = Arc<dyn Fn(u8) -> Option<Target> + Send + Sync>;
 
 struct Asking {
     id: u32,
@@ -401,13 +408,13 @@ impl Host {
         who: Arc<dyn Asker>,
         mut send: impl AsyncWrite + Unpin,
         mut recv: impl AsyncRead + Unpin,
-        target: TargetFn,
+        pictures: PicturesFn,
         repaint: &(dyn Fn() + Sync),
     ) -> Result<()> {
         let mut hello = [0; 2];
         tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut hello)).await??;
         ensure!(hello == HELLO, "Unbekannter Stream");
-        let end = self.control(who, &mut send, &mut recv, target, repaint).await;
+        let end = self.control(who, &mut send, &mut recv, pictures, repaint).await;
         repaint();
         let reason = *end.as_ref().unwrap_or(&Reason::Ended);
         // Fails if the viewer is the one who ended it.
@@ -424,7 +431,7 @@ impl Host {
         who: Arc<dyn Asker>,
         send: &mut (impl AsyncWrite + Unpin),
         recv: &mut (impl AsyncRead + Unpin),
-        target: TargetFn,
+        pictures: PicturesFn,
         repaint: &(dyn Fn() + Sync),
     ) -> Result<Reason> {
         let (id, answer) = match self.request(who) {
@@ -444,8 +451,10 @@ impl Host {
             _ = tokio::time::sleep(ANSWER_TIMEOUT) => return Ok(Reason::Refused),
         };
         repaint();
+        let current = Arc::new(AtomicU8::new(0));
+        let number = current.clone();
         let device = tokio::select! {
-            device = (self.open)(target) => device,
+            device = (self.open)(Arc::new(move || pictures(number.load(Relaxed)))) => device,
             _ = stop.notified() => return Ok(Reason::Refused),
             _ = recv.read_u8() => return Ok(Reason::Ended),
         };
@@ -468,6 +477,7 @@ impl Host {
                 // A flood of messages must not keep the host from ending it.
                 tokio::task::coop::consume_budget().await;
                 match Message::read(recv).await? {
+                    Message::Input(Input::Picture(number)) => current.store(number, Relaxed),
                     Message::Input(input) => ensure!(hands.apply(input), "Eingabe nicht mehr möglich"),
                     Message::Text(text) => texts.received(text),
                     other => bail!("Unerwartete Nachricht {other:?}"),
@@ -809,7 +819,7 @@ mod tests {
         let (host, who) = (host.clone(), Arc::new(who.clone()));
         tokio::spawn(async move {
             let (recv, send) = split(theirs);
-            let _ = host.serve(who, send, recv, Arc::new(|| None), &|| {}).await;
+            let _ = host.serve(who, send, recv, Arc::new(|_| None), &|| {}).await;
         });
         let (recv, send) = split(ours);
         (send, recv)
@@ -1022,6 +1032,38 @@ mod tests {
         assert_eq!(Message::read(&mut recv).await.unwrap(), Message::Ended(Reason::Refused));
     }
 
+    #[tokio::test]
+    async fn input_belongs_to_the_picture_it_was_made_on() {
+        let host = Host::new(Box::new(|target| {
+            let input = Box::new(move |_| target().is_none());
+            Box::pin(async move { Ok(Device { input, clipboard: None, repeats: false }) })
+        }));
+        host.attend();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let numbers = asked.clone();
+        let pictures = Arc::new(move |number| {
+            numbers.lock().unwrap().push(number);
+            None
+        });
+        let (ours, theirs) = duplex(1024);
+        let anna = Arc::new(Person::new("Anna", Policy::Accept));
+        tokio::spawn(async move {
+            let (recv, send) = split(theirs);
+            host.serve(anna, send, recv, pictures, &|| {}).await
+        });
+        let (mut recv, mut send) = split(ours);
+        send.write_all(&HELLO).await.unwrap();
+        assert_eq!(Message::read(&mut recv).await.unwrap(), Message::Granted);
+        let click = Input::Button(0, true);
+        for input in
+            [Input::Move(1, 1), Input::Picture(2), Input::Move(1, 1), click, Input::Picture(7), Input::Move(1, 1)]
+        {
+            Message::Input(input).send(&mut send).await.unwrap();
+        }
+        // 0 is the first one, whatever its number is.
+        until("inputs", || *asked.lock().unwrap() == [0, 2, 2, 7]).await;
+    }
+
     /// Never stops sending once it has started.
     struct Flood(Arc<AtomicBool>, usize);
 
@@ -1059,7 +1101,7 @@ mod tests {
         let granted = Arc::new(AtomicBool::new(false));
         let (server, flood) = (host.clone(), Flood(granted.clone(), 0));
         let eve = Arc::new(Person::new("Eve", Policy::Accept));
-        tokio::spawn(async move { server.serve(eve, theirs, flood, Arc::new(|| None), &|| {}).await });
+        tokio::spawn(async move { server.serve(eve, theirs, flood, Arc::new(|_| None), &|| {}).await });
         let mut answers = ours;
         assert_eq!(Message::read(&mut answers).await.unwrap(), Message::Granted);
         granted.store(true, Relaxed);
@@ -1076,6 +1118,7 @@ mod tests {
             Message::Input(Input::Button(4, false)),
             Message::Input(Input::Wheel(-120, 32)),
             Message::Input(Input::Key(MAX_KEY, true)),
+            Message::Input(Input::Picture(255)),
             Message::Text("ä\n".into()),
             Message::Granted,
             Message::Ended(Reason::Unavailable),

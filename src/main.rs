@@ -21,7 +21,7 @@ mod ui;
 mod watch;
 mod web;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use audio_select::{AudioSelection, Mode};
 use friends::{Friend, Friends};
 use platform::Limit;
@@ -37,7 +37,7 @@ nativecast – Desktop-Streaming in nativer Auflösung
   nativecast share [Optionen]      ohne Fenster streamen
       --friend F    nur den Code von F anzeigen, legt F bei Bedarf an
       --profile P   Einstellungen eines gespeicherten Profils verwenden
-      --source N    Quelle aus der Liste (Standard: 0)
+      --source N    Quelle aus der Liste (Standard: 0), mehrere mit Komma: 0,1
       --fps N       Bilder pro Sekunde, 5 bis 240 (Standard: 60)
       --mbit N      Bitrate (Standard: 15)
       --max-height N  höchste Auflösung, z. B. 1080 (Standard: 0, also Original)
@@ -46,7 +46,7 @@ nativecast – Desktop-Streaming in nativer Auflösung
       --no-audio    ohne Ton
   nativecast watch CODE [Optionen] ohne Fenster empfangen, zeigt Messwerte
       --mute        ohne Ton
-      --snapshot F  letztes Bild als PPM speichern
+      --snapshot F  letztes Bild als PPM speichern, weitere Bilder als F.2, F.3 …
       --max-height N  höchste Auflösung, die gebraucht wird, z. B. 1080
   Beide:
       --seconds N   nach N Sekunden beenden
@@ -184,20 +184,33 @@ fn cli_share(mut args: Args) -> Result<()> {
     };
     let saved = used.map(|i| profiles[i].clone());
     let sources = platform::list_sources();
-    let index = match (args.value("--source")?, &saved) {
-        (Some(n), _) => n.parse().context("--source: keine Zahl")?,
-        // On Linux the portal finds the source again.
+    let indices = match (args.value("--source")?, &saved) {
+        (Some(list), _) => list
+            .split(',')
+            .map(|n| n.trim().parse())
+            .collect::<Result<Vec<usize>, _>>()
+            .context("--source: keine Zahl")?,
+        // On Linux the portal finds the sources again.
         (None, Some(p)) if cfg!(windows) => {
-            platform::find_source(&sources, &p.source).context("Das Bild des Profils ist gerade nicht verfügbar")?
+            let found: Vec<_> = p.sources.iter().filter_map(|key| platform::find_source(&sources, key)).collect();
+            ensure!(!found.is_empty(), "Das Bild des Profils ist gerade nicht verfügbar");
+            found
         }
-        _ => 0,
+        _ => vec![0],
     };
-    let source = sources.get(index).context("Quelle nicht gefunden")?.clone();
+    let sources = indices.iter().map(|i| sources.get(*i).cloned()).collect::<Option<Vec<_>>>();
+    let sources = sources.context("Quelle nicht gefunden")?;
+    // For tests: heights of synthetic pictures.
     #[cfg(target_os = "linux")]
-    let source = if args.flag("--test-pattern") {
-        platform::Source { id: platform::SourceId::TestPattern(720), label: "Testbild".into(), key: String::new() }
-    } else {
-        source
+    let sources = match (args.flag("--test-pattern"), args.value("--test-patterns")?) {
+        (false, None) => sources,
+        (_, heights) => {
+            let pattern = |height: &str| {
+                let id = platform::SourceId::TestPattern(height.parse()?);
+                anyhow::Ok(platform::Source { id, label: format!("Testbild {height}"), key: String::new() })
+            };
+            heights.as_deref().unwrap_or("720").split(',').map(pattern).collect::<Result<Vec<_>>>()?
+        }
     };
     let (fps, mbit, height) = saved.as_ref().map_or((60, 15, 0), |p| (p.fps, p.mbit, p.height));
     let mut audio = saved.as_ref().map_or_else(AudioSelection::default, |p| p.audio.clone());
@@ -214,14 +227,14 @@ fn cli_share(mut args: Args) -> Result<()> {
         audio.mode = Mode::Off;
     }
     let cfg = share::ShareConfig {
-        source: source.id,
+        sources: sources.iter().map(|s| s.id).collect(),
         settings: share::Settings {
             fps: args.number("--fps", fps)?.clamp(*share::FPS.start(), *share::FPS.end()),
             bitrate: args.number("--mbit", mbit)?.clamp(1, 200) * 1_000_000,
             limit: Limit::from_height(share::check_height(args.number("--max-height", height)?)),
             audio,
         },
-        remember: saved.map(|p| p.source),
+        remember: saved.map(|p| p.sources.into_iter().next().unwrap_or_default()),
     };
     let seconds = args.number("--seconds", u32::MAX)?;
     let only = args.value("--friend")?;
@@ -237,7 +250,7 @@ fn cli_share(mut args: Args) -> Result<()> {
     };
     let share = share::Share::start(rt.handle(), cfg, || {});
     node.set_share(Some(share.clone()));
-    println!("Quelle: {}", source.label);
+    println!("Quelle: {}", sources.iter().map(|s| s.label.as_str()).collect::<Vec<_>>().join(", "));
     let page = config::Config::load().get("web_url").unwrap_or_default().to_owned();
     for f in &shown {
         let who = if shown.len() > 1 { format!(" für {}", f.name) } else { String::new() };
@@ -250,7 +263,7 @@ fn cli_share(mut args: Args) -> Result<()> {
     let start = Instant::now();
     // A restore token works only once, so the profile needs the new one.
     #[cfg(target_os = "linux")]
-    let mut renew = used.filter(|_| source.id == platform::SourceId::Portal).map(|i| profiles[i].name.clone());
+    let mut renew = used.filter(|_| sources[0].id == platform::SourceId::Portal).map(|i| profiles[i].name.clone());
     while start.elapsed().as_secs() < seconds as u64 {
         std::thread::sleep(Duration::from_secs(1));
         let s = share.status();
@@ -258,16 +271,22 @@ fn cli_share(mut args: Args) -> Result<()> {
         if s.ready
             && let Some(name) = renew.take()
         {
-            profile::set_source(&mut config::Config::load(), &name, s.restore_token.clone().unwrap_or_default());
+            profile::set_token(&mut config::Config::load(), &name, s.restore_token.clone().unwrap_or_default());
         }
         if share.is_closed() {
             bail!(s.error.unwrap_or_else(|| "Stream beendet".into()));
         }
-        let problem = [s.error, s.audio_error].into_iter().flatten().collect::<Vec<_>>().join("; ");
-        if let Some((w, h, encoder)) = s.format {
-            println!("{w}x{h} {:.1} fps {:.2} Mbit/s [{encoder}] {problem}", s.fps, s.mbps);
-        } else if !problem.is_empty() {
-            println!("{problem}");
+        let several = s.pictures.len() > 1;
+        for p in s.pictures {
+            let name = if several { format!("{}: ", p.name) } else { String::new() };
+            if let Some((w, h, encoder)) = p.format {
+                println!("{name}{w}x{h} {:.1} fps {:.2} Mbit/s [{encoder}]", p.fps, p.mbps);
+            } else if let Some(e) = p.error {
+                println!("{name}{e}");
+            }
+        }
+        if let Some(e) = s.audio_error {
+            println!("Ton: {e}");
         }
     }
     net::close(&rt, &node);
@@ -293,31 +312,43 @@ fn cli_watch(mut args: Args) -> Result<()> {
         watch.set_volume(0.0);
     }
     let start = Instant::now();
-    let mut last = None;
+    let mut last = Vec::new();
     while start.elapsed().as_secs() < seconds as u64 {
         std::thread::sleep(Duration::from_secs(1));
-        last = watch.frame().or(last);
+        let pictures = watch.pictures();
+        let frames: Vec<_> = pictures.iter().filter_map(|p| p.frame()).collect();
+        if !frames.is_empty() {
+            last = frames;
+        }
+        let describe = |p: &std::sync::Arc<watch::Picture>| {
+            let (w, h) = p.frame().map_or((0, 0), |f| (f.width, f.height));
+            (format!("{w}x{h} {:.1} fps", p.fps()), p.skipped())
+        };
+        let (first, skipped) = pictures.first().map_or(("0x0 0.0 fps".into(), 0), describe);
         let s = watch.stats();
         println!(
-            "{:?} {}x{} {:.1} fps {:.2} Mbit/s {} {} ms, Puffer {} ms, ausgelassen {}, Tonpakete {}, Pegel {:.3}",
+            "{:?} {first} {:.2} Mbit/s {} {} ms, Puffer {} ms, ausgelassen {skipped}, Tonpakete {}, Pegel {:.3}",
             watch.status(),
-            s.width,
-            s.height,
-            s.fps,
             s.mbps,
             if s.relay { "Relay" } else { "direkt" },
             s.rtt_ms,
             s.delay_ms,
-            s.skipped,
             watch.audio_packets.load(std::sync::atomic::Ordering::Relaxed),
             watch.take_peak(),
         );
+        for p in pictures.iter().skip(1) {
+            let (picture, skipped) = describe(p);
+            println!("  {}: {picture}, ausgelassen {skipped}", p.name());
+        }
     }
     watch.stop();
     net::close(&rt, &node);
-    let frame = last.context("Kein Bild empfangen")?;
+    ensure!(!last.is_empty(), "Kein Bild empfangen");
     if let Some(path) = snapshot {
-        std::fs::write(&path, to_ppm(&frame)).with_context(|| format!("{path} nicht schreibbar"))?;
+        for (i, frame) in last.iter().enumerate() {
+            let path = if i == 0 { path.clone() } else { format!("{path}.{}", i + 1) };
+            std::fs::write(&path, to_ppm(frame)).with_context(|| format!("{path} nicht schreibbar"))?;
+        }
     }
     Ok(())
 }

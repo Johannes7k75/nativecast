@@ -49,6 +49,7 @@ done
 test_of a_viewer_controls_the_desktop
 cp "$out/remote-wev-1.txt" "$out/remote-first.txt"
 test_of virtual_devices_reach_the_second_monitor
+tail -n +$(($(wc -l < "$out/remote-first.txt") + 1)) "$out/remote-wev-1.txt" > "$out/remote-back.txt"
 test_of the_clipboard_is_watched_and_written
 
 # Without a compositor the portal is asked.
@@ -76,7 +77,12 @@ has first "utf8: '€'"
 [ "$(grep -c 'sym: Control_L' "$out/remote-first.txt")" -ge 2 ] || fail "Strg nicht losgelassen"
 has wev-2 'x, y: 640\.[0-9]+, 400\.'
 has wev-2 'button: 272 '
+# Back to the first monitor. The button is released although its picture is gone.
+has back 'x, y: 320\.[0-9]+, 200\.'
+for state in 1 0; do has back "button: 273 .*state: $state"; done
+grep -q 'button: 274' "$out/remote-back.txt" && fail "Klick ohne Bild"
 has portal 'NotifyPointerMotionAbsolute 51 1280\.0 360\.0'
+has portal 'NotifyPointerMotionAbsolute 50 960\.0 540\.0'
 has portal 'NotifyPointerButton 273 1'
 has portal 'NotifyPointerAxis 0\.0 15\.0'
 has portal 'NotifyKeyboardKeycode 30 1'

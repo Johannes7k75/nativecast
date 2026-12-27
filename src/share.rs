@@ -1,18 +1,19 @@
-//! Host side: one encoder, fanned out to all connected viewers.
+//! Host side: one encoder for each picture, fanned out to all connected viewers.
 
 use crate::{
     audio_select::{AudioSelection, Mode},
     clock::now_us,
     friends::Guest,
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
-    platform::{self, Limit, SourceId, VideoConfig, VideoCtl, VideoSink},
-    proto,
+    platform::{self, Capture, Limit, SourceId, VideoConfig, VideoCtl, VideoSink},
+    proto::{self, Wish},
     remote::{self, Asker},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bytes::Bytes;
-use iroh::endpoint::{Connection, RecvStream, VarInt};
+use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use std::{
+    collections::VecDeque,
     ops::RangeInclusive,
     sync::{
         Arc, Mutex, Weak,
@@ -21,7 +22,10 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinSet,
+};
 
 pub const CLOSE_ENDED: VarInt = VarInt::from_u32(3);
 const MIN_BITRATE: u32 = 1_500_000;
@@ -29,6 +33,9 @@ const MIN_BITRATE: u32 = 1_500_000;
 const RELAY_BITRATE: u32 = 300_000;
 /// Nobody knows how fast the user's own relay is, so the stream starts low there.
 const OWN_RELAY_START: u32 = 4_000_000;
+
+/// The most pictures that can be shared at the same time.
+pub const MAX_PICTURES: usize = 4;
 
 /// Frame rates and qualities (Mbit/s) that can be chosen.
 pub const FPS: RangeInclusive<u32> = 5..=240;
@@ -42,7 +49,7 @@ pub fn check_height(height: u32) -> u32 {
     if height == 0 { 0 } else { height.clamp(180, 4320) }
 }
 
-/// What can be changed at any time.
+/// What can be changed at any time. Applies to every picture.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub fps: u32,
@@ -54,29 +61,38 @@ pub struct Settings {
 
 #[derive(Clone, Debug)]
 pub struct ShareConfig {
-    pub source: SourceId,
+    pub sources: Vec<SourceId>,
     pub settings: Settings,
-    /// Linux: ask the portal to remember the source. Holds the token of the
+    /// Linux: ask the portal to remember the sources. Holds the token of the
     /// last time, or nothing to let the user choose.
     pub remember: Option<String>,
 }
 
 #[derive(Clone, Default, Debug)]
 pub struct ShareStatus {
-    /// The source has been chosen.
+    /// The sources have been chosen.
     pub ready: bool,
-    /// How many sources have been opened. Grows when another one was chosen.
-    pub sources: u32,
-    /// Another source is being chosen.
+    /// How often sources have been opened. Grows when others were chosen.
+    pub opened: u32,
+    /// Other sources are being chosen.
     pub picking: bool,
-    /// Why the last change of the source failed.
+    /// Why the last change of the sources failed.
     pub source_error: Option<String>,
-    /// Shares the same source again without asking, see [`ShareConfig::remember`].
+    /// Shares the same sources again without asking, see [`ShareConfig::remember`].
     pub restore_token: Option<String>,
+    pub pictures: Vec<PictureStatus>,
+    /// Why there is no stream.
+    pub error: Option<String>,
+    pub audio_error: Option<String>,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct PictureStatus {
+    /// What viewers read.
+    pub name: String,
     /// Resolution and encoder name while encoding.
     pub format: Option<(u32, u32, String)>,
     pub error: Option<String>,
-    pub audio_error: Option<String>,
     pub fps: f32,
     pub mbps: f32,
 }
@@ -86,6 +102,42 @@ pub struct ViewerInfo {
     pub token: proto::Token,
     pub relay: bool,
     pub rtt_ms: u32,
+}
+
+/// One of the pictures that are shared at the same time.
+struct Picture {
+    /// What viewers call it. The next picture in its place gets the same number.
+    number: u8,
+    source: SourceId,
+    capture: Capture,
+    ctl: VideoCtl,
+    status: Mutex<PictureStatus>,
+    frames: AtomicU32,
+    bytes: AtomicU64,
+}
+
+impl Picture {
+    fn new(number: u8, source: SourceId, capture: Capture, name: String) -> Self {
+        Self {
+            number,
+            source,
+            capture,
+            ctl: Default::default(),
+            status: Mutex::new(PictureStatus { name, ..Default::default() }),
+            frames: AtomicU32::new(0),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn request_key(&self) {
+        self.ctl.want_key.store(true, Relaxed);
+    }
+
+    fn measure(&self, seconds: f32) {
+        let mut s = self.status.lock().unwrap();
+        s.fps = self.frames.swap(0, Relaxed) as f32 / seconds;
+        s.mbps = self.bytes.swap(0, Relaxed) as f32 * 8e-6 / seconds;
+    }
 }
 
 /// How packets reach a viewer.
@@ -102,25 +154,62 @@ pub enum Path {
     WebRelay,
 }
 
-/// The largest picture that a viewer can make use of, which may change as well.
-pub type Wish = Arc<Mutex<Limit>>;
-
 pub struct Viewer {
     guest: Guest,
     conn: Connection,
     path: Path,
+    /// Tells pictures apart by their numbers. Older viewers get the first one.
+    pub numbered: bool,
     /// Round-trip time in ms on a direct web path.
     pub direct_rtt: AtomicU32,
-    video: mpsc::Sender<(VideoPacket, bool)>,
     audio: mpsc::Sender<AudioPacket>,
+    /// The pictures this viewer may see, with their names.
+    lanes: Mutex<Vec<(Arc<Lane>, String)>>,
+    /// Tells whoever sends them that the lanes are different ones.
+    pub changed: Notify,
+    /// What this viewer can make use of, see [`Wish::Size`].
+    sizes: Mutex<Vec<(u8, Option<Limit>)>>,
+}
+
+/// One picture on its way to one viewer.
+pub struct Lane {
+    pub picture: u8,
+    video: mpsc::Sender<(VideoPacket, bool)>,
+    packets: Mutex<Option<Packets>>,
     /// Set while the viewer waits for the next keyframe.
     skipping: AtomicBool,
     overruns: AtomicU32,
     /// When a slow viewer last caused a keyframe, in µs.
     key_asked: AtomicU64,
     pub abort_epoch: Notify,
-    /// What this viewer can make use of.
-    limit: Wish,
+}
+
+/// What to send. A new epoch starts wherever the second part is set.
+pub type Packets = mpsc::Receiver<(VideoPacket, bool)>;
+
+impl Lane {
+    fn new(picture: u8) -> Self {
+        // Room for the highest frame rate, `queue_limit` stops earlier.
+        let (video, packets) = mpsc::channel(queue_limit(*FPS.end()));
+        Self {
+            picture,
+            video,
+            packets: Mutex::new(Some(packets)),
+            skipping: AtomicBool::new(true),
+            overruns: AtomicU32::new(0),
+            key_asked: AtomicU64::new(0),
+            abort_epoch: Notify::new(),
+        }
+    }
+
+    /// For whoever sends them. There is only one, everybody else gets nothing.
+    pub fn take_packets(&self) -> Option<Packets> {
+        self.packets.lock().unwrap().take()
+    }
+
+    fn queued(&self) -> usize {
+        self.video.max_capacity() - self.video.capacity()
+    }
 }
 
 impl Viewer {
@@ -131,8 +220,47 @@ impl Viewer {
         }
     }
 
-    fn queued(&self) -> usize {
-        self.video.max_capacity() - self.video.capacity()
+    /// Opens lanes for new pictures and gives up those that are gone.
+    fn update(&self, pictures: &[Arc<Picture>]) {
+        let first_only = !self.numbered || self.guest.first_only();
+        let seen = &pictures[..if first_only { pictures.len().min(1) } else { pictures.len() }];
+        let mut lanes = self.lanes.lock().unwrap();
+        let old = std::mem::take(&mut *lanes);
+        for p in seen {
+            let known = old.iter().find(|(l, _)| l.picture == p.number).map(|(l, _)| l.clone());
+            let lane = known.unwrap_or_else(|| {
+                p.request_key();
+                Arc::new(Lane::new(p.number))
+            });
+            lanes.push((lane, p.status.lock().unwrap().name.clone()));
+        }
+        self.changed.notify_one();
+    }
+
+    pub fn lanes(&self) -> Vec<Arc<Lane>> {
+        self.lanes.lock().unwrap().iter().map(|(l, _)| l.clone()).collect()
+    }
+
+    /// The content of a message about them, see [`proto::PICTURES`].
+    pub fn pictures_text(&self) -> String {
+        let lanes = self.lanes.lock().unwrap();
+        proto::pictures_text(&lanes.iter().map(|(l, name)| (l.picture, name.clone())).collect::<Vec<_>>())
+    }
+
+    fn lane(&self, picture: u8) -> Option<Arc<Lane>> {
+        self.lanes.lock().unwrap().iter().find(|(l, _)| l.picture == picture).map(|(l, _)| l.clone())
+    }
+
+    /// The largest useful size of a picture, or nothing if it is not needed.
+    fn size(&self, picture: u8) -> Option<Limit> {
+        let sizes = self.sizes.lock().unwrap();
+        let find = |number| sizes.iter().find(|(n, _)| *n == number).map(|(_, size)| *size);
+        find(picture).or_else(|| find(0)).unwrap_or(Some(Limit::NONE))
+    }
+
+    /// How many pictures are on their way to this viewer.
+    pub fn watched(&self) -> usize {
+        self.lanes().iter().filter(|l| self.size(l.picture).is_some()).count()
     }
 }
 
@@ -142,25 +270,27 @@ fn queue_limit(fps: u32) -> usize {
 }
 
 enum Request {
-    Open(SourceId, Option<String>),
+    Open(Vec<SourceId>, Option<String>),
     Cancel,
 }
 
 pub struct Share {
     settings: Mutex<Settings>,
-    source: Mutex<SourceId>,
+    sources: Mutex<Vec<SourceId>>,
     request: Mutex<Option<Request>>,
+    /// Without the pictures, which have their own.
     status: Mutex<ShareStatus>,
+    /// In the order the host has chosen. Locked before `viewers` if both are needed.
+    pictures: Mutex<Vec<Arc<Picture>>>,
+    /// How many numbers have been given to pictures.
+    last_number: AtomicU32,
     viewers: Mutex<Vec<Arc<Viewer>>>,
-    ctl: Mutex<Arc<VideoCtl>>,
-    frames: AtomicU32,
-    bytes: AtomicU64,
+    /// What each encoder is told to produce at the moment.
+    bitrate: AtomicU32,
     closed: AtomicBool,
     stopped: Notify,
     repaint: Box<dyn Fn() + Send + Sync>,
     pub remote: remote::Host,
-    /// What the viewers see at the moment.
-    target: Mutex<Option<platform::Target>>,
 }
 
 impl Share {
@@ -170,19 +300,18 @@ impl Share {
         repaint: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         let share = Arc::new(Self {
+            bitrate: AtomicU32::new(cfg.settings.bitrate),
             settings: Mutex::new(cfg.settings),
-            source: Mutex::new(cfg.source),
+            sources: Mutex::new(cfg.sources),
             request: Default::default(),
             status: Default::default(),
+            pictures: Default::default(),
+            last_number: AtomicU32::new(0),
             viewers: Default::default(),
-            ctl: Default::default(),
-            frames: AtomicU32::new(0),
-            bytes: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             stopped: Notify::new(),
             repaint: Box::new(repaint),
             remote: remote::Host::new(Box::new(|target| Box::pin(platform::open_device(target)))),
-            target: Default::default(),
         });
         rt.spawn(supervise(share.clone(), cfg.remember));
         share
@@ -191,7 +320,9 @@ impl Share {
     pub fn stop(&self) {
         self.closed.store(true, Relaxed);
         self.stopped.notify_one();
-        self.ctl.lock().unwrap().stop.store(true, Relaxed);
+        for p in self.pictures.lock().unwrap().iter() {
+            p.ctl.stop.store(true, Relaxed);
+        }
         for v in self.viewers.lock().unwrap().drain(..) {
             v.conn.close(CLOSE_ENDED, b"ended");
         }
@@ -206,15 +337,16 @@ impl Share {
         *self.settings.lock().unwrap() = settings;
     }
 
-    /// The source that was asked for last.
-    pub fn source(&self) -> SourceId {
-        *self.source.lock().unwrap()
+    /// The sources that were asked for last.
+    pub fn sources(&self) -> Vec<SourceId> {
+        self.sources.lock().unwrap().clone()
     }
 
-    /// Opens another source. The current one goes on until that has worked.
-    pub fn change_source(&self, id: SourceId, remember: Option<String>) {
-        *self.source.lock().unwrap() = id;
-        *self.request.lock().unwrap() = Some(Request::Open(id, remember));
+    /// Opens other sources. The current ones go on until that has worked, and
+    /// those that are still wanted are not interrupted at all.
+    pub fn change_sources(&self, sources: Vec<SourceId>, remember: Option<String>) {
+        *self.sources.lock().unwrap() = sources.clone();
+        *self.request.lock().unwrap() = Some(Request::Open(sources, remember));
         let mut s = self.status.lock().unwrap();
         s.picking = true;
         s.source_error = None;
@@ -225,18 +357,53 @@ impl Share {
         *self.request.lock().unwrap() = Some(Request::Cancel);
     }
 
-    fn opened(&self, capture: platform::Capture) -> Arc<platform::Capture> {
+    fn opened(&self, captures: Vec<(SourceId, Capture)>) {
+        let restore_token = captures.iter().find_map(|(_, c)| c.restore_token().map(str::to_owned));
+        self.show(captures);
         let picking = self.request.lock().unwrap().is_some();
-        *self.target.lock().unwrap() = Some(capture.target());
         let mut s = self.status.lock().unwrap();
         s.ready = true;
-        s.sources += 1;
+        s.opened += 1;
         s.picking = picking;
         s.error = None;
-        s.restore_token = capture.restore_token().map(str::to_owned);
+        s.restore_token = restore_token;
         drop(s);
         (self.repaint)();
-        Arc::new(capture)
+    }
+
+    /// Replaces the pictures.
+    fn show(&self, captures: Vec<(SourceId, Capture)>) {
+        let mut pictures = self.pictures.lock().unwrap();
+        let mut old = std::mem::take(&mut *pictures);
+        let taken: Vec<u8> = old.iter().map(|p| p.number).collect();
+        // The ones that are already there simply go on.
+        let kept: Vec<_> = captures
+            .iter()
+            .map(|(source, _)| {
+                let same = |p: &Arc<Picture>| source.is_fixed() && p.source == *source;
+                old.iter().position(same).map(|i| old.remove(i))
+            })
+            .collect();
+        // New ones take the places of those that are gone.
+        let mut free: VecDeque<u8> = old.iter().map(|p| p.number).collect();
+        for (i, ((source, capture), kept)) in captures.into_iter().zip(kept).enumerate() {
+            pictures.push(kept.unwrap_or_else(|| {
+                // Not one that was in use a moment ago. Viewers could mix them up.
+                let mut unused = std::iter::repeat_with(|| (self.last_number.fetch_add(1, Relaxed) % 255 + 1) as u8);
+                let number = free.pop_front().or_else(|| unused.find(|n| !taken.contains(n))).unwrap();
+                let name = capture.name().unwrap_or_else(|| format!("Bild {}", i + 1));
+                Arc::new(Picture::new(number, source, capture, name))
+            }));
+        }
+        drop(pictures);
+        self.update_viewers();
+    }
+
+    fn update_viewers(&self) {
+        let pictures = self.pictures.lock().unwrap();
+        for v in self.viewers.lock().unwrap().iter() {
+            v.update(&pictures);
+        }
     }
 
     fn not_opened(&self, error: String) {
@@ -253,7 +420,8 @@ impl Share {
     }
 
     pub fn status(&self) -> ShareStatus {
-        self.status.lock().unwrap().clone()
+        let pictures = self.pictures.lock().unwrap().iter().map(|p| p.status.lock().unwrap().clone()).collect();
+        ShareStatus { pictures, ..self.status.lock().unwrap().clone() }
     }
 
     pub fn viewers(&self) -> Vec<ViewerInfo> {
@@ -276,103 +444,101 @@ impl Share {
         for v in self.viewers.lock().unwrap().iter() {
             v.check();
         }
+        self.update_viewers();
         self.remote.recheck();
     }
 
     /// Serves one authenticated viewer until it disconnects.
-    pub async fn serve(self: &Arc<Self>, conn: Connection, guest: Guest, mut control: RecvStream) {
-        let limit = Wish::default();
-        let control_loop = async {
-            let mut b = [0u8];
-            while control.read_exact(&mut b).await.is_ok() {
-                match b[0] {
-                    proto::CTRL_KEYFRAME => self.request_key(),
-                    proto::CTRL_LIMIT => {
-                        let mut size = [0u8; 4];
-                        if control.read_exact(&mut size).await.is_err() {
-                            break;
-                        }
-                        *limit.lock().unwrap() = proto::parse_limit(size);
-                    }
-                    _ => {}
-                }
+    pub async fn serve(
+        self: &Arc<Self>,
+        conn: Connection,
+        guest: Guest,
+        mut send: SendStream,
+        mut control: RecvStream,
+    ) {
+        let numbered = conn.alpn() == proto::ALPN;
+        let (viewer, audio) = self.join(&conn, guest.clone(), Path::Iroh, numbered);
+        let wishes = async {
+            while let Ok(wish) = Wish::read(&mut control, numbered).await {
+                self.wish(&viewer, wish);
             }
         };
         // One request at a time. Older viewers never open such a stream.
-        let who = Arc::new(guest.clone());
+        let who = Arc::new(guest);
         let remote_control = async {
             while let Ok((send, recv)) = conn.accept_bi().await {
-                let share = self.clone();
-                let target = Arc::new(move || *share.target.lock().unwrap());
-                if let Err(e) = self.remote.serve(who.clone(), send, recv, target, &*self.repaint).await {
+                let (share, viewer) = (self.clone(), viewer.clone());
+                let targets = Arc::new(move |number| Some(share.seen_by(&viewer, number)?.capture.target()));
+                if let Err(e) = self.remote.serve(who.clone(), send, recv, targets, &*self.repaint).await {
                     eprintln!("Fernsteuerung: {e:#}");
                 }
             }
         };
         let control = async {
             tokio::select! {
-                _ = control_loop => {}
+                _ = wishes => {}
                 _ = remote_control => {}
             }
         };
-        self.serve_streams(&conn, guest, Path::Iroh, limit.clone(), control).await;
+        self.serve_streams(&viewer, audio, &mut send, control).await;
         conn.close(VarInt::from_u32(0), b"");
     }
 
-    /// Sends video and sound over the connection until `control` or the connection ends.
+    /// Sends pictures and sound over the connection until `control` or the connection
+    /// ends. The list of pictures goes to `send`.
     pub async fn serve_streams(
         &self,
-        conn: &Connection,
-        guest: Guest,
-        path: Path,
-        limit: Wish,
+        viewer: &Arc<Viewer>,
+        audio: mpsc::Receiver<AudioPacket>,
+        send: &mut SendStream,
         control: impl Future<Output = ()>,
     ) {
-        let (viewer, video_rx, audio_rx) = self.join(conn, guest, path, limit);
         tokio::select! {
             // Browsers read the streams in this order, and one of video may never end.
             biased;
-            _ = write_audio(conn, audio_rx) => {}
-            _ = write_video(&viewer, video_rx) => {}
+            _ = write_audio(&viewer.conn, audio) => {}
+            _ = write_pictures(viewer, send) => {}
             _ = control => {}
-            _ = conn.closed() => {}
+            _ = viewer.conn.closed() => {}
         }
-        self.leave(&viewer);
+        self.leave(viewer);
     }
 
-    /// Adds a viewer. Its packets arrive in the returned queues.
+    /// Adds a viewer. The sound arrives in the returned queue, the pictures in
+    /// those of the lanes. See [`Viewer::numbered`].
     pub fn join(
         &self,
         conn: &Connection,
         guest: Guest,
         path: Path,
-        limit: Wish,
-    ) -> (Arc<Viewer>, mpsc::Receiver<(VideoPacket, bool)>, mpsc::Receiver<AudioPacket>) {
-        // Room for the highest frame rate, `queue_limit` stops earlier.
-        let (video_tx, video_rx) = mpsc::channel(queue_limit(*FPS.end()));
-        let (audio_tx, audio_rx) = mpsc::channel(100);
+        numbered: bool,
+    ) -> (Arc<Viewer>, mpsc::Receiver<AudioPacket>) {
+        let (audio, audio_rx) = mpsc::channel(100);
+        // Pages say what they want as soon as they know the list. Some of them can
+        // only take one picture.
+        let sizes = if numbered && path != Path::Iroh { vec![(0, None)] } else { vec![] };
         let viewer = Arc::new(Viewer {
             guest,
             conn: conn.clone(),
             path,
+            numbered,
             direct_rtt: AtomicU32::new(0),
-            video: video_tx,
-            audio: audio_tx,
-            skipping: AtomicBool::new(true),
-            overruns: AtomicU32::new(0),
-            key_asked: AtomicU64::new(0),
-            abort_epoch: Notify::new(),
-            limit,
+            audio,
+            lanes: Default::default(),
+            changed: Notify::new(),
+            sizes: Mutex::new(sizes),
         });
+        let pictures = self.pictures.lock().unwrap();
+        viewer.update(&pictures);
         self.viewers.lock().unwrap().push(viewer.clone());
+        drop(pictures);
         if self.is_closed() {
             conn.close(CLOSE_ENDED, b"ended");
         }
         // Something may have changed since the handshake.
         viewer.check();
-        self.request_key();
         (self.repaint)();
-        (viewer, video_rx, audio_rx)
+        (viewer, audio_rx)
     }
 
     pub fn leave(&self, viewer: &Arc<Viewer>) {
@@ -380,12 +546,41 @@ impl Share {
         (self.repaint)();
     }
 
+    /// Does what a viewer asks for.
+    pub fn wish(&self, viewer: &Viewer, wish: Wish) {
+        match wish {
+            Wish::Keyframe(number) => {
+                if let Some(p) = self.seen_by(viewer, number) {
+                    p.request_key();
+                }
+            }
+            Wish::Size(number, size) => {
+                let pictures = self.pictures.lock().unwrap();
+                let hidden: Vec<_> = pictures.iter().filter(|p| viewer.size(p.number).is_none()).collect();
+                let mut sizes = viewer.sizes.lock().unwrap();
+                sizes.retain(|(n, _)| *n != number);
+                sizes.push((number, size));
+                drop(sizes);
+                // They can only be joined at a keyframe.
+                hidden.iter().filter(|p| viewer.size(p.number).is_some()).for_each(|p| p.request_key());
+            }
+        }
+    }
+
+    /// What a viewer means by a number, 0 being the first picture.
+    fn seen_by(&self, viewer: &Viewer, number: u8) -> Option<Arc<Picture>> {
+        let lane = if number == 0 { viewer.lanes().into_iter().next() } else { viewer.lane(number) }?;
+        self.pictures.lock().unwrap().iter().find(|p| p.number == lane.picture).cloned()
+    }
+
     /// There is one encoder for everybody, so the most demanding viewer decides,
     /// up to what the host allows. The others scale the picture down themselves.
-    /// Nothing without viewers.
-    fn limit(&self) -> Option<Limit> {
+    /// Nothing if nobody needs the picture.
+    fn limit(&self, picture: u8) -> Option<Limit> {
         let host = self.settings.lock().unwrap().limit;
-        let wanted = self.viewers.lock().unwrap().iter().map(|v| *v.limit.lock().unwrap()).reduce(Limit::or);
+        let viewers = self.viewers.lock().unwrap();
+        let sees = |v: &&Arc<Viewer>| v.lane(picture).is_some();
+        let wanted = viewers.iter().filter(sees).filter_map(|v| v.size(picture)).reduce(Limit::or);
         Some(host.and(wanted?))
     }
 
@@ -395,20 +590,29 @@ impl Share {
         (self.repaint)();
     }
 
-    /// Lowers the bitrate if nobody could receive more anyway.
-    fn cap_bitrate(&self, bitrate: u32) -> u32 {
+    /// Whether there are viewers and all of them are reached this way.
+    fn only(&self, path: Path) -> bool {
         let viewers = self.viewers.lock().unwrap();
-        let only_relays = !viewers.is_empty() && viewers.iter().all(|v| v.path == Path::WebRelay);
-        if only_relays { bitrate.min(RELAY_BITRATE) } else { bitrate }
+        !viewers.is_empty() && viewers.iter().all(|v| v.path == path)
     }
 
-    /// What the encoder is told to produce at the moment.
+    /// What each encoder is told to produce at the moment.
     pub fn bitrate(&self) -> u32 {
-        self.ctl.lock().unwrap().bitrate.load(Relaxed)
+        self.bitrate.load(Relaxed)
     }
 
-    pub fn request_key(&self) {
-        self.ctl.lock().unwrap().want_key.store(true, Relaxed);
+    /// Whether viewers had to skip something since the last call, and how full
+    /// the longest queue is.
+    fn congestion(&self, limit: usize) -> (bool, f32) {
+        let only_relays = self.only(Path::WebRelay);
+        let (mut overrun, mut backlog) = (false, 0f32);
+        for v in self.viewers.lock().unwrap().iter().filter(|v| only_relays || v.path != Path::WebRelay) {
+            for lane in v.lanes() {
+                overrun |= lane.overruns.swap(0, Relaxed) > 0;
+                backlog = backlog.max(lane.queued() as f32 / limit as f32);
+            }
+        }
+        (overrun, backlog)
     }
 
     fn push_audio(&self, packet: AudioPacket) {
@@ -428,75 +632,136 @@ impl Share {
         let source = SourceId::TestPattern(360);
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
         let settings = Settings { fps: 30, bitrate: 1_000_000, limit: Limit::NONE, audio };
-        Self::start(rt, ShareConfig { source, settings, remember: None }, || {})
+        Self::start(rt, ShareConfig { sources: vec![source], settings, remember: None }, || {})
     }
 
-    /// Waits for the encoder. See `main` for what happens if the process ends too early.
+    /// Waits for the encoders. See `main` for what happens if the process ends too early.
     pub fn wait_for_end(self: Arc<Self>) {
         self.stop();
         let start = Instant::now();
         while Arc::strong_count(&self) > 1 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
+            assert!(start.elapsed() < Duration::from_secs(5), "an encoder goes on");
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
 
-impl VideoSink for Share {
+/// Where the encoder of a picture delivers to.
+struct Sink {
+    share: Arc<Share>,
+    picture: Arc<Picture>,
+}
+
+impl VideoSink for Sink {
     fn started(&self, width: u32, height: u32, encoder: &str) {
-        let mut s = self.status.lock().unwrap();
+        let mut s = self.picture.status.lock().unwrap();
         s.format = Some((width, height, encoder.to_owned()));
         s.error = None;
         drop(s);
-        (self.repaint)();
+        (self.share.repaint)();
     }
 
     fn packet(&self, packet: VideoPacket) {
-        self.frames.fetch_add(1, Relaxed);
-        self.bytes.fetch_add(packet.data.len() as u64, Relaxed);
+        let Self { share, picture } = self;
+        picture.frames.fetch_add(1, Relaxed);
+        picture.bytes.fetch_add(packet.data.len() as u64, Relaxed);
         // Decoders can only join at keyframes that carry their parameter sets.
         let joinable = packet.key && annexb_has_nal(&packet.data[..packet.data.len().min(256)], NAL_SPS);
         let mut need_key = false;
-        let limit = queue_limit(self.settings.lock().unwrap().fps);
-        for v in self.viewers.lock().unwrap().iter() {
-            let new_epoch = v.skipping.load(Relaxed);
+        let limit = queue_limit(share.settings.lock().unwrap().fps);
+        for v in share.viewers.lock().unwrap().iter() {
+            let Some(lane) = v.lane(picture.number) else { continue };
+            if v.size(picture.number).is_none() {
+                lane.skipping.store(true, Relaxed);
+                continue;
+            }
+            let new_epoch = lane.skipping.load(Relaxed);
             let slow = v.path == Path::WebRelay;
             if new_epoch && !joinable {
                 // Slow relays overflow often, and keyframes are large.
                 let now = now_us();
-                if slow && now > v.key_asked.load(Relaxed) + 3_000_000 {
-                    v.key_asked.store(now, Relaxed);
+                if slow && now > lane.key_asked.load(Relaxed) + 3_000_000 {
+                    lane.key_asked.store(now, Relaxed);
                     need_key = true;
                 }
                 continue;
             }
-            if v.queued() < limit && v.video.try_send((packet.clone(), new_epoch)).is_ok() {
-                v.skipping.store(false, Relaxed);
+            if lane.queued() < limit && lane.video.try_send((packet.clone(), new_epoch)).is_ok() {
+                lane.skipping.store(false, Relaxed);
             } else {
                 if !new_epoch {
-                    v.overruns.fetch_add(1, Relaxed);
+                    lane.overruns.fetch_add(1, Relaxed);
                 }
-                v.skipping.store(true, Relaxed);
-                v.abort_epoch.notify_one();
+                lane.skipping.store(true, Relaxed);
+                lane.abort_epoch.notify_one();
                 need_key |= !slow;
             }
         }
         if need_key {
-            self.request_key();
+            picture.request_key();
         }
     }
 }
 
-async fn write_video(viewer: &Viewer, mut rx: mpsc::Receiver<(VideoPacket, bool)>) -> Result<()> {
-    let mut stream = None;
-    while let Some((packet, new_epoch)) = rx.recv().await {
-        if new_epoch {
-            let mut s = viewer.conn.open_uni().await?;
-            s.write_all(&[proto::STREAM_VIDEO]).await?;
-            stream = Some(s);
+/// Sends the list of pictures, and each of them as streams of its own.
+async fn write_pictures(viewer: &Arc<Viewer>, send: &mut SendStream) -> Result<()> {
+    let mut writers = JoinSet::new();
+    let mut running = Vec::new();
+    loop {
+        tokio::select! {
+            // Also right after joining.
+            _ = viewer.changed.notified() => {}
+            Some(end) = writers.join_next() => match end {
+                Err(e) if e.is_cancelled() => continue,
+                end => {
+                    end??;
+                    continue;
+                }
+            },
         }
-        let Some(s) = &mut stream else { continue };
+        let lanes = viewer.lanes();
+        if viewer.numbered {
+            send.write_all(&proto::message(proto::PICTURES, viewer.pictures_text().as_bytes())).await?;
+        }
+        running.retain(|(lane, writer): &(Arc<Lane>, tokio::task::AbortHandle)| {
+            let stays = lanes.iter().any(|l| Arc::ptr_eq(l, lane));
+            if !stays {
+                writer.abort();
+            }
+            stays
+        });
+        for lane in lanes {
+            if let Some(packets) = lane.take_packets() {
+                let writer = writers.spawn(write_video(viewer.clone(), lane.clone(), packets));
+                running.push((lane, writer));
+            }
+        }
+    }
+}
+
+/// A stream with one epoch of a picture. What has not arrived when this is
+/// dropped is not needed any more.
+struct Epoch(SendStream);
+
+impl Drop for Epoch {
+    fn drop(&mut self) {
+        let _ = self.0.reset(VarInt::from_u32(0));
+    }
+}
+
+async fn write_video(viewer: Arc<Viewer>, lane: Arc<Lane>, mut packets: Packets) -> Result<()> {
+    let mut epoch = None;
+    while let Some((packet, new_epoch)) = packets.recv().await {
+        if new_epoch {
+            // Viewers finish the old one first.
+            drop(epoch.take());
+            let mut s = Epoch(viewer.conn.open_uni().await?);
+            let head = [proto::STREAM_VIDEO, lane.picture];
+            s.0.write_all(if viewer.numbered { &head } else { &head[..1] }).await?;
+            epoch = Some(s);
+        }
+        let Some(Epoch(s)) = &mut epoch else { continue };
         let header = proto::media_header(packet.pts_us, packet.key, packet.data.len());
         let write = async {
             s.write_all(&header).await?;
@@ -504,12 +769,11 @@ async fn write_video(viewer: &Viewer, mut rx: mpsc::Receiver<(VideoPacket, bool)
         };
         let aborted = tokio::select! {
             r = write => { r?; false }
-            _ = viewer.abort_epoch.notified() => true,
+            _ = lane.abort_epoch.notified() => true,
         };
         if aborted {
             // Discards everything still queued for this viewer.
-            let _ = s.reset(VarInt::from_u32(0));
-            stream = None;
+            epoch = None;
         }
     }
     Ok(())
@@ -529,46 +793,98 @@ async fn write_audio(conn: &Connection, mut rx: mpsc::Receiver<AudioPacket>) -> 
 /// How long settings have to stay the same before they are used, so that
 /// dragging a slider or ticking several boxes counts as one change.
 const SETTLE: Duration = Duration::from_millis(300);
+/// How long encoders and sound go on without anybody who needs them.
+const LINGER: Duration = Duration::from_secs(3);
 
-struct Engine {
-    ctl: Arc<VideoCtl>,
-    video: JoinHandle<Result<()>>,
-    audio: Option<AudioTask>,
+/// Keeps a picture encoded as long as somebody needs it.
+struct Encoder {
+    picture: Arc<Picture>,
+    thread: Option<JoinHandle<Result<()>>>,
+    needed: Instant,
+    retry_at: Instant,
+    /// The size that was wanted last, and since when.
+    wanted: (Limit, Instant),
+}
+
+impl Encoder {
+    fn new(picture: Arc<Picture>) -> Self {
+        let now = Instant::now();
+        Self { picture, thread: None, needed: now, retry_at: now, wanted: (Limit::NONE, now) }
+    }
+
+    fn start(&mut self, share: &Arc<Share>, fps: u32) {
+        let picture = self.picture.clone();
+        picture.ctl.stop.store(false, Relaxed);
+        picture.ctl.want_key.store(true, Relaxed);
+        picture.ctl.bitrate.store(share.bitrate(), Relaxed);
+        *picture.ctl.limit.lock().unwrap() = share.limit(picture.number).unwrap_or(share.settings().limit);
+        let sink = Arc::new(Sink { share: share.clone(), picture: picture.clone() });
+        let run = move || platform::run_video(&picture.capture, &VideoConfig { fps }, &picture.ctl, sink);
+        self.thread = Some(std::thread::Builder::new().name("encode".into()).spawn(run).expect("spawn encoder thread"));
+    }
+
+    fn is_running(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    async fn stop(&mut self) {
+        self.picture.ctl.stop.store(true, Relaxed);
+        if let Some(thread) = self.thread.take() {
+            wait_for(&thread).await;
+        }
+    }
+
+    /// Has to be called often. With `restart` viewers stay connected and go on
+    /// with the first picture of a new encoder.
+    async fn update(&mut self, share: &Arc<Share>, fps: u32, restart: bool) {
+        let limit = share.limit(self.picture.number);
+        if limit.is_some() {
+            self.needed = Instant::now();
+        }
+        if let Some(thread) = self.thread.take_if(|t| t.is_finished()) {
+            let error = match thread.join() {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(_) => Some("Encoder abgestürzt".to_owned()),
+            };
+            let mut s = self.picture.status.lock().unwrap();
+            (s.format, s.error) = (None, error);
+            drop(s);
+            // Another frame rate may work right away.
+            self.retry_at = Instant::now() + if restart { Duration::ZERO } else { Duration::from_secs(2) };
+            (share.repaint)();
+        }
+        if !self.is_running() {
+            if limit.is_some() && Instant::now() >= self.retry_at {
+                self.start(share, fps);
+            }
+            return;
+        }
+        if self.needed.elapsed() > LINGER {
+            self.stop().await;
+            self.picture.status.lock().unwrap().format = None;
+            (share.repaint)();
+            return;
+        }
+        if restart {
+            self.stop().await;
+            self.start(share, fps);
+        }
+        self.picture.ctl.bitrate.store(share.bitrate(), Relaxed);
+        // A new viewer says a moment later what it needs. Without the pause
+        // the picture would change twice for everybody.
+        let limit = limit.unwrap_or(self.wanted.0);
+        if limit != self.wanted.0 {
+            self.wanted = (limit, Instant::now());
+        } else if self.wanted.1.elapsed() >= SETTLE {
+            *self.picture.ctl.limit.lock().unwrap() = limit;
+        }
+    }
 }
 
 struct AudioTask {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
-}
-
-impl Engine {
-    fn start(share: &Arc<Share>, capture: &Arc<platform::Capture>, settings: &Settings, bitrate: u32) -> Self {
-        let (ctl, video) = start_video(share, capture, settings.fps, bitrate);
-        Self { ctl, video, audio: AudioTask::start(share, &settings.audio) }
-    }
-
-    /// Viewers stay connected and go on with the first picture of the new encoder.
-    async fn restart_video(&mut self, share: &Arc<Share>, capture: &Arc<platform::Capture>, fps: u32, bitrate: u32) {
-        self.ctl.stop.store(true, Relaxed);
-        wait_for(&self.video).await;
-        (self.ctl, self.video) = start_video(share, capture, fps, bitrate);
-    }
-
-    async fn restart_audio(&mut self, share: &Arc<Share>, selection: &AudioSelection) {
-        if let Some(a) = self.audio.take() {
-            a.stop.store(true, Relaxed);
-            wait_for(&a.thread).await;
-        }
-        share.status.lock().unwrap().audio_error = None;
-        self.audio = AudioTask::start(share, selection);
-    }
-
-    fn stop(&self) {
-        self.ctl.stop.store(true, Relaxed);
-        if let Some(a) = &self.audio {
-            a.stop.store(true, Relaxed);
-        }
-    }
 }
 
 async fn wait_for<T>(thread: &JoinHandle<T>) {
@@ -590,10 +906,26 @@ impl AudioTask {
             .expect("spawn audio thread");
         Some(Self { stop, thread })
     }
+
+    async fn stop(self) {
+        self.stop.store(true, Relaxed);
+        wait_for(&self.thread).await;
+    }
 }
 
-/// A new source on its way. Dropping it closes the picker.
-struct Opening(tokio::task::JoinHandle<Result<platform::Capture>>);
+/// Opens everything, which may need an answer from the user.
+async fn open_all(sources: Vec<SourceId>, remember: Option<String>) -> Result<Vec<(SourceId, Capture)>> {
+    let mut captures = Vec::new();
+    for source in sources {
+        captures.extend(platform::open_source(source, remember.as_deref()).await?.into_iter().map(|c| (source, c)));
+    }
+    ensure!(!captures.is_empty(), "Kein Bild ausgewählt");
+    captures.truncate(MAX_PICTURES);
+    Ok(captures)
+}
+
+/// New sources on their way. Dropping this closes the picker.
+struct Opening(tokio::task::JoinHandle<Result<Vec<(SourceId, Capture)>>>);
 
 impl Opening {
     /// Returns once the picker is being closed, so that the next one waits for it.
@@ -609,32 +941,30 @@ impl Drop for Opening {
     }
 }
 
-/// Runs the encoder only while someone is watching, adapts its bitrate and
+/// Runs encoders and sound only while someone is watching, adapts the bitrate and
 /// follows changed settings.
 async fn supervise(share: Arc<Share>, remember: Option<String>) {
-    let source = share.source();
     let opened = tokio::select! {
-        opened = platform::open_source(source, remember.as_deref()) => opened,
+        opened = open_all(share.sources(), remember) => opened,
         // Dropping the request closes the picker.
         _ = share.stopped.notified() => return,
     };
-    let mut capture = match opened {
-        Ok(c) => share.opened(c),
+    match opened {
+        Ok(captures) => share.opened(captures),
         Err(e) => {
             share.status.lock().unwrap().error = Some(format!("{e:#}"));
             share.stop();
             (share.repaint)();
             return;
         }
-    };
-    let mut engine: Option<Engine> = None;
+    }
+    let mut encoders: Vec<Encoder> = Vec::new();
+    let mut audio: Option<AudioTask> = None;
     let mut last_viewer = Instant::now();
     let mut last_rate = Instant::now();
-    let mut retry_at = Instant::now();
     let mut opening: Option<Opening> = None;
     let mut active = share.settings();
     let mut wanted = active.clone();
-    let mut limit_wanted = (active.limit, Instant::now());
     let mut wanted_since = Instant::now();
     let mut rate = RateControl::new(active.bitrate);
 
@@ -647,12 +977,11 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
 
         let request = share.request.lock().unwrap().take();
         match request {
-            Some(Request::Open(id, remember)) => {
+            Some(Request::Open(sources, remember)) => {
                 if let Some(previous) = opening.take() {
                     previous.cancel().await;
                 }
-                let open = async move { platform::open_source(id, remember.as_deref()).await };
-                opening = Some(Opening(tokio::spawn(open)));
+                opening = Some(Opening(tokio::spawn(open_all(sources, remember))));
             }
             Some(Request::Cancel) => {
                 opening = None;
@@ -661,17 +990,12 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             }
             None => {}
         }
-        let mut new_video = false;
         if opening.as_ref().is_some_and(|o| o.0.is_finished())
             && let Some(mut o) = opening.take()
         {
             match (&mut o.0).await {
-                Ok(Ok(c)) => {
-                    capture = share.opened(c);
-                    retry_at = Instant::now();
-                    new_video = true;
-                }
-                // The previous picture goes on.
+                Ok(Ok(captures)) => share.opened(captures),
+                // The previous pictures go on.
                 Ok(Err(e)) => share.not_opened(format!("{e:#}")),
                 Err(e) => share.not_opened(e.to_string()),
             }
@@ -682,109 +1006,70 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             wanted = now;
             wanted_since = Instant::now();
         }
-        let mut new_audio = false;
+        let (mut new_video, mut new_audio) = (false, false);
         if wanted != active && wanted_since.elapsed() >= SETTLE {
             if wanted.bitrate != active.bitrate {
                 rate = RateControl::new(wanted.bitrate);
             }
-            new_video |= wanted.fps != active.fps;
+            new_video = wanted.fps != active.fps;
             new_audio = wanted.audio != active.audio;
             active = wanted.clone();
         }
 
-        if engine.as_ref().is_some_and(|e| e.video.is_finished()) {
-            let e = engine.take().unwrap();
-            e.stop();
-            let message = match e.video.join() {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(format!("{e:#}")),
-                Err(_) => Some("Encoder abgestürzt".to_owned()),
-            };
-            let mut s = share.status.lock().unwrap();
-            s.format = None;
-            s.error = message;
-            drop(s);
-            // A new source or frame rate may work right away.
-            retry_at = Instant::now() + if new_video { Duration::ZERO } else { Duration::from_secs(2) };
-            (share.repaint)();
+        let pictures = share.pictures.lock().unwrap().clone();
+        let (stay, mut gone): (Vec<_>, Vec<_>) =
+            encoders.into_iter().partition(|e| pictures.iter().any(|p| Arc::ptr_eq(p, &e.picture)));
+        encoders = stay;
+        // Graphics cards only run a few encoders at once, so these end first.
+        gone.iter().for_each(|e| e.picture.ctl.stop.store(true, Relaxed));
+        for e in &mut gone {
+            e.stop().await;
+        }
+        for p in pictures {
+            if !encoders.iter().any(|e| Arc::ptr_eq(&e.picture, &p)) {
+                encoders.push(Encoder::new(p));
+            }
         }
 
-        if engine.is_none() && watched && Instant::now() >= retry_at {
-            if share.viewers.lock().unwrap().iter().all(|v| v.path == Path::OwnRelay) {
-                rate.current = rate.current.min(OWN_RELAY_START);
+        if !encoders.iter().any(Encoder::is_running) {
+            if share.only(Path::OwnRelay) {
+                rate.current = rate.current.min(OWN_RELAY_START / encoders.len().max(1) as u32);
+            } else if !watched {
+                rate = RateControl::new(active.bitrate);
             }
-            engine = Some(Engine::start(&share, &capture, &active, share.cap_bitrate(rate.current)));
-        } else if last_viewer.elapsed() > Duration::from_secs(3)
-            && let Some(e) = engine.take()
-        {
-            e.stop();
-            wait_for(&e.video).await;
-            share.status.lock().unwrap().format = None;
-            rate = RateControl::new(active.bitrate);
-            (share.repaint)();
-        } else if let Some(e) = &mut engine {
-            e.ctl.bitrate.store(share.cap_bitrate(rate.current), Relaxed);
-            // A new viewer says a moment later what it needs. Without the pause
-            // the picture would change twice for everybody.
-            let limit = share.limit().unwrap_or(limit_wanted.0);
-            if limit != limit_wanted.0 {
-                limit_wanted = (limit, Instant::now());
-            } else if limit_wanted.1.elapsed() >= SETTLE {
-                *e.ctl.limit.lock().unwrap() = limit;
+        }
+        // Nobody could receive more anyway.
+        let most = if share.only(Path::WebRelay) { RELAY_BITRATE } else { u32::MAX };
+        share.bitrate.store(rate.current.min(most), Relaxed);
+        for e in &mut encoders {
+            e.update(&share, active.fps, new_video).await;
+        }
+
+        if new_audio || last_viewer.elapsed() > LINGER {
+            if let Some(a) = audio.take() {
+                a.stop().await;
             }
-            if new_audio {
-                e.restart_audio(&share, &active.audio).await;
-            }
-            if new_video {
-                e.restart_video(&share, &capture, active.fps, share.cap_bitrate(rate.current)).await;
-            }
+            share.status.lock().unwrap().audio_error = None;
+        }
+        if watched && audio.is_none() {
+            audio = AudioTask::start(&share, &active.audio);
         }
 
         let elapsed = last_rate.elapsed();
         if elapsed >= Duration::from_secs(1) {
             last_rate = Instant::now();
-            let mut s = share.status.lock().unwrap();
-            s.fps = share.frames.swap(0, Relaxed) as f32 / elapsed.as_secs_f32();
-            s.mbps = share.bytes.swap(0, Relaxed) as f32 * 8e-6 / elapsed.as_secs_f32();
-            drop(s);
-            if let Some(e) = &engine {
-                let (mut overrun, mut backlog) = (false, 0f32);
-                let limit = queue_limit(active.fps) as f32;
-                let viewers = share.viewers.lock().unwrap();
-                let only_relays = viewers.iter().all(|v| v.path == Path::WebRelay);
-                for v in viewers.iter().filter(|v| only_relays || v.path != Path::WebRelay) {
-                    overrun |= v.overruns.swap(0, Relaxed) > 0;
-                    backlog = backlog.max(v.queued() as f32 / limit);
-                }
-                drop(viewers);
-                let bitrate = rate.update(overrun, backlog);
-                e.ctl.bitrate.store(share.cap_bitrate(bitrate), Relaxed);
+            encoders.iter().for_each(|e| e.picture.measure(elapsed.as_secs_f32()));
+            if encoders.iter().any(Encoder::is_running) {
+                let (overrun, backlog) = share.congestion(queue_limit(active.fps));
+                rate.update(overrun, backlog);
                 (share.repaint)();
             }
         }
     }
-    if let Some(e) = engine {
-        e.stop();
+    encoders.iter().for_each(|e| e.picture.ctl.stop.store(true, Relaxed));
+    if let Some(a) = audio {
+        a.stop.store(true, Relaxed);
     }
-}
-
-fn start_video(
-    share: &Arc<Share>,
-    capture: &Arc<platform::Capture>,
-    fps: u32,
-    bitrate: u32,
-) -> (Arc<VideoCtl>, JoinHandle<Result<()>>) {
-    let ctl = Arc::new(VideoCtl::default());
-    ctl.bitrate.store(bitrate, Relaxed);
-    ctl.want_key.store(true, Relaxed);
-    *ctl.limit.lock().unwrap() = share.limit().unwrap_or(share.settings().limit);
-    *share.ctl.lock().unwrap() = ctl.clone();
-    let (share, ctl2, capture) = (share.clone(), ctl.clone(), capture.clone());
-    let video = std::thread::Builder::new()
-        .name("encode".into())
-        .spawn(move || platform::run_video(&capture, &VideoConfig { fps }, &ctl2, share))
-        .expect("spawn encoder thread");
-    (ctl, video)
 }
 
 fn run_audio(share: Weak<Share>, selection: &AudioSelection, stop: &AtomicBool) {
@@ -955,9 +1240,9 @@ mod tests {
         let (host, viewer) = (Node::for_test(&rt, "host"), Node::for_test(&rt, "viewer"));
         let only = |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![] };
         let mut settings = Settings { fps: 30, bitrate: 5_000_000, limit: Limit::NONE, audio: only("firefox") };
-        let source = SourceId::TestPattern(720);
+        let sources = vec![SourceId::TestPattern(720)];
         let share =
-            Share::start(rt.handle(), ShareConfig { source, settings: settings.clone(), remember: None }, || {});
+            Share::start(rt.handle(), ShareConfig { sources, settings: settings.clone(), remember: None }, || {});
         host.set_share(Some(share.clone()));
         let watch = Watch::start(rt.handle(), viewer, host.first_code(), || {});
         watch.set_volume(0.0);
@@ -979,8 +1264,9 @@ mod tests {
             }
             println!("{what}: {} ms", start.elapsed().as_millis());
         };
-        let width = || watch.frame().map_or(0, |f| f.width);
-        wait("start", &|| width() == 1280 && (25.0..35.0).contains(&watch.stats().fps));
+        let width = || size(&watch, 0).0;
+        let fps = || watch.pictures().first().map_or(0.0, |p| p.fps());
+        wait("start", &|| width() == 1280 && (25.0..35.0).contains(&fps()));
         started.set(true);
         wait("silence", &|| watch.audio_packets.load(Relaxed) > 100);
         assert!(watch.take_peak() < 0.01);
@@ -990,10 +1276,10 @@ mod tests {
         wait("sound of another application", &|| watch.take_peak() > 0.2);
         settings.fps = 60;
         share.set_settings(settings.clone());
-        wait("frame rate", &|| watch.stats().fps > 45.0);
-        share.change_source(SourceId::TestPattern(360), None);
-        wait("another picture", &|| width() == 640 && watch.stats().fps > 45.0);
-        assert_eq!((share.status().sources, share.status().picking), (2, false));
+        wait("frame rate", &|| fps() > 45.0);
+        share.change_sources(vec![SourceId::TestPattern(360)], None);
+        wait("another picture", &|| width() == 640 && fps() > 45.0);
+        assert_eq!((share.status().opened, share.status().picking), (2, false));
         settings.bitrate = 3_000_000;
         settings.audio.mode = Mode::Off;
         share.set_settings(settings.clone());
@@ -1002,7 +1288,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs(1));
         assert_eq!(watch.audio_packets.load(Relaxed), packets);
         watch.take_peak();
-        assert_eq!(share.ctl.lock().unwrap().bitrate.load(Relaxed), 3_000_000);
+        assert_eq!(share.pictures.lock().unwrap()[0].ctl.bitrate.load(Relaxed), 3_000_000);
         settings.audio = only("mpv");
         share.set_settings(settings);
         wait("sound again", &|| watch.take_peak() > 0.2);
@@ -1023,7 +1309,8 @@ mod tests {
         let node = |name: &str| Node::for_test(&rt, name);
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
         let mut settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio };
-        let cfg = ShareConfig { source: SourceId::TestPattern(1440), settings: settings.clone(), remember: None };
+        let sources = vec![SourceId::TestPattern(1440)];
+        let cfg = ShareConfig { sources, settings: settings.clone(), remember: None };
         let share = Share::start(rt.handle(), cfg, || {});
         let host = node("host");
         host.set_share(Some(share.clone()));
@@ -1035,13 +1322,14 @@ mod tests {
         };
         // Also notices when the picture takes a detour.
         let sizes = Mutex::new(vec![]);
-        let wait = |what: &str, size: (u32, u32), watches: &[&Arc<Watch>]| {
+        let format = || share.status().pictures.first()?.format.clone();
+        let wait = |what: &str, wanted: (u32, u32), watches: &[&Arc<Watch>]| {
             let start = Instant::now();
             let mut good = 0;
             while good < 12 {
-                let encoded = share.status().format.map(|(w, h, _)| (w, h));
-                let shown = |w: &&Arc<Watch>| w.frame().map(|f| (f.width, f.height)) == Some(size);
-                good = if encoded == Some(size) && watches.iter().all(shown) { good + 1 } else { 0 };
+                let encoded = format().map(|(w, h, _)| (w, h));
+                let shown = |w: &&Arc<Watch>| size(w, 0) == wanted;
+                good = if encoded == Some(wanted) && watches.iter().all(shown) { good + 1 } else { 0 };
                 let mut sizes = sizes.lock().unwrap();
                 if encoded.is_some() && sizes.last() != Some(&encoded) {
                     sizes.push(encoded);
@@ -1067,10 +1355,129 @@ mod tests {
         wait("only the smaller screen is left", (1920, 1080), &[&a]);
         a.set_limit(Limit(1080, 1920));
         wait("upright screen", (1080, 608), &[&a]);
-        println!("encoder: {:?}", share.status().format);
+        println!("encoder: {:?}", format());
         let widths: Vec<_> = sizes.lock().unwrap().iter().map(|s| s.unwrap().0).collect();
         assert_eq!(widths, [1920, 2560, 1280, 2560, 1920, 1080]);
         a.stop();
+        host.set_share(None);
+        share.wait_for_end();
+    }
+
+    /// What a viewer sees of one of the pictures.
+    #[cfg(target_os = "linux")]
+    fn size(watch: &crate::watch::Watch, picture: usize) -> (u32, u32) {
+        let frame = watch.pictures().get(picture).and_then(|p| p.frame());
+        frame.map_or((0, 0), |f| (f.width, f.height))
+    }
+
+    /// Like version 0.3, which knows neither numbers nor lists. Reports the widths it gets.
+    #[cfg(target_os = "linux")]
+    async fn old_viewer(
+        [node, host]: [Arc<crate::net::Node>; 2],
+        token: proto::Token,
+        widths: Arc<Mutex<Vec<u32>>>,
+    ) -> Result<()> {
+        let conn = node.ep.connect(host.ep.addr(), proto::ALPN_1).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        proto::write_hello(&mut send, &token, "old").await?;
+        proto::read_name(&mut recv).await?;
+        let mut decoder = platform::Decoder::new(Box::new(move |frame| {
+            let mut widths = widths.lock().unwrap();
+            if widths.last() != Some(&frame.width) {
+                widths.push(frame.width);
+            }
+        }))?;
+        let mut others = Vec::new();
+        loop {
+            let mut stream = conn.accept_uni().await?;
+            let mut kind = [0];
+            stream.read_exact(&mut kind).await?;
+            if kind[0] != proto::STREAM_VIDEO {
+                others.push(stream);
+                continue;
+            }
+            while let Some((pts_us, key, data)) = proto::read_media(&mut stream, proto::STREAM_VIDEO).await? {
+                decoder.decode(&VideoPacket { pts_us, key, data })?;
+            }
+        }
+    }
+
+    /// Run by ci/e2e-linux.sh. Slow and small, so that any computer can keep up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs an encoder"]
+    fn several_pictures_come_and_go() {
+        use crate::{friends::Friend, net::Node, watch::*};
+        let rt = crate::runtime();
+        let node = |name: &str| Node::for_test(&rt, name);
+        let host = node("host");
+        let mut friends = ["Anna", "Ben", "Cleo"].map(|name| Friend::new(name.into()));
+        friends[1].first_only = true;
+        host.friends.set(friends.to_vec());
+        let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
+        let settings = Settings { fps: 10, bitrate: 1_500_000, limit: Limit::NONE, audio };
+        let [p360, p480, p540, p720] = [360, 480, 540, 720].map(SourceId::TestPattern);
+        let cfg = ShareConfig { sources: vec![p360, p720], settings, remember: None };
+        let share = Share::start(rt.handle(), cfg, || {});
+        host.set_share(Some(share.clone()));
+        let watches = [0, 1].map(|i| Watch::new(host.code(&friends[i]), || {}));
+        for (watch, name) in watches.iter().zip(["anna", "ben"]) {
+            rt.spawn(run(watch.clone(), node(name)));
+        }
+        let [anna, ben] = &watches;
+        let old = Arc::new(Mutex::new(Vec::new()));
+        let old_viewer = old_viewer([node("cleo"), host.clone()], friends[2].token, old.clone());
+        let old_task = rt.spawn(async { println!("the old viewer has left: {:?}", old_viewer.await) });
+
+        let heights = |watch: &Watch| (0..watch.pictures().len()).map(|i| size(watch, i).1).collect::<Vec<_>>();
+        let encoded = || share.status().pictures.iter().map(|p| p.format.is_some()).collect::<Vec<_>>();
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                let seen = watches.each_ref().map(|w| (w.status(), heights(w)));
+                assert!(start.elapsed() < Duration::from_secs(20), "{what}: {seen:?} {:?} {:?}", old, share.status());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!("{what}: {} ms", start.elapsed().as_millis());
+        };
+        wait("both", &|| heights(anna) == [360, 720] && heights(ben) == [360] && *old.lock().unwrap() == [640]);
+        let names: Vec<_> = anna.pictures().iter().map(|p| (p.number, p.name())).collect();
+        assert_eq!(names, [(1, "Bild 1".into()), (2, "Bild 2".into())]);
+
+        // Another picture takes the place of the first one. The second one just goes on.
+        let second = (share.pictures.lock().unwrap()[1].clone(), anna.pictures()[1].clone());
+        let skipped = second.1.skipped();
+        share.change_sources(vec![p540, p720], None);
+        wait("another first one", &|| heights(anna) == [540, 720] && heights(ben) == [540]);
+        wait("the old viewer follows", &|| *old.lock().unwrap() == [640, 960]);
+        assert!(Arc::ptr_eq(&second.0, &share.pictures.lock().unwrap()[1]));
+        assert!(Arc::ptr_eq(&second.1, &anna.pictures()[1]));
+        assert_eq!((anna.pictures()[0].number, second.1.skipped()), (1, skipped));
+        assert_eq!(encoded(), [true, true]);
+
+        // Nobody needs the second one for a while.
+        anna.set_wanted(&second.1, false);
+        wait("only the first one is encoded", &|| encoded() == [true, false]);
+        let last = second.1.frame().unwrap();
+        anna.set_wanted(&second.1, true);
+        wait("both again", &|| encoded() == [true, true] && !Arc::ptr_eq(&last, &second.1.frame().unwrap()));
+
+        // Swapped, and one more in between.
+        share.change_sources(vec![p720, p480, p540], None);
+        wait("three", &|| heights(anna) == [720, 480, 540] && heights(ben) == [720]);
+        wait("the old viewer gets the first one", &|| *old.lock().unwrap() == [640, 960, 1280]);
+        assert_eq!(anna.pictures().iter().map(|p| p.number).collect::<Vec<_>>(), [2, 3, 1]);
+        friends[1].first_only = false;
+        host.friends.set(friends.to_vec());
+        host.recheck();
+        wait("Ben may see everything", &|| heights(ben) == [720, 480, 540]);
+        share.change_sources(vec![p480], None);
+        wait("one is left", &|| heights(anna) == [480] && heights(ben) == [480] && encoded() == [true]);
+
+        assert_eq!(share.viewers().len(), 3);
+        assert!(!old_task.is_finished());
+        watches.iter().for_each(|w| w.stop());
+        old_task.abort();
         host.set_share(None);
         share.wait_for_end();
     }
@@ -1089,7 +1496,7 @@ mod tests {
         let (host, viewer) = (Node::for_test(&rt, "host"), Node::for_test(&rt, "viewer"));
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
         let settings = Settings { fps: 30, bitrate: 3_000_000, limit: Limit::NONE, audio };
-        let cfg = ShareConfig { source: SourceId::TestPattern(360), settings, remember: None };
+        let cfg = ShareConfig { sources: vec![SourceId::TestPattern(360)], settings, remember: None };
         let share = Share::start(rt.handle(), cfg, || {});
         host.set_share(Some(share.clone()));
         let watch = Watch::start(rt.handle(), viewer, host.first_code(), || {});
@@ -1106,7 +1513,7 @@ mod tests {
             }
             println!("{what}: {} ms", start.elapsed().as_millis());
         };
-        wait("picture", &|| watch.frame().is_some());
+        wait("picture", &|| size(&watch, 0).0 > 0);
         watch.remote.ask();
         wait("refused", &|| watch.remote.phase() == Phase::Off(Some(Reason::Refused)));
         share.remote.attend();

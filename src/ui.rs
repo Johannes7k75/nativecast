@@ -6,14 +6,15 @@ use crate::{
     friends::{self, Friend, Friends},
     grab::Grab,
     instance::{self, Call, Claim},
+    media::Frame,
     net::{self, Node},
-    platform::{self, Limit, Source},
+    platform::{self, Limit, Source, SourceId},
     profile::{self, Profile},
     proto::{ShareCode, Token},
     remote::{Phase, Policy},
     render::VideoRenderer,
-    share::{FPS, HEIGHTS, MBIT, Settings, Share, ShareConfig, check_height},
-    watch::{Watch, WatchStatus},
+    share::{FPS, HEIGHTS, MAX_PICTURES, MBIT, Settings, Share, ShareConfig, check_height},
+    watch::{Picture, Watch, WatchStatus},
     web,
 };
 use eframe::{
@@ -21,7 +22,7 @@ use eframe::{
         self, Align2, Color32, Key, Rect, RichText, Sense, UserAttentionType, Vec2, ViewportCommand,
         containers::menu::{MenuButton, MenuConfig},
     },
-    egui_glow,
+    egui_glow, glow,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -38,14 +39,48 @@ const TITLE: &str = "nativecast";
 const BAR_HEIGHT: f32 = 44.0;
 /// Below this width the numbers would cover the buttons.
 const WIDE_BAR: f32 = 860.0;
+const SEVERAL_HINT: &str = "Bei vielen Desktops kannst du dort auch mehrere Bildschirme auf einmal wählen.";
 /// A request may appear right under a click that was meant for something else.
 const THINK: Duration = Duration::from_millis(700);
+/// The shape of a picture that has not arrived yet.
+const WIDE: Vec2 = Vec2::new(16.0, 9.0);
 
+/// One host and all of its pictures.
 struct Tile {
     watch: Arc<Watch>,
-    renderer: Arc<Mutex<VideoRenderer>>,
+    /// For each picture, by its number.
+    renderers: Vec<(u8, Arc<Mutex<VideoRenderer>>)>,
     remembered: bool,
 }
+
+impl Tile {
+    fn new(watch: Arc<Watch>) -> Self {
+        Self { watch, renderers: Vec::new(), remembered: false }
+    }
+
+    fn renderer(&mut self, picture: u8) -> Arc<Mutex<VideoRenderer>> {
+        if let Some((_, known)) = self.renderers.iter().find(|(number, _)| *number == picture) {
+            return known.clone();
+        }
+        let new = Arc::<Mutex<VideoRenderer>>::default();
+        self.renderers.push((picture, new.clone()));
+        new
+    }
+
+    /// Frees the memory of all pictures but these.
+    fn keep(&mut self, pictures: &[Arc<Picture>], gl: Option<&Arc<glow::Context>>) {
+        self.renderers.retain(|(number, renderer)| {
+            let stays = pictures.iter().any(|p| p.number == *number);
+            if let Some(gl) = gl.filter(|_| !stays) {
+                renderer.lock().unwrap().destroy(gl);
+            }
+            stays
+        });
+    }
+}
+
+/// A picture together with what it looks like at the moment.
+type Seen = (Arc<Picture>, Option<Arc<Frame>>);
 
 /// What the line below the profile menu is asking for.
 #[derive(Clone, Copy, PartialEq)]
@@ -89,7 +124,8 @@ pub struct App {
     copied: Option<(Token, Instant)>,
     name: String,
     sources: Vec<Source>,
-    source: usize,
+    /// The ones that are ticked.
+    selected: Vec<SourceId>,
     audio_sources: Vec<String>,
     audio: AudioSelection,
     audio_input: String,
@@ -100,8 +136,8 @@ pub struct App {
     renew: Option<Renew>,
     /// Restore token of a picture that differs from the one in the profile.
     new_source: Option<String>,
-    /// Compared with `ShareStatus::sources`.
-    seen_sources: u32,
+    /// Compared with `ShareStatus::opened`.
+    seen_opened: u32,
     fps: u32,
     mbit: u32,
     /// Largest height we transmit, 0 for the original size.
@@ -118,13 +154,15 @@ pub struct App {
     title: String,
     grab: Grab,
     /// Since when we control another computer.
-    control: Option<Instant>,
+    control: Option<(Arc<Watch>, Instant)>,
     /// Address of the page for viewers without the app.
     web_url: String,
     code_input: String,
     code_error: Option<String>,
     tiles: Vec<Tile>,
-    zoomed: Option<usize>,
+    /// The only host that is shown, and its only picture. If there is none with
+    /// that number, all pictures of the host are shown.
+    zoomed: Option<(usize, u8)>,
     menu: bool,
     fullscreen: bool,
     last_motion: Instant,
@@ -197,6 +235,7 @@ impl App {
         }
         platform::set_parent_window(app.rt.handle(), cc);
         app.sources = platform::list_sources();
+        app.selected = app.sources.iter().take(1).map(|s| s.id).collect();
         app.select_profile(app.cfg.get("last_profile").and_then(|name| profile::find(&app.profiles, name)));
         app.audio_sources = platform::list_audio_sources();
         let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
@@ -224,7 +263,7 @@ impl App {
             copied: None,
             name: cfg.get("name").map(str::to_owned).unwrap_or_else(crate::default_name),
             sources: Vec::new(),
-            source: 0,
+            selected: Vec::new(),
             audio_sources: Vec::new(),
             audio: AudioSelection::default(),
             audio_input: String::new(),
@@ -235,7 +274,7 @@ impl App {
             renew: None,
             web_url: cfg.get("web_url").unwrap_or_default().to_owned(),
             new_source: None,
-            seen_sources: 0,
+            seen_opened: 0,
             fps: cfg.get_num("fps").unwrap_or(60).clamp(*FPS.start(), *FPS.end()),
             mbit: cfg.get_num("mbit").unwrap_or(15).clamp(*MBIT.start(), *MBIT.end()),
             height: check_height(cfg.get_num("height").unwrap_or(0)),
@@ -288,17 +327,39 @@ impl App {
         self.node.lock().unwrap().as_ref()?.as_ref().ok().cloned()
     }
 
+    /// What is chosen, in the order of the list.
+    fn chosen(&self) -> Vec<&Source> {
+        self.sources.iter().filter(|s| self.selected.contains(&s.id)).collect()
+    }
+
+    fn chosen_ids(&self) -> Vec<SourceId> {
+        self.chosen().iter().map(|s| s.id).collect()
+    }
+
+    /// The names of what friends get to see. The first one is special, because
+    /// that is all that some of them get.
+    fn picture_names(&self) -> Vec<String> {
+        let pictures = self.share.as_ref().map(|s| s.status().pictures).unwrap_or_default();
+        if pictures.is_empty() {
+            return self.chosen().into_iter().map(short_label).collect();
+        }
+        pictures.into_iter().map(|p| p.name).collect()
+    }
+
     fn start_share(&mut self, ctx: &egui::Context) {
-        let (Some(node), Some(source)) = (self.node(), self.sources.get(self.source)) else { return };
+        let (Some(node), sources) = (self.node(), self.chosen_ids()) else { return };
+        if sources.is_empty() {
+            return;
+        }
         let used = self.profile.map(|i| &self.profiles[i]);
         let new = self.new_source.take();
         self.renew = used.filter(|_| !cfg!(windows)).map(|p| match new {
             Some(_) => Renew::Unsaved,
             None => Renew::Profile(p.name.clone()),
         });
-        let remember = used.map(|p| new.unwrap_or_else(|| p.source.clone()));
-        let cfg = ShareConfig { source: source.id, settings: self.settings(), remember };
-        self.seen_sources = 0;
+        let remember = used.map(|p| new.or_else(|| p.sources.first().cloned()).unwrap_or_default());
+        let cfg = ShareConfig { sources, settings: self.settings(), remember };
+        self.seen_opened = 0;
         self.share_error = None;
         let ctx = ctx.clone();
         let share = Share::start(self.rt.handle(), cfg, move || ctx.request_repaint());
@@ -324,11 +385,11 @@ impl App {
         self.share = None;
     }
 
-    /// Linux: lets the user pick another picture for the running stream.
-    fn change_picture(&mut self, share: &Share) {
+    /// Linux: lets the user pick other pictures for the running stream.
+    fn change_pictures(&mut self, share: &Share) {
         // Only a profile has a place for the restore token.
         self.renew = self.profile.map(|_| Renew::Unsaved);
-        share.change_source(share.source(), self.profile.map(|_| String::new()));
+        share.change_sources(share.sources(), self.profile.map(|_| String::new()));
     }
 
     fn start_watch(&mut self, ctx: &egui::Context, code: ShareCode) {
@@ -356,7 +417,7 @@ impl App {
                 std::mem::replace(&mut self.tiles[i].watch, watch).stop();
                 self.tiles[i].remembered = false;
             }
-            None => self.tiles.push(Tile { watch, renderer: Default::default(), remembered: false }),
+            None => self.tiles.push(Tile::new(watch)),
         }
         self.code_input.clear();
         self.code_error = None;
@@ -437,10 +498,11 @@ impl App {
             );
         }
         let viewers = self.share.as_ref().map(|s| s.viewers()).unwrap_or_default();
+        let pictures = self.picture_names();
         for old in &before {
             let watching = viewers.iter().any(|v| v.token == old.token);
             if let Some(f) = list.iter_mut().find(|f| f.token == old.token) {
-                self.friend_rows(ui, f, watching);
+                self.friend_rows(ui, f, watching, &pictures);
             }
             let about = [AskFriend::Rename, AskFriend::Renew, AskFriend::Remove].map(|ask| Some(ask(old.token)));
             if about.contains(&self.ask_friend) {
@@ -480,7 +542,7 @@ impl App {
         }
     }
 
-    fn friend_rows(&mut self, ui: &mut egui::Ui, f: &mut Friend, watching: bool) {
+    fn friend_rows(&mut self, ui: &mut egui::Ui, f: &mut Friend, watching: bool, pictures: &[String]) {
         let code = ShareCode { id: self.id, token: f.token };
         let shared = f.name == friends::SHARED;
         let unsent = self.unsent.contains(&f.token);
@@ -541,6 +603,19 @@ impl App {
                 });
             });
         });
+        if f.watch && (pictures.len() > 1 || f.first_only) {
+            ui.horizontal(|ui| {
+                ui.label("Sieht:");
+                let first = pictures.first().map_or("das erste Bild".into(), |name| shorten(name, 30));
+                let text = |first_only| if first_only { format!("nur {first}") } else { "alle Bilder".into() };
+                let combo = egui::ComboBox::from_id_salt(("pictures", f.token)).selected_text(text(f.first_only));
+                combo.show_ui(ui, |ui| {
+                    for first_only in [false, true] {
+                        ui.selectable_value(&mut f.first_only, first_only, text(first_only));
+                    }
+                });
+            });
+        }
         if f.watch && f.control == Policy::Accept {
             let text = "Kann sofort deinen PC bedienen, ohne dass du zustimmst: Maus, Tastatur und kopierten Text.";
             ui.colored_label(WARN, text);
@@ -622,37 +697,39 @@ impl App {
         (self.audio, self.fps, self.mbit, self.height) = (p.audio, p.fps, p.mbit, p.height);
         if let Some(share) = self.share.as_ref().filter(|_| !cfg!(windows))
             && other_picture
-            && !p.source.is_empty()
+            && let Some(token) = p.sources.first()
         {
-            share.change_source(share.source(), Some(p.source.clone()));
+            share.change_sources(share.sources(), Some(token.clone()));
             self.renew = Some(Renew::Profile(p.name.clone()));
         }
-        if cfg!(windows) && !p.source.is_empty() {
+        if cfg!(windows) && !p.sources.is_empty() {
             // Without a match nothing is selected, rather than something wrong.
-            self.source = platform::find_source(&self.sources, &p.source).unwrap_or(usize::MAX);
+            self.selected = self.find_ids(&p.sources);
         }
+    }
+
+    /// The sources of a profile that are available, in the order of the list.
+    fn find_ids(&self, keys: &[String]) -> Vec<SourceId> {
+        let found: Vec<_> = keys.iter().filter_map(|key| platform::find_source(&self.sources, key)).collect();
+        let all = self.sources.iter().enumerate();
+        all.filter(|(i, _)| found.contains(i)).map(|(_, s)| s.id).collect()
     }
 
     /// The current settings under a name.
     fn as_profile(&self, name: String) -> Profile {
-        let saved = self.profile.map(|i| self.profiles[i].source.clone()).unwrap_or_default();
-        let source = match self.sources.get(self.source) {
-            Some(s) if cfg!(windows) => s.key.clone(),
-            _ => self.new_source.clone().unwrap_or(saved),
+        let saved = self.profile.map(|i| self.profiles[i].sources.clone()).unwrap_or_default();
+        let sources = match &self.new_source {
+            Some(token) => profile::token_sources(token.clone()),
+            // A window that only changed its title is still the same, and a monitor
+            // that is switched off should be there again next time.
+            None if !cfg!(windows) || self.find_ids(&saved) == self.chosen_ids() => saved,
+            None => self.chosen().iter().map(|s| s.key.clone()).collect(),
         };
-        Profile { name, source, audio: self.audio.clone(), fps: self.fps, mbit: self.mbit, height: self.height }
+        Profile { name, sources, audio: self.audio.clone(), fps: self.fps, mbit: self.mbit, height: self.height }
     }
 
     fn profile_changed(&self) -> bool {
-        self.profile.is_some_and(|i| {
-            let saved = &self.profiles[i];
-            let mut now = self.as_profile(saved.name.clone());
-            // A window that only changed its title is still the same.
-            if platform::find_source(&self.sources, &saved.source) == Some(self.source) {
-                now.source.clone_from(&saved.source);
-            }
-            now != *saved
-        })
+        self.profile.is_some_and(|i| self.as_profile(self.profiles[i].name.clone()) != self.profiles[i])
     }
 
     fn save_profile(&mut self) {
@@ -666,12 +743,12 @@ impl App {
     /// The portal hands out a new token for every source it opens.
     fn renew_source(&mut self) {
         let Some(status) = self.share.as_ref().map(|s| s.status()) else { return };
-        if status.sources != self.seen_sources {
-            self.seen_sources = status.sources;
+        if status.opened != self.seen_opened {
+            self.seen_opened = status.opened;
             let token = status.restore_token.unwrap_or_default();
             match self.renew.take() {
                 Some(Renew::Profile(name)) => {
-                    profile::set_source(&mut self.cfg, &name, token);
+                    profile::set_token(&mut self.cfg, &name, token);
                     self.profiles = profile::load(&self.cfg);
                 }
                 Some(Renew::Unsaved) => self.new_source = Some(token),
@@ -752,7 +829,7 @@ impl App {
                             let mut new = self.as_profile(name.clone());
                             if !cfg!(windows) {
                                 // A token belongs to one profile, because it works only once.
-                                new.source = self.new_source.take().unwrap_or_default();
+                                new.sources = profile::token_sources(self.new_source.take().unwrap_or_default());
                             }
                             self.profiles.push(new);
                             self.profile = Some(self.profiles.len() - 1);
@@ -784,15 +861,15 @@ impl App {
                     if ui.button("Abbrechen").clicked() {
                         share.cancel_change();
                     }
-                } else if ui.button("Anderes Bild wählen").clicked() {
-                    self.change_picture(&share);
+                } else if ui.button("Anderes Bild wählen").on_hover_text(SEVERAL_HINT).clicked() {
+                    self.change_pictures(&share);
                 }
             });
             return;
         }
         if !cfg!(windows) {
-            let source = |i: usize| self.new_source.as_ref().unwrap_or(&self.profiles[i].source);
-            let remembered = self.profile.filter(|&i| !source(i).is_empty());
+            let new = self.new_source.as_ref().map(|token| !token.is_empty());
+            let remembered = self.profile.filter(|&i| new.unwrap_or(!self.profiles[i].sources.is_empty()));
             ui.horizontal(|ui| match (remembered, self.profile) {
                 (Some(i), _) => {
                     ui.label("Wie beim letzten Mal");
@@ -800,54 +877,76 @@ impl App {
                         ui.button("Neu wählen").on_hover_text("Beim nächsten Start fragt der Systemdialog wieder");
                     if button.clicked() {
                         self.new_source = None;
-                        self.profiles[i].source.clear();
+                        self.profiles[i].sources.clear();
                         profile::save(&mut self.cfg, &self.profiles);
                     }
                 }
                 (None, Some(_)) => {
-                    ui.label("Auswahl im Systemdialog, wird im Profil gemerkt");
+                    ui.label("Auswahl im Systemdialog, wird im Profil gemerkt").on_hover_text(SEVERAL_HINT);
                 }
                 _ => {
-                    ui.label("Auswahl im Systemdialog");
+                    ui.label("Auswahl im Systemdialog").on_hover_text(SEVERAL_HINT);
                 }
             });
             return;
         }
-        let label = |s: &Source| shorten(&s.label, 42);
-        let selected = self.sources.get(self.source).map_or("Bitte wählen".into(), label);
-        let combo = egui::ComboBox::from_id_salt("source").width(width).selected_text(selected);
-        let response = combo.show_ui(ui, |ui| {
-            for (i, s) in self.sources.iter().enumerate() {
-                ui.selectable_value(&mut self.source, i, label(s));
-            }
-        });
-        if response.response.clicked() {
-            let current = self.sources.get(self.source).map(|s| s.id);
+        let text = match &self.chosen()[..] {
+            [] => "Bitte wählen".to_owned(),
+            [source] => source.label.clone(),
+            several => several.iter().map(|s| short_label(s)).collect::<Vec<_>>().join(" + "),
+        };
+        if stay_open_menu(ui, width, &text, |ui| self.source_menu(ui)).clicked() {
             self.sources = platform::list_sources();
-            self.source = self.sources.iter().position(|s| Some(s.id) == current).unwrap_or(usize::MAX);
+            // Windows that are closed by now.
+            self.selected = self.chosen_ids();
         }
     }
 
-    fn audio_row(&mut self, ui: &mut egui::Ui, width: f32) {
-        let stay_open = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        let text = egui::Button::new(self.audio.summary()).truncate().right_text(" ").min_size(Vec2::new(width, 0.0));
-        let button = ui.scope(|ui| {
-            ui.set_max_width(width);
-            MenuButton::from_button(text).config(stay_open).ui(ui, |ui| self.audio_menu(ui, width)).0
+    /// Several of these can be ticked, viewers then see them side by side.
+    fn source_menu(&mut self, ui: &mut egui::Ui) {
+        ui.weak("Hak alles an, was deine Freunde gleichzeitig sehen sollen:");
+        let count = self.chosen().len();
+        egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            let (monitors, windows): (Vec<_>, Vec<_>) =
+                self.sources.iter().partition(|s| s.key.starts_with("monitor:"));
+            for (title, list) in [("Monitore", monitors), ("Fenster", windows)] {
+                if list.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(title).strong());
+                for source in list {
+                    let mut on = self.selected.contains(&source.id);
+                    let blocked = match on {
+                        true if count == 1 && self.share.is_some() => {
+                            Some("Etwas muss zu sehen sein. Hak erst etwas anderes an.")
+                        }
+                        false if count >= MAX_PICTURES => Some("Mehr geht nicht gleichzeitig."),
+                        _ => None,
+                    };
+                    let checkbox = egui::Checkbox::new(&mut on, shorten(&source.label, 40));
+                    let mut response = ui.add_enabled(blocked.is_none(), checkbox);
+                    if let Some(reason) = blocked {
+                        response = response.on_disabled_hover_text(reason);
+                    }
+                    if response.changed() {
+                        self.selected.retain(|id| *id != source.id);
+                        self.selected.extend(on.then_some(source.id));
+                    }
+                }
+            }
         });
-        // The same arrow as in the profile list, which no font contains.
-        let center = button.inner.rect.right_center() - Vec2::new(16.0, 0.0);
-        let arrow = [Vec2::new(-5.0, -3.0), Vec2::new(5.0, -3.0), Vec2::new(0.0, 3.0)].map(|v| center + v);
-        let color = ui.visuals().text_color();
-        ui.painter().add(egui::Shape::convex_polygon(arrow.to_vec(), color, egui::Stroke::NONE));
-        if button.inner.clicked() {
+    }
+
+    fn audio_row(&mut self, ui: &mut egui::Ui, width: f32) {
+        let text = self.audio.summary();
+        if stay_open_menu(ui, width, &text, |ui| self.audio_menu(ui)).clicked() {
             self.audio_sources = platform::list_audio_sources();
         }
     }
 
     /// What is transmitted, and one list of sources that fits to it.
-    fn audio_menu(&mut self, ui: &mut egui::Ui, width: f32) {
-        ui.set_width(width);
+    fn audio_menu(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (mode, name) in [(Mode::System, "Ganzes System"), (Mode::Only, "Nur Auswahl"), (Mode::Off, "Kein Ton")]
             {
@@ -990,7 +1089,11 @@ impl App {
                 ui.end_row();
             }
         });
-        ui.weak("Upload-Bedarf: Qualität × Zuschauer. Bei Engpässen wird automatisch reduziert.");
+        let need = match self.picture_names().len() as u32 {
+            0 | 1 => "Upload-Bedarf: Qualität × Zuschauer.".to_owned(),
+            n => format!("Upload-Bedarf: {} Mbit/s je Zuschauer ({n} Bilder × {}).", n * self.mbit, self.mbit),
+        };
+        ui.weak(need + " Bei Engpässen wird automatisch reduziert.");
         // On Linux our own playback is never part of the stream.
         if cfg!(windows) && self.audio.mode == Mode::System && !self.tiles.is_empty() {
             ui.colored_label(
@@ -998,19 +1101,17 @@ impl App {
                 "Du schaust gerade selbst zu: Wähle beim Ton nur bestimmte Programme, sonst hören andere ein Echo.",
             );
         }
-        let source = self.sources.get(self.source).is_some();
-        if !source && self.profile.is_some() {
+        if self.selected.is_empty() && self.profile.is_some() {
             ui.colored_label(WARN, "Das Bild dieses Profils ist gerade nicht verfügbar. Bitte wähle ein anderes.");
         }
     }
 
     fn share_setup(&mut self, ui: &mut egui::Ui) {
         self.settings_rows(ui);
-        let source = self.sources.get(self.source).is_some();
         if let Some(e) = &self.share_error {
             ui.colored_label(BAD, e);
         }
-        let ready = self.node().is_some() && source;
+        let ready = self.node().is_some() && !self.chosen().is_empty();
         let button = egui::Button::new(RichText::new("Stream starten").strong().color(Color32::WHITE)).fill(ACCENT);
         let clicked =
             ui.vertical_centered_justified(|ui| ui.add_enabled(ready, button.min_size(Vec2::new(0.0, 34.0))).clicked());
@@ -1047,17 +1148,23 @@ impl App {
             self.stop_share();
         }
         self.nobody_hint(ui);
-        match (&status.error, &status.format) {
-            (Some(e), _) => {
-                ui.colored_label(BAD, e);
+        if status.pictures.iter().all(|p| p.format.is_none() && p.error.is_none()) {
+            ui.weak("Bereit. Encoder läuft erst, wenn jemand zuschaut.");
+        } else {
+            for p in &status.pictures {
+                let name = if status.pictures.len() > 1 { shorten(&p.name, 24) } else { "Live".into() };
+                match (&p.error, &p.format) {
+                    (Some(e), _) => ui.colored_label(BAD, format!("{name}: {e}")),
+                    (None, Some((w, h, _))) => {
+                        ui.colored_label(GOOD, format!("{name}: {w}×{h}, {:.0} fps, {:.1} Mbit/s", p.fps, p.mbps))
+                    }
+                    (None, None) => ui.weak(format!("{name}: sieht gerade niemand")),
+                };
             }
-            (None, Some((w, h, encoder))) => {
-                ui.colored_label(GOOD, format!("Live: {w}×{h}, {:.0} fps, {:.1} Mbit/s", status.fps, status.mbps));
-                ui.weak(encoder);
-            }
-            _ => {
-                ui.weak("Bereit. Encoder läuft erst, wenn jemand zuschaut.");
-            }
+        }
+        // It is the same for all of them.
+        if let Some((_, _, encoder)) = status.pictures.iter().find_map(|p| p.format.as_ref()) {
+            ui.weak(encoder);
         }
         if let Some(e) = &status.audio_error {
             ui.colored_label(WARN, format!("Ton: {e}"));
@@ -1080,11 +1187,10 @@ impl App {
             ui.colored_label(WARN, format!("Bild nicht gewechselt: {e}"));
         }
         share.set_settings(self.settings());
-        // Linux has only one entry, there `change_picture` asks the portal.
-        if let Some(source) = self.sources.get(self.source)
-            && source.id != share.source()
-        {
-            share.change_source(source.id, None);
+        // Linux has only one entry, there `change_pictures` asks the portal.
+        let sources = self.chosen_ids();
+        if !sources.is_empty() && sources != share.sources() {
+            share.change_sources(sources, None);
         }
     }
 
@@ -1147,19 +1253,27 @@ impl App {
     fn videos(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let mut area = ui.max_rect();
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
+        let pictures: Vec<_> = self.tiles.iter().map(|t| t.watch.pictures()).collect();
+        for (tile, pictures) in self.tiles.iter_mut().zip(&pictures) {
+            tile.keep(pictures, frame.gl());
+        }
+        // Without a connection the picture may still come back.
+        if let ([only], Some((_, number))) = (&pictures[..], self.zoomed)
+            && !only.is_empty()
+            && only.iter().all(|p| p.number != number)
+        {
+            self.zoomed = None;
+        }
         let controlled = self.controlled();
         // The bar must not cover the picture then, so it gets its own place.
         let bar = Rect::from_min_max(egui::pos2(area.left(), area.bottom() - BAR_HEIGHT), area.max);
         if controlled.is_some() && !self.fullscreen {
             area.max.y -= BAR_HEIGHT;
         }
-        let shown: Vec<usize> = match controlled.or(self.zoomed) {
-            Some(i) if i < self.tiles.len() => vec![i],
-            _ => (0..self.tiles.len()).collect(),
+        let shown: Vec<usize> = match controlled.or(self.zoomed.map(|(i, _)| i)) {
+            Some(i) => vec![i],
+            None => (0..self.tiles.len()).collect(),
         };
-        let columns = (shown.len() as f32).sqrt().ceil() as usize;
-        let rows = shown.len().div_ceil(columns.max(1));
-        let cell = Vec2::new(area.width() / columns as f32, area.height() / rows as f32);
 
         let moved = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. });
         if ui.input(|i| i.events.iter().any(moved) || i.pointer.any_down()) {
@@ -1177,27 +1291,57 @@ impl App {
         }
 
         let mut close = None;
-        for (n, &i) in shown.iter().enumerate() {
-            let min = area.min + Vec2::new((n % columns) as f32 * cell.x, (n / columns) as f32 * cell.y);
-            let rect = Rect::from_min_size(min, cell);
-            let response = ui.interact(rect, ui.scope_id().with(("tile", i)), Sense::click());
-            if response.double_clicked() {
-                self.set_fullscreen(ui.ctx(), !self.fullscreen);
-            } else if response.clicked() && self.tiles.len() > 1 {
-                self.zoomed = if self.zoomed.is_some() { None } else { Some(i) };
+        let mut visible = Vec::new();
+        let zoomed = self.zoomed;
+        for (rect, &i) in arrange(area, &vec![WIDE; shown.len()]).into_iter().zip(&shown) {
+            let all = &pictures[i];
+            let only = zoomed.filter(|z| z.0 == i && all.iter().any(|p| p.number == z.1)).map(|z| z.1);
+            let is_shown = |p: &&Arc<Picture>| only.is_none_or(|number| number == p.number);
+            let seen: Vec<Seen> = all.iter().filter(is_shown).map(|p| (p.clone(), p.frame())).collect();
+            let size = |(_, frame): &Seen| frame.as_ref().map_or(WIDE, |f| Vec2::new(f.width as f32, f.height as f32));
+            let sizes: Vec<_> = seen.iter().map(size).collect();
+            let mut places = Vec::new();
+            for ((cell, (picture, frame)), size) in arrange(rect, &sizes).into_iter().zip(&seen).zip(&sizes) {
+                if controlled.is_none() {
+                    self.picture_clicks(ui, cell, i, picture.number);
+                }
+                visible.push((i, picture.number));
+                let Some(frame) = frame else {
+                    paint_text(ui, cell, "Warte auf Bild…");
+                    continue;
+                };
+                let scale = (cell.width() / size.x).min(cell.height() / size.y);
+                let place = Rect::from_center_size(cell.center(), *size * scale);
+                paint_picture(ui, place, frame, self.tiles[i].renderer(picture.number));
+                if controls && all.len() > 1 {
+                    paint_name(ui, place, &picture.name());
+                }
+                places.push((picture.number, place));
             }
-            let picture = paint_tile(ui, rect, &self.tiles[i]);
+            if seen.is_empty() {
+                self.picture_clicks(ui, rect, i, 0);
+                paint_text(
+                    ui,
+                    rect,
+                    &match self.tiles[i].watch.status() {
+                        WatchStatus::Connecting => "Verbinde…".to_owned(),
+                        WatchStatus::Playing => "Warte auf Bild…".to_owned(),
+                        WatchStatus::Waiting(reason) => format!("{reason}\nVersuche es weiter…"),
+                        WatchStatus::Failed(reason) => reason,
+                    },
+                );
+            }
             if controlled.is_some() {
-                self.grab.picture = picture;
+                self.grab.pictures = places;
             }
             let bar = if controlled.is_some() { bar } else { rect.with_min_y(rect.bottom() - BAR_HEIGHT) };
-            if controls && self.tile_controls(ui, bar, i) {
+            if controls && self.tile_controls(ui, bar, i, &seen) {
                 close = Some(i);
             }
             let notice = match self.tiles[i].watch.remote.phase() {
                 Phase::Asking => Some("Warte, bis der Host die Steuerung erlaubt…"),
                 Phase::Off(Some(reason)) if controls => Some(reason.text()),
-                Phase::Active if self.control.is_some_and(|c| c.elapsed() < Duration::from_secs(5)) => {
+                Phase::Active if self.control.as_ref().is_some_and(|c| c.1.elapsed() < Duration::from_secs(5)) => {
                     Some("Du steuerst diesen PC. Strg+Alt+X beendet das.")
                 }
                 _ => None,
@@ -1206,13 +1350,26 @@ impl App {
                 paint_notice(ui, rect, notice);
             }
         }
+        for (i, (tile, pictures)) in self.tiles.iter().zip(&pictures).enumerate() {
+            pictures.iter().for_each(|p| tile.watch.set_wanted(p, visible.contains(&(i, p.number))));
+        }
         if let Some(i) = close {
             self.close_tile(ui.ctx(), frame, i);
         }
     }
 
-    /// Overlay bar of one video. Returns true if it should be closed.
-    fn tile_controls(&mut self, ui: &mut egui::Ui, bar: Rect, index: usize) -> bool {
+    /// One click enlarges a picture or shows all of them again.
+    fn picture_clicks(&mut self, ui: &egui::Ui, cell: Rect, tile: usize, number: u8) {
+        let response = ui.interact(cell, ui.scope_id().with(("picture", tile, number)), Sense::click());
+        if response.double_clicked() {
+            self.set_fullscreen(ui.ctx(), !self.fullscreen);
+        } else if response.clicked() && (self.tiles.len() > 1 || self.tiles[tile].watch.pictures().len() > 1) {
+            self.zoomed = if self.zoomed.is_some() { None } else { Some((tile, number)) };
+        }
+    }
+
+    /// Overlay bar of one host. Returns true if it should be closed.
+    fn tile_controls(&mut self, ui: &mut egui::Ui, bar: Rect, index: usize, seen: &[Seen]) -> bool {
         let mut close = false;
         let mut toggle_fullscreen = false;
         ui.painter().rect_filled(bar, 0.0, Color32::from_black_alpha(170));
@@ -1231,10 +1388,39 @@ impl App {
         if bar_ui.add(egui::Slider::new(&mut volume, 0.0..=150.0).show_value(false)).changed() {
             watch.set_volume(volume / 100.0);
         }
+        let pictures = watch.pictures();
+        if pictures.len() > 1 {
+            let name = |p: &Picture, max| shorten(&p.name(), max);
+            let zoomed = self.zoomed.filter(|(tile, _)| *tile == index);
+            let only = zoomed.and_then(|(_, number)| pictures.iter().find(|p| p.number == number));
+            bar_ui.menu_button(only.map_or("Alle Bilder".into(), |p| name(p, 20)), |ui| {
+                if ui.selectable_label(only.is_none(), "Alle Bilder").clicked() {
+                    // Other hosts stay hidden.
+                    self.zoomed = self.zoomed.filter(|_| self.tiles.len() > 1).map(|_| (index, 0));
+                }
+                for p in &pictures {
+                    let current = only.is_some_and(|o| o.number == p.number);
+                    if ui.selectable_label(current, name(p, 40)).clicked() {
+                        self.zoomed = Some((index, p.number));
+                    }
+                }
+            });
+        }
         let s = watch.stats();
-        if s.width > 0 && bar.width() > WIDE_BAR {
-            let text = format!("{}×{}  {:.0} fps  {:.1} Mbit/s", s.width, s.height, s.fps, s.mbps);
-            bar_ui.label(text).on_hover_text(format!("Puffer {} ms, {} Bilder ausgelassen", s.delay_ms, s.skipped));
+        let arrived: Vec<_> = seen.iter().filter_map(|(p, frame)| Some((p, frame.as_ref()?))).collect();
+        let describe = |(p, f): &(&Arc<Picture>, &Arc<Frame>)| format!("{}×{}  {:.0} fps", f.width, f.height, p.fps());
+        if !arrived.is_empty() && bar.width() > WIDE_BAR {
+            let text = match &arrived[..] {
+                [only] => describe(only),
+                several => format!("{} Bilder", several.len()),
+            };
+            let mut details = format!("Puffer {} ms", s.delay_ms);
+            for picture in &arrived {
+                let p = picture.0;
+                let name = if pictures.len() > 1 { shorten(&p.name(), 30) } else { "Bild".into() };
+                details += &format!("\n{name}: {}, {} ausgelassen", describe(picture), p.skipped());
+            }
+            bar_ui.label(format!("{text}  {:.1} Mbit/s", s.mbps)).on_hover_text(details);
             bar_ui.label(path_label(s.relay, s.rtt_ms));
         }
         bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1271,11 +1457,9 @@ impl App {
     }
 
     fn close_tile(&mut self, ctx: &egui::Context, frame: &eframe::Frame, index: usize) {
-        let tile = self.tiles.remove(index);
+        let mut tile = self.tiles.remove(index);
         tile.watch.stop();
-        if let Some(gl) = frame.gl() {
-            tile.renderer.lock().unwrap().destroy(gl);
-        }
+        tile.keep(&[], frame.gl());
         self.zoomed = None;
         if self.tiles.is_empty() {
             self.menu = false;
@@ -1347,27 +1531,31 @@ impl App {
 impl eframe::App for App {
     /// Runs before egui sees the input.
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let Some(index) = self.controlled() else {
-            if self.control.take().is_some() {
-                self.grab = Grab::default();
-            }
-            return;
-        };
-        if self.control.is_none() {
-            self.control = Some(Instant::now());
+        let watch = self.controlled().map(|i| self.tiles[i].watch.clone());
+        let before = self.control.as_ref().map(|(watch, _)| Arc::as_ptr(watch));
+        if watch.as_ref().map(Arc::as_ptr) != before {
+            // The other side starts from the beginning, too.
+            self.grab = Grab::default();
+            self.control = watch.clone().map(|watch| (watch, Instant::now()));
             ctx.request_repaint_after(Duration::from_secs(5));
         }
-        let remote = &self.tiles[index].watch.remote;
+        let Some(watch) = watch else { return };
+        let remote = &watch.remote;
         let focused = ctx.memory(|m| m.focused());
         let typing = focused.is_some();
         let mut clicked = false;
-        let stop = self.grab.take(input, typing, &mut |i| {
+        // Our own menus may lie on top of the picture.
+        let covered = |pos| ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background);
+        let stop = self.grab.take(input, typing, &covered, &mut |i| {
             clicked |= matches!(i, crate::remote::Input::Button(_, true));
             remote.send(i)
         });
-        // A click on the picture takes the keyboard away from our text fields.
-        if let Some(id) = focused.filter(|_| clicked) {
-            ctx.memory_mut(|m| m.surrender_focus(id));
+        // egui does not learn about a click on the picture.
+        if clicked {
+            egui::Popup::close_all(ctx);
+            if let Some(id) = focused {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
         }
         if stop {
             remote.stop();
@@ -1435,27 +1623,47 @@ impl eframe::App for App {
     }
 }
 
-/// Returns where the picture is.
-fn paint_tile(ui: &egui::Ui, rect: Rect, tile: &Tile) -> Option<Rect> {
-    if let Some(frame) = tile.watch.frame() {
-        let picture = Vec2::new(frame.width as f32, frame.height as f32);
-        let scale = (rect.width() / picture.x).min(rect.height() / picture.y);
-        let target = Rect::from_center_size(rect.center(), picture * scale);
-        let renderer = tile.renderer.clone();
-        let callback = egui_glow::CallbackFn::new(move |_, painter| {
-            renderer.lock().unwrap().paint(painter.gl(), &frame);
-        });
-        ui.painter().add(egui::PaintCallback { rect: target, callback: Arc::new(callback) });
-        return Some(target);
-    }
-    let text = match tile.watch.status() {
-        WatchStatus::Connecting => "Verbinde…".to_owned(),
-        WatchStatus::Playing => "Warte auf Bild…".to_owned(),
-        WatchStatus::Waiting(reason) => format!("{reason}\nVersuche es weiter…"),
-        WatchStatus::Failed(reason) => reason,
+/// Splits an area into one cell for each picture of the given shape, as large as
+/// possible. Monitors usually stand side by side, so that wins if it costs little.
+fn arrange(area: Rect, pictures: &[Vec2]) -> Vec<Rect> {
+    let count = pictures.len();
+    let cell = |columns: usize| area.size() / Vec2::new(columns as f32, count.div_ceil(columns) as f32);
+    let covered = |columns: usize| {
+        let cell = cell(columns);
+        let size = |p: &Vec2| *p * (cell.x / p.x).min(cell.y / p.y);
+        pictures.iter().map(size).map(|s| s.x * s.y).sum::<f32>()
     };
+    let most = (1..=count).map(covered).fold(0.0, f32::max);
+    let Some(columns) = (1..=count).rev().find(|c| covered(*c) >= most * 0.75) else { return Vec::new() };
+    let cell = cell(columns);
+    let place = |i: usize| {
+        let (row, column) = (i / columns, i % columns);
+        // The last row may not be full.
+        let empty = columns - (count - row * columns).min(columns);
+        area.min + Vec2::new((column as f32 + empty as f32 / 2.0) * cell.x, row as f32 * cell.y)
+    };
+    (0..count).map(|i| Rect::from_min_size(place(i), cell)).collect()
+}
+
+fn paint_picture(ui: &egui::Ui, rect: Rect, frame: &Arc<Frame>, renderer: Arc<Mutex<VideoRenderer>>) {
+    let frame = frame.clone();
+    let callback = egui_glow::CallbackFn::new(move |_, painter| {
+        renderer.lock().unwrap().paint(painter.gl(), &frame);
+    });
+    ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(callback) });
+}
+
+fn paint_text(ui: &egui::Ui, rect: Rect, text: &str) {
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(18.0), Color32::GRAY);
-    None
+}
+
+/// Tells which one of several pictures this is.
+fn paint_name(ui: &egui::Ui, picture: Rect, name: &str) {
+    let font = egui::FontId::proportional(14.0);
+    let galley = ui.painter().layout_no_wrap(shorten(name, 40), font, Color32::WHITE);
+    let place = Rect::from_min_size(picture.min + Vec2::new(16.0, 12.0), galley.size());
+    ui.painter().rect_filled(place.expand2(Vec2::new(8.0, 4.0)), 4.0, Color32::from_black_alpha(170));
+    ui.painter().galley(place.min, galley, Color32::WHITE);
 }
 
 fn paint_notice(ui: &egui::Ui, rect: Rect, text: &str) {
@@ -1464,6 +1672,27 @@ fn paint_notice(ui: &egui::Ui, rect: Rect, text: &str) {
     let place = Align2::CENTER_TOP.anchor_size(rect.center_top() + Vec2::new(0.0, 16.0), galley.size());
     ui.painter().rect_filled(place.expand(8.0), 6.0, Color32::from_black_alpha(190));
     ui.painter().galley(place.min, galley, Color32::WHITE);
+}
+
+/// Looks like a combo box, but stays open until there is a click somewhere else.
+/// Returns the button.
+fn stay_open_menu(ui: &mut egui::Ui, width: f32, text: &str, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let stay_open = MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let text = egui::Button::new(text).truncate().right_text(" ").min_size(Vec2::new(width, 0.0));
+    let menu = |ui: &mut egui::Ui| {
+        ui.set_width(width);
+        content(ui)
+    };
+    let button = ui.scope(|ui| {
+        ui.set_max_width(width);
+        MenuButton::from_button(text).config(stay_open).ui(ui, menu).0
+    });
+    // The same arrow as in the profile list, which no font contains.
+    let center = button.inner.rect.right_center() - Vec2::new(16.0, 0.0);
+    let arrow = [Vec2::new(-5.0, -3.0), Vec2::new(5.0, -3.0), Vec2::new(0.0, 3.0)].map(|v| center + v);
+    let color = ui.visuals().text_color();
+    ui.painter().add(egui::Shape::convex_polygon(arrow.to_vec(), color, egui::Stroke::NONE));
+    button.inner
 }
 
 /// A field for a name with a button. Returns true once a valid one is confirmed.
@@ -1505,6 +1734,12 @@ fn path_label(relay: bool, rtt_ms: u32) -> RichText {
     }
 }
 
+/// Leaves out the size of a monitor.
+fn short_label(source: &Source) -> String {
+    let name = source.label.split_once(" (").filter(|_| source.key.starts_with("monitor:"));
+    name.map_or(&source.label[..], |(name, _)| name).to_owned()
+}
+
 fn shorten(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_owned() } else { s.chars().take(max - 1).chain(['…']).collect() }
 }
@@ -1541,11 +1776,7 @@ mod tests {
             let mut app = App::offline(crate::runtime(), cfg, None);
             for i in 0..tiles {
                 let code = ShareCode { id: iroh::SecretKey::from_bytes(&[i + 1; 32]).public(), token: [i; 16] };
-                app.tiles.push(Tile {
-                    watch: Watch::new(code, || {}),
-                    renderer: Default::default(),
-                    remembered: false,
-                });
+                app.tiles.push(Tile::new(Watch::new(code, || {})));
             }
             let mut h = Self { app, ctx: egui::Context::default(), time: 0.0, texts: Vec::new() };
             h.frame(vec![]);
@@ -1645,16 +1876,8 @@ mod tests {
     fn controlling_sends_clicks_and_keys_to_the_other_computer() {
         let mut h = Harness::new(2);
         for tile in &h.app.tiles {
-            let data = vec![0; 200 * 100 * 3 / 2];
-            tile.watch.pretend(crate::media::Frame {
-                width: 200,
-                height: 100,
-                stride: 200,
-                pts_us: 0,
-                uv_offset: 200 * 100,
-                data,
-                pool: None,
-            });
+            // Like an older host that only knows one picture.
+            tile.watch.pretend(0, 200, 100);
             tile.watch.remote.pretend(Phase::Off(None));
         }
         let watch = h.app.tiles[1].watch.clone();
@@ -1669,7 +1892,7 @@ mod tests {
         h.frame(vec![]);
         // Only this picture is left, above the bar: 1000 by 500 of 556.
         assert!(h.shows("Steuerung beenden") && !h.shows("Steuern"));
-        assert_eq!(h.app.grab.picture.map(|p| p.height().round()), Some(500.0));
+        assert_eq!(h.app.grab.pictures.iter().map(|(_, p)| p.height().round()).collect::<Vec<_>>(), [500.0]);
         h.click(pos2(500.0, 278.0));
         h.click(pos2(500.0, 278.0));
         use crate::remote::Input;
@@ -1690,7 +1913,7 @@ mod tests {
         watch.remote.pretend(Phase::Off(Some(crate::remote::Reason::Ended)));
         h.frame(vec![Event::PointerMoved(pos2(750.0, 200.0))]);
         assert!(h.shows("Steuerung beendet"));
-        assert_eq!(h.app.control, None);
+        assert!(h.app.control.is_none());
     }
 
     #[test]
@@ -1809,17 +2032,154 @@ mod tests {
     fn click_zooms_one_of_several_streams() {
         let mut h = Harness::new(2);
         h.click(pos2(750.0, 200.0));
-        assert_eq!(h.app.zoomed, Some(1));
+        assert_eq!(h.app.zoomed, Some((1, 0)));
         h.time += 1.0;
         h.click(pos2(750.0, 200.0));
         assert_eq!(h.app.zoomed, None);
     }
 
     #[test]
+    fn several_pictures_of_a_host_are_shown_enlarged_and_controlled() {
+        use crate::{proto::Wish, remote::Input};
+        let mut h = Harness::new(1);
+        let watch = h.app.tiles[0].watch.clone();
+        (1..=2).for_each(|number| watch.pretend(number, 160, 90));
+        watch.set_limit(Limit::NONE);
+        let mut told = [(0, Some(Limit::NONE))].into();
+        h.frame(vec![Event::PointerMoved(pos2(750.0, 300.0))]);
+        assert!(h.shows("Monitor 1") && h.shows("Monitor 2") && h.shows("Alle Bilder"));
+        assert_eq!(watch.wishes(&mut told, true), []);
+
+        // The right one fills the window, and the other one is not needed any more.
+        h.click(pos2(750.0, 300.0));
+        assert_eq!(h.app.zoomed, Some((0, 2)));
+        assert_eq!(watch.wishes(&mut told, true), [Wish::Size(1, None)]);
+        h.time += 1.0;
+        h.click(pos2(200.0, 300.0));
+        h.frame(vec![]);
+        assert_eq!(h.app.zoomed, None);
+        assert_eq!(watch.wishes(&mut told, true), [Wish::Size(1, Some(Limit::NONE))]);
+
+        // The same with the menu, which also works while controlling.
+        watch.remote.pretend(Phase::Active);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.click_text("Alle Bilder");
+        h.click_text("Monitor 1");
+        assert_eq!(h.app.zoomed, Some((0, 1)));
+        h.click_text("Monitor 1");
+        h.click_text("Alle Bilder");
+        assert_eq!((h.app.zoomed, h.app.grab.pictures.len()), (None, 2));
+        assert_eq!(watch.remote.take_queue(), []);
+        // A click on a picture belongs to the other computer and closes the menu.
+        h.click_text("Alle Bilder");
+        assert!(h.texts.iter().filter(|(t, _)| t == "Monitor 2").count() == 2);
+        h.click(pos2(750.0, 300.0));
+        assert!(h.texts.iter().filter(|(t, _)| t == "Monitor 2").count() == 1);
+        assert!(watch.remote.take_queue().contains(&Input::Button(0, true)));
+
+        // 1000 by 556 points are left above the bar, 500 by 281 for each.
+        h.frame(vec![Event::PointerMoved(pos2(250.0, 278.0))]);
+        h.frame(vec![Event::PointerMoved(pos2(750.0, 278.0))]);
+        let middle = Input::Move(32768, 32768);
+        assert_eq!(watch.remote.take_queue(), [Input::Picture(1), middle, Input::Picture(2), middle]);
+        // Above both of them.
+        h.frame(vec![Event::PointerMoved(pos2(750.0, 50.0))]);
+        assert_eq!(watch.remote.take_queue(), []);
+    }
+
+    #[test]
+    fn pictures_are_arranged_as_large_as_possible() {
+        let columns = |size: (f32, f32), pictures: &[Vec2]| {
+            let cells = arrange(Rect::from_min_size(pos2(10.0, 20.0), size.into()), pictures);
+            assert_eq!(cells.len(), pictures.len());
+            cells.iter().filter(|c| c.top() == 20.0).count()
+        };
+        let upright = Vec2::new(9.0, 16.0);
+        assert_eq!([1, 2, 3, 4, 5].map(|n| columns((1600.0, 900.0), &vec![WIDE; n])), [1, 2, 2, 2, 3]);
+        assert_eq!([2, 3].map(|n| columns((900.0, 1600.0), &vec![WIDE; n])), [1, 1]);
+        assert_eq!(columns((1600.0, 900.0), &[upright; 3]), 3);
+        assert_eq!(columns((3200.0, 900.0), &[WIDE, upright, WIDE]), 3);
+        assert_eq!(columns((1600.0, 900.0), &[]), 0);
+        // The last row is centred.
+        let cells = arrange(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0)), &[WIDE; 3]);
+        assert_eq!(cells[2], Rect::from_min_size(pos2(400.0, 450.0), Vec2::new(800.0, 450.0)));
+    }
+
+    /// Linux leaves the choice to the desktop.
+    #[cfg(windows)]
+    #[test]
+    fn several_monitors_can_be_ticked_and_saved() {
+        let fake = |h: &mut Harness, count: isize| {
+            let monitor = |i: isize| Source {
+                id: SourceId::Monitor(i),
+                label: format!("Monitor {i} (1920×1080)"),
+                key: format!("monitor:{i}"),
+            };
+            h.app.sources = (1..=count).map(monitor).collect();
+        };
+        let mut h = Harness::new(0);
+        fake(&mut h, 3);
+        h.app.selected = vec![SourceId::Monitor(1)];
+        h.frame(vec![]);
+        h.click_text("Monitor 1 (1920×1080)");
+        // Opening the menu asks the real system.
+        fake(&mut h, 3);
+        h.app.selected = vec![SourceId::Monitor(1)];
+        (0..5).for_each(|_| h.frame(vec![]));
+        h.click_text("Monitor 3 (1920×1080)");
+        h.click_text("Monitor 2 (1920×1080)");
+        h.click_text("Monitor 1 (1920×1080)");
+        assert_eq!(h.app.chosen_ids(), [2, 3].map(SourceId::Monitor));
+        assert!(h.shows("Monitor 2 + Monitor 3"));
+        assert!(h.texts.iter().any(|(t, _)| t.starts_with("Upload-Bedarf: 30 Mbit/s je Zuschauer (2 Bilder × 15).")));
+
+        let profile = h.app.as_profile("Zwei".into());
+        assert_eq!(profile.sources, ["monitor:2", "monitor:3"]);
+        h.app.profiles = vec![profile];
+        h.app.selected = vec![];
+        h.app.select_profile(Some(0));
+        assert_eq!(h.app.chosen_ids(), [2, 3].map(SourceId::Monitor));
+        // One of them is switched off, which does not change the profile.
+        fake(&mut h, 2);
+        h.app.select_profile(Some(0));
+        assert_eq!(h.app.chosen_ids(), [SourceId::Monitor(2)]);
+        assert!(!h.app.profile_changed());
+        h.app.selected = vec![SourceId::Monitor(1)];
+        assert!(h.app.profile_changed());
+    }
+
+    #[test]
+    fn a_friend_may_see_only_the_first_of_several_pictures() {
+        let mut h = Harness::new(0);
+        h.app.friends.set(vec![Friend::new("Anna".into())]);
+        #[cfg(windows)]
+        let ids = [1, 2].map(SourceId::Monitor);
+        #[cfg(target_os = "linux")]
+        let ids = [1, 2].map(SourceId::TestPattern);
+        let source = |(id, i)| Source { id, label: format!("Monitor {i} (1920×1080)"), key: format!("monitor:{i}") };
+        h.app.sources = ids.into_iter().zip(1..).map(source).collect();
+        h.app.selected = ids[..1].to_vec();
+        h.frame(vec![]);
+        assert!(!h.shows("Sieht:"));
+        h.app.selected = ids.to_vec();
+        h.frame(vec![]);
+        h.click_text("alle Bilder");
+        h.click_text("nur Monitor 1");
+        assert!(h.app.friends.list()[0].first_only && friends::load(&h.app.cfg).unwrap()[0].first_only);
+        // Stays visible, so that it can be taken back.
+        h.app.selected = ids[..1].to_vec();
+        h.frame(vec![]);
+        h.click_text("nur Monitor 1");
+        h.click_text("alle Bilder");
+        assert!(!h.app.friends.list()[0].first_only);
+    }
+
+    #[test]
     fn profiles_are_created_changed_renamed_and_deleted() {
         let mut h = Harness::new(0);
         h.app.sources = platform::list_sources();
-        h.app.source = 0;
+        h.app.selected = h.app.sources.iter().take(1).map(|s| s.id).collect();
         assert!(h.app.profiles.is_empty(), "the app brings no profiles of its own");
         h.app.fps = 144;
         h.click_text("Profil");
@@ -1890,17 +2250,18 @@ mod tests {
         let mut h = Harness::new(0);
         let id = platform::SourceId::TestPattern(720);
         h.app.sources = vec![Source { id, label: "Testbild".into(), key: String::new() }];
+        h.app.selected = vec![id];
         let mut profile = h.app.as_profile("Filmabend".into());
-        profile.source = "old".into();
+        profile.sources = vec!["old".into()];
         h.app.profiles = vec![profile];
         profile::save(&mut h.app.cfg, &h.app.profiles);
         h.app.profile = Some(0);
-        let cfg = ShareConfig { source: id, settings: h.app.settings(), remember: Some("old".into()) };
+        let cfg = ShareConfig { sources: vec![id], settings: h.app.settings(), remember: Some("old".into()) };
         let share = Share::start(h.app.rt.handle(), cfg, || {});
         h.app.share = Some(share.clone());
         h.app.renew = Some(Renew::Profile("Filmabend".into()));
-        let wait = |sources| {
-            while share.status().sources < sources {
+        let wait = |count| {
+            while share.status().opened < count {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1908,7 +2269,7 @@ mod tests {
         h.frame(vec![]);
         h.frame(vec![]);
         // The test picture has no token, which is saved without asking after a start.
-        assert_eq!(profile::load(&h.app.cfg)[0].source, "");
+        assert!(profile::load(&h.app.cfg)[0].sources.is_empty());
         assert!(!h.shows("Profil speichern"));
 
         h.click_text("120");
@@ -1917,14 +2278,14 @@ mod tests {
         assert_eq!(profile::load(&h.app.cfg)[0].fps, 120);
 
         // Another picture belongs to the profile only after saving.
-        h.app.profiles[0].source = "old".into();
+        h.app.profiles[0].sources = vec!["old".into()];
         h.click_text("Anderes Bild wählen");
         wait(2);
         h.frame(vec![]);
         h.frame(vec![]);
-        assert!(h.app.profiles[0].source == "old" && h.shows("Anderes Bild wählen"));
+        assert!(h.app.profiles[0].sources == ["old"] && h.shows("Anderes Bild wählen"));
         h.click_text("Profil speichern");
-        assert_eq!(h.app.profiles[0].source, "");
+        assert!(h.app.profiles[0].sources.is_empty());
 
         h.click_text("Stream beenden");
         assert!(share.is_closed() && h.app.share.is_none());

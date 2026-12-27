@@ -1,8 +1,11 @@
 //! Wire format and share codes.
 //!
 //! A viewer opens one bidirectional stream and sends a hello containing the
-//! secret from the share code. The host answers and then opens unidirectional
-//! streams: one long-lived audio stream and one video stream per "epoch".
+//! secret from the share code. The host answers with its name. From then on both
+//! directions are sequences of messages: kind, length (u32) and content.
+//!
+//! The host lists its pictures there and opens unidirectional streams: one
+//! long-lived audio stream and for every picture one video stream per "epoch".
 //! When a viewer falls behind, the host resets the current video stream and
 //! continues with a fresh one that starts at a keyframe.
 
@@ -13,15 +16,24 @@ use iroh::{
     endpoint::{RecvStream, SendStream},
 };
 
-pub const ALPN: &[u8] = b"nativecast/1";
+pub const ALPN: &[u8] = b"nativecast/2";
+/// Up to version 0.3 there was a single picture and no list. Its number is
+/// missing everywhere, and 0 here. Messages came without a length and only from
+/// the viewer.
+pub const ALPN_1: &[u8] = b"nativecast/1";
+/// Followed by the number of the picture.
 pub const STREAM_VIDEO: u8 = 1;
 pub const STREAM_AUDIO: u8 = 2;
-pub const CTRL_KEYFRAME: u8 = b'K';
-/// Followed by the largest useful width and height as u16, little endian. Hosts
-/// that do not know it read on byte by byte and find nothing, or at worst send
-/// one more keyframe.
-pub const CTRL_LIMIT: u8 = b'L';
+/// The host's pictures, sent again after every change. See [`pictures_text`].
+pub const PICTURES: u8 = b'P';
+/// Contains the number of the picture.
+const KEYFRAME: u8 = b'K';
+/// Contains the number of the picture and the largest useful width and height as
+/// u16, little endian. Up to version 0.2 hosts read on byte by byte and find
+/// nothing, or at worst send one more keyframe.
+const SIZE: u8 = b'L';
 
+const MAX_MESSAGE: usize = 64 << 10;
 const MAX_VIDEO_PACKET: usize = 16 << 20;
 const MAX_AUDIO_PACKET: usize = 4096;
 const MEDIA_HEADER: usize = 13;
@@ -133,6 +145,37 @@ fn put_name(b: &mut BytesMut, name: &str) {
     b.put_slice(&name.as_bytes()[..end]);
 }
 
+pub fn message(kind: u8, content: &[u8]) -> Vec<u8> {
+    let mut m = vec![kind];
+    m.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    m.extend_from_slice(content);
+    m
+}
+
+/// Returns kind and content. Must not be cancelled, or half of a message gets lost.
+pub async fn read_message(r: &mut RecvStream) -> Result<(u8, Vec<u8>)> {
+    let mut head = [0u8; 5];
+    r.read_exact(&mut head).await?;
+    let len = u32::from_le_bytes(head[1..].try_into().unwrap()) as usize;
+    ensure!(len <= MAX_MESSAGE, "Nachricht zu groß");
+    let mut content = vec![0; len];
+    r.read_exact(&mut content).await?;
+    Ok((head[0], content))
+}
+
+/// One line for each picture, with its number and its name.
+pub fn pictures_text(pictures: &[(u8, String)]) -> String {
+    pictures.iter().map(|(number, name)| format!("{number} {}\n", clean_name(name.as_bytes()))).collect()
+}
+
+pub fn parse_pictures(text: &[u8]) -> Vec<(u8, String)> {
+    let parse = |line: &str| {
+        let (number, name) = line.split_once(' ')?;
+        Some((number.parse().ok()?, clean_name(name.as_bytes())))
+    };
+    String::from_utf8_lossy(text).lines().filter_map(parse).collect()
+}
+
 /// Largest width and height that a picture may be transmitted with.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Limit(pub u32, pub u32);
@@ -145,6 +188,8 @@ impl Default for Limit {
 
 impl Limit {
     pub const NONE: Self = Self(u32::MAX, u32::MAX);
+    /// Encoders refuse tiny pictures.
+    const SMALLEST: Self = Self(320, 180);
 
     /// Limit for the usual 16:9 sizes. 0 stands for the original size.
     pub fn from_height(height: u32) -> Self {
@@ -173,18 +218,72 @@ impl Limit {
     }
 }
 
-pub fn limit_message(limit: Limit) -> [u8; 5] {
-    let mut m = [CTRL_LIMIT; 5];
-    m[1..3].copy_from_slice(&(limit.0.min(u16::MAX as u32) as u16).to_le_bytes());
-    m[3..].copy_from_slice(&(limit.1.min(u16::MAX as u32) as u16).to_le_bytes());
-    m
+/// Something a viewer asks for. Pictures have numbers from 1 on. 0 stands for
+/// the first one, or for all that nothing else was said about.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Wish {
+    Keyframe(u8),
+    /// The largest useful size, or nothing if the picture is not needed for now.
+    Size(u8, Option<Limit>),
 }
 
-/// Reads what follows `CTRL_LIMIT`.
-pub fn parse_limit(b: [u8; 4]) -> Limit {
-    let size = |v: [u8; 2], min| (u16::from_le_bytes(v) as u32).max(min);
-    // Encoders refuse tiny pictures.
-    Limit(size([b[0], b[1]], 320), size([b[2], b[3]], 180))
+impl Wish {
+    /// `numbered` tells whether the host knows that there can be several pictures.
+    pub fn message(self, numbered: bool) -> Vec<u8> {
+        let (kind, content) = match self {
+            Self::Keyframe(picture) => (KEYFRAME, vec![picture]),
+            Self::Size(picture, size) => {
+                let Limit(w, h) = size.unwrap_or(Limit(0, 0));
+                let [w, h] = [w, h].map(|v| (v.min(u16::MAX as u32) as u16).to_le_bytes());
+                (SIZE, [&[picture][..], &w, &h].concat())
+            }
+        };
+        if numbered { message(kind, &content) } else { [&[kind], &content[1..]].concat() }
+    }
+
+    /// Returns nothing for other kinds of messages.
+    pub fn parse(kind: u8, content: &[u8]) -> Option<Self> {
+        // Old pages mean the only one.
+        let picture = content.first().copied().unwrap_or(0);
+        match kind {
+            KEYFRAME => Some(Self::Keyframe(picture)),
+            SIZE => {
+                let size: [u8; 4] = content.get(1..5)?.try_into().ok()?;
+                Some(Self::Size(picture, parse_size(size)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Waits for the next one. Must not be cancelled, like [`read_message`].
+    pub async fn read(r: &mut RecvStream, numbered: bool) -> Result<Self> {
+        loop {
+            if numbered {
+                let (kind, content) = read_message(r).await?;
+                if let Some(wish) = Self::parse(kind, &content) {
+                    return Ok(wish);
+                }
+                continue;
+            }
+            let mut kind = [0u8];
+            r.read_exact(&mut kind).await?;
+            match kind[0] {
+                KEYFRAME => return Ok(Self::Keyframe(0)),
+                SIZE => {
+                    let mut size = [0u8; 4];
+                    r.read_exact(&mut size).await?;
+                    // Old viewers always need the picture.
+                    return Ok(Self::Size(0, parse_size(size).or(Some(Limit::SMALLEST))));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn parse_size(b: [u8; 4]) -> Option<Limit> {
+    let size = |v: [u8; 2]| u16::from_le_bytes(v) as u32;
+    (b != [0; 4]).then(|| Limit(size([b[0], b[1]]), size([b[2], b[3]])).or(Limit::SMALLEST))
 }
 
 /// Media packet header: length, timestamp, flags.
@@ -226,11 +325,35 @@ mod tests {
     }
 
     #[test]
-    fn limits_survive_the_wire() {
-        let send = |limit| parse_limit(limit_message(limit)[1..].try_into().unwrap());
-        assert_eq!(send(Limit(1920, 1080)), Limit(1920, 1080));
-        assert_eq!(send(Limit(0, 0)), Limit(320, 180));
-        assert_eq!(send(Limit::NONE).shrink(15360, 8640), None);
+    fn wishes_survive_the_wire() {
+        let send = |size| {
+            let new = Wish::Size(7, size).message(true);
+            assert_eq!(new[..5], [b'L', 5, 0, 0, 0]);
+            // Version 1 has neither the length nor the number.
+            assert_eq!([&new[..1], &new[6..]].concat(), Wish::Size(0, size).message(false));
+            match Wish::parse(new[0], &new[5..]) {
+                Some(Wish::Size(7, size)) => size,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(send(Some(Limit(1920, 1080))), Some(Limit(1920, 1080)));
+        assert_eq!(send(Some(Limit(1, 1))), Some(Limit(320, 180)));
+        assert_eq!(send(Some(Limit::NONE)).unwrap().shrink(15360, 8640), None);
+        assert_eq!(send(None), None);
+        assert_eq!(Wish::parse(b'L', &[1, 2]), None);
+        assert_eq!(Wish::Keyframe(7).message(true), message(b'K', &[7]));
+        assert_eq!(Wish::Keyframe(0).message(false), *b"K");
+        assert_eq!(Wish::parse(b'K', &[]), Some(Wish::Keyframe(0)));
+    }
+
+    #[test]
+    fn lists_of_pictures_survive_the_wire() {
+        let list = [(1, "Monitor 1".to_owned()), (200, "Folge 3 – Serie".to_owned()), (3, String::new())];
+        assert_eq!(parse_pictures(pictures_text(&list).as_bytes()), list);
+        // Names must not add lines of their own.
+        let text = pictures_text(&[(1, "a\n2 b".to_owned())]);
+        assert_eq!(parse_pictures(text.as_bytes()), [(1, "a2 b".to_owned())]);
+        assert_eq!(parse_pictures(b"x y\n300 z\n\n5"), []);
     }
 
     #[test]

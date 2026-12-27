@@ -3,7 +3,7 @@
 use crate::{
     config::{Config, from_hex, to_hex},
     friends::{self, Friend, Friends},
-    proto::{self, ALPN, ShareCode},
+    proto::{self, ALPN, ALPN_1, ShareCode},
     remote::Policy,
     share::{Path, Share},
     web,
@@ -45,6 +45,7 @@ pub fn load_identity(cfg: &mut Config) -> (SecretKey, Vec<Friend>) {
             name: friends::SHARED.into(),
             token: raw[32..].try_into().unwrap(),
             watch: true,
+            first_only: false,
             control: if cfg.get("remote_auto") == Some("1") { Policy::Accept } else { Policy::Ask },
         });
         let list = Vec::from_iter(shared);
@@ -71,7 +72,8 @@ impl Node {
     pub async fn start(secret: SecretKey, friends: Arc<Friends>, name: String, web_url: String) -> Result<Arc<Self>> {
         let ep = Endpoint::builder(presets::N0)
             .secret_key(secret)
-            .alpns(vec![ALPN.to_vec(), web::ALPN.to_vec()])
+            // The first one that the viewer knows as well is used.
+            .alpns([ALPN, ALPN_1, web::ALPN, web::ALPN_1].map(<[u8]>::to_vec).into())
             .transport_config(transport(1_500_000)?.build())
             .bind()
             .await
@@ -128,6 +130,7 @@ impl Node {
         rt.block_on(Self::start(SecretKey::generate(), friends, name.into(), String::new())).unwrap()
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn first_code(&self) -> ShareCode {
         self.code(&self.friends.list()[0])
     }
@@ -178,7 +181,7 @@ async fn own_relay_endpoint(node: &Node, page: &str) -> Result<Endpoint> {
     let transport = transport(400_000)?.congestion_controller_factory(Arc::new(Bbr3Config::default())).build();
     Endpoint::builder(presets::Minimal)
         .secret_key(node.ep.secret_key().clone())
-        .alpns(vec![web::ALPN.to_vec()])
+        .alpns([web::ALPN, web::ALPN_1].map(<[u8]>::to_vec).into())
         .transport_config(transport)
         .relay_mode(RelayMode::Custom(relays))
         .bind()
@@ -217,11 +220,11 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -
     }
     let own_name = node.name.lock().unwrap().clone();
     proto::write_welcome(&mut send, &own_name).await?;
-    if conn.alpn() == web::ALPN {
+    if [web::ALPN, web::ALPN_1].contains(&conn.alpn()) {
         let fallback = if own_relay { Path::OwnRelay } else { Path::WebRelay };
         web::serve(share, conn, guest, send, recv, fallback).await;
     } else {
-        share.serve(conn, guest, recv).await;
+        share.serve(conn, guest, send, recv).await;
     }
     Ok(())
 }
@@ -258,7 +261,13 @@ mod tests {
         cfg.set("remote_auto", 1);
         let (secret, friends) = load_identity(&mut cfg);
         assert_eq!(secret.to_bytes(), [7; 32]);
-        let shared = Friend { name: friends::SHARED.into(), token: [7; 16], watch: true, control: Policy::Accept };
+        let shared = Friend {
+            name: friends::SHARED.into(),
+            token: [7; 16],
+            watch: true,
+            first_only: false,
+            control: Policy::Accept,
+        };
         assert_eq!(friends, [shared]);
         // Once it is removed, it does not come back.
         friends::save(&mut cfg, &[]);
@@ -284,7 +293,7 @@ mod tests {
                 let conn = ep.connect(host.ep.addr(), ALPN).await.unwrap();
                 let (mut send, mut recv) = conn.open_bi().await.unwrap();
                 proto::write_hello(&mut send, &friend.token, "").await.unwrap();
-                (proto::read_name(&mut recv).await.is_ok(), conn, send)
+                (proto::read_name(&mut recv).await.is_ok(), conn, (send, recv))
             };
             let closed =
                 async |conn: &Connection| match tokio::time::timeout(Duration::from_secs(5), conn.closed()).await {

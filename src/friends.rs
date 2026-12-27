@@ -21,13 +21,15 @@ pub struct Friend {
     pub token: Token,
     /// May watch. Otherwise their program waits until they may again.
     pub watch: bool,
+    /// Gets only the first one of several pictures.
+    pub first_only: bool,
     /// What happens when they ask for control.
     pub control: Policy,
 }
 
 impl Friend {
     pub fn new(name: String) -> Self {
-        Self { name, token: new_token(), watch: true, control: Policy::Ask }
+        Self { name, token: new_token(), watch: true, first_only: false, control: Policy::Ask }
     }
 
     /// Makes the code that is known so far worthless.
@@ -52,6 +54,7 @@ pub fn load(cfg: &Config) -> Option<Vec<Friend>> {
             name: get("name")?.to_owned(),
             token: from_hex(get("token")?)?.try_into().ok()?,
             watch: get("watch") != Some("0"),
+            first_only: get("pictures") == Some("first"),
             control: match get("control") {
                 Some("always") => Policy::Accept,
                 Some("never") => Policy::Refuse,
@@ -73,6 +76,7 @@ pub fn save(cfg: &mut Config, friends: &[Friend]) {
             ("name", f.name.clone()),
             ("token", to_hex(&f.token)),
             ("watch", (f.watch as u8).to_string()),
+            ("pictures", if f.first_only { "first" } else { "all" }.to_owned()),
             ("control", control.to_owned()),
         ]
         .map(|(field, value)| (format!("{PREFIX}{i}.{field}"), value))
@@ -136,6 +140,11 @@ impl Guest {
             None => Some(CLOSE_DENIED),
             Some(f) => (!f.watch).then_some(CLOSE_PAUSED),
         }
+    }
+
+    /// Whether they get only the first one of several pictures.
+    pub fn first_only(&self) -> bool {
+        self.friends.find(&self.token).is_none_or(|f| f.first_only)
     }
 }
 
