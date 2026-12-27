@@ -604,7 +604,7 @@ fn audio_loop(rx: mpsc::Receiver<AudioPacket>, watch: &Arc<Watch>, clock: &Arc<P
     let Ok(mut decoder) = opus::Decoder::new(48_000, opus::Channels::Stereo) else { return };
     let ring = Arc::new(Mutex::new(AudioRing::default()));
     let broken = Arc::new(AtomicBool::new(true));
-    let mut output: Option<cpal::Stream> = None;
+    let mut output: Option<(cpal::Stream, Playing)> = None;
     let mut retry_at = 0;
     let mut pcm = vec![0f32; 5760 * 2];
 
@@ -614,7 +614,7 @@ fn audio_loop(rx: mpsc::Receiver<AudioPacket>, watch: &Arc<Watch>, clock: &Arc<P
             retry_at = now_us() + 1_000_000;
             broken.store(false, Relaxed);
             match open_output(&ring, watch, clock, &broken) {
-                Ok(s) => output = Some(s),
+                Ok(s) => output = Some((s, Playing::new())),
                 Err(e) => {
                     eprintln!("Audioausgabe: {e:#}");
                     broken.store(true, Relaxed);
@@ -627,6 +627,32 @@ fn audio_loop(rx: mpsc::Receiver<AudioPacket>, watch: &Arc<Watch>, clock: &Arc<P
             ring.lock().unwrap().push(packet.pts_us, &pcm[..n * 2]);
         }
     }
+}
+
+/// How many streams we play the sound of.
+static PLAYING: AtomicU32 = AtomicU32::new(0);
+
+/// Exists as long as the sound of a stream is played.
+pub struct Playing;
+
+impl Playing {
+    pub fn new() -> Self {
+        PLAYING.fetch_add(1, Relaxed);
+        Self
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        PLAYING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Whether we play the sound of a stream. On Linux nobody has to know, because
+/// every application is recorded by itself there.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_playing() -> bool {
+    PLAYING.load(Relaxed) > 0
 }
 
 fn open_output(

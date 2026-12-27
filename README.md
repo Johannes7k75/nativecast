@@ -39,7 +39,8 @@ Der Host braucht so viel Upload wie Qualität × Bilder × Zuschauer. Wird die L
 
 **Gut zu wissen**
 
-- Wer selbst streamt und zugleich zuschaut, wählt unter Windows beim Ton am besten nur bestimmte Programme. Sonst hören die anderen ein Echo. Unter Linux ist der eigene Ton von nativecast nur dann im Stream, wenn ein Kanal oder Ausgabegerät gewählt ist, auf dem er läuft.
+- Wer zugleich streamt und zuschaut, überträgt den Ton von nativecast selbst nicht mit. Sonst hört sich derjenige, dem man zuschaut. Wer das möchte, schaltet es beim [Ton](#ton-auswählen) ein.
+- Läuft unter Windows dabei ein ausgelassenes Programm wie Discord, überträgt nativecast die übrigen Programme einzeln. Systemklänge fehlen dann im Stream.
 - nativecast läuft nur einmal: Ein zweiter Start holt das offene Fenster nach vorne, `nativecast CODE` öffnet den Stream dort. Versionen bis 0.2.0 werden dabei nicht erkannt, also vorher schließen. Mit zwei offenen Fenstern sehen Zuschauer sonst womöglich „Stream ist gerade offline“.
 - Mehr als 60 Bilder/s brauchen mehr Qualität (Mbit/s) und bei allen Zuschauern genug Rechenleistung.
 - Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
@@ -84,6 +85,8 @@ Ein Klick auf die Zeile **Ton** öffnet das Menü mit drei Möglichkeiten:
 - **Ganzes System**: alles außer dem, was angehakt ist. Voreingestellt ist Discord.
 - **Nur Auswahl**: nur, was angehakt ist.
 - **Kein Ton**
+
+**Auch nativecast selbst übertragen** ist ausgeschaltet. Gemeint ist der Ton der Streams, die du gerade anschaust. Unter Linux ist er trotzdem dabei, wenn ein Kanal oder Ausgabegerät gewählt ist, auf dem er läuft.
 
 Die Liste zeigt Programme, die gerade Ton abspielen. Spiele unter Wine und Proton stehen dort mit ihrem eigenen Namen. Andere Programme lassen sich eintippen, mit dem Namen ihrer Programmdatei (unter Windows ohne `.exe`). „Discord“ steht für alle bekannten Discord-Programme.
 

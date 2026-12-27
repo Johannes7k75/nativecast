@@ -4,6 +4,9 @@
 /// Entry that stands for every known Discord client.
 pub const CHAT: &str = "Discord";
 
+/// What we call ourselves. Not an entry, see [`AudioSelection::own`].
+const OWN: &str = "nativecast";
+
 /// Marks entries that are a channel or device instead of an application.
 const DEVICE: &str = "device:";
 
@@ -46,12 +49,15 @@ pub struct AudioSelection {
     pub include: Vec<String>,
     /// Used by [`Mode::System`].
     pub exclude: Vec<String>,
+    /// Whether the streams that we play ourselves are part of it. Whoever we
+    /// watch would then hear themselves.
+    pub own: bool,
 }
 
 impl Default for AudioSelection {
-    /// Everything except Discord, so viewers do not hear themselves.
+    /// Everything except Discord and ourselves, so viewers do not hear themselves.
     fn default() -> Self {
-        Self { mode: Mode::System, include: Vec::new(), exclude: vec![CHAT.into()] }
+        Self { mode: Mode::System, include: Vec::new(), exclude: vec![CHAT.into()], own: false }
     }
 }
 
@@ -94,10 +100,15 @@ impl AudioSelection {
 
     /// One line for the user.
     pub fn summary(&self) -> String {
-        let names: Vec<_> = self.list().iter().map(|e| label(e)).collect();
+        let mut names: Vec<_> = self.list().iter().map(|e| label(e)).collect();
+        if self.own && self.mode == Mode::Only {
+            names.push(OWN);
+        }
         match (self.mode, &names[..]) {
             (Mode::Off, _) => "Kein Ton".into(),
+            (Mode::System, []) if self.own => format!("Ganzes System mit {OWN}"),
             (Mode::System, []) => "Ganzes System".into(),
+            (Mode::System, _) if self.own => format!("Ganzes System mit {OWN}, ohne {}", names.join(", ")),
             (Mode::System, _) => format!("Ganzes System ohne {}", names.join(", ")),
             (Mode::Only, []) => "Nichts ausgewählt".into(),
             (Mode::Only, _) => format!("Nur {}", names.join(", ")),
@@ -133,7 +144,7 @@ mod tests {
 
     fn selection(mode: Mode, include: &[&str], exclude: &[&str]) -> AudioSelection {
         let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
-        AudioSelection { mode, include: list(include), exclude: list(exclude) }
+        AudioSelection { mode, include: list(include), exclude: list(exclude), own: false }
     }
 
     #[test]
@@ -175,5 +186,10 @@ mod tests {
         assert_eq!(AudioSelection::default().summary(), "Ganzes System ohne Discord");
         let s = selection(Mode::Only, &["mpv", &device_entry("OpenXLR Music")], &[]);
         assert_eq!(s.summary(), "Nur mpv, OpenXLR Music");
+        let own = |s| AudioSelection { own: true, ..s }.summary();
+        assert_eq!(own(s), "Nur mpv, OpenXLR Music, nativecast");
+        assert_eq!(own(AudioSelection::default()), "Ganzes System mit nativecast, ohne Discord");
+        assert_eq!(own(selection(Mode::System, &[], &[])), "Ganzes System mit nativecast");
+        assert_eq!(own(selection(Mode::Off, &[], &[])), "Kein Ton");
     }
 }

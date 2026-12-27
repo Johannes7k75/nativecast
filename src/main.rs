@@ -43,6 +43,7 @@ nativecast – Desktop-Streaming in nativer Auflösung
       --max-height N  höchste Auflösung, z. B. 1080 (Standard: 0, also Original)
       --audio-include A,B  nur diese Tonquellen übertragen, siehe „sources“
       --audio-exclude A,B  diese Tonquellen auslassen (Standard: Discord)
+      --audio-own   auch übertragen, was im Fenster von nativecast läuft (nur unter Linux)
       --no-audio    ohne Ton
   nativecast watch CODE [Optionen] ohne Fenster empfangen, zeigt Messwerte
       --mute        ohne Ton
@@ -223,6 +224,7 @@ fn cli_share(mut args: Args) -> Result<()> {
         let excluded = audio.exclude.clone();
         audio.include.retain(|e| !audio_select::contains(&excluded, e));
     }
+    audio.own |= args.flag("--audio-own");
     if args.flag("--no-audio") {
         audio.mode = Mode::Off;
     }

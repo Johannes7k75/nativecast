@@ -43,6 +43,7 @@ pub fn load(cfg: &Config) -> Vec<Profile> {
                 },
                 include: list(get("include").unwrap_or_default()),
                 exclude: list(get("exclude").unwrap_or_default()),
+                own: get("own_sound") == Some("true"),
             },
             fps: number("fps", 60).clamp(*FPS.start(), *FPS.end()),
             mbit: number("mbit", 15).clamp(*MBIT.start(), *MBIT.end()),
@@ -67,6 +68,7 @@ pub fn save(cfg: &mut Config, profiles: &[Profile]) {
             ),
             ("include", list(&p.audio.include)),
             ("exclude", list(&p.audio.exclude)),
+            ("own_sound", p.audio.own.to_string()),
             ("fps", p.fps.to_string()),
             ("mbit", p.mbit.to_string()),
             ("height", p.height.to_string()),
@@ -139,6 +141,7 @@ mod tests {
         let mut custom = profile("Mit = Zeichen");
         custom.audio.include = vec!["firefox".into(), "Mein Spiel, Teil 2".into()];
         custom.audio.mode = Mode::Only;
+        custom.audio.own = true;
         custom.fps = 144;
         custom.height = 1080;
         custom.sources.push("window:app\ttitle".into());
@@ -160,6 +163,7 @@ mod tests {
         cfg.set("profile0.fps", 0);
         cfg.set("profile0.mbit", "viel");
         assert_eq!((load(&cfg)[0].fps, load(&cfg)[0].mbit), (*FPS.start(), 15));
+        assert!(!load(&cfg)[0].audio.own, "older profiles do not contain it");
     }
 
     #[test]
