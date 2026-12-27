@@ -7,11 +7,13 @@
 *Lightweight peer-to-peer desktop streaming for Windows and Linux, written in Rust. The app and this page are in German.*
 
 <p align="center">
-  <img src="docs/start.png" height="330" alt="Startfenster: Bild, Ton, Bildrate und Qualität wählen, Stream starten oder einen Code eingeben">
-  <img src="docs/stream.png" height="330" alt="Laufender Stream mit Bedienleiste: Lautstärke, Auflösung, Bildrate, Bitrate und Verbindung">
+  <img src="docs/start.png" width="240" alt="Startfenster: Bild, Ton, Bildrate und Qualität wählen, darunter die Freunde mit eigenem Code und eigenen Rechten">
+  <img src="docs/stream.png" width="560" alt="Laufender Stream mit zwei Bildern nebeneinander und Bedienleiste: Lautstärke, Auswahl des Bildes, Bitrate und Verbindung">
 </p>
 
 - **Direkt von PC zu PC**: Ende-zu-Ende verschlüsselt, ohne Account, Port-Forwarding oder eigenen Server.
+- **Mehrere Bildschirme gleichzeitig**: bis zu vier Monitore und Fenster, zum Beispiel das Spiel auf dem einen und die Serie auf dem anderen.
+- **Eigener Code für jeden Freund**: Du legst einzeln fest, wer zuschauen und steuern darf, und kannst jeden Code jederzeit erneuern.
 - **Sparsam**: Aufnahme und H.264-Encoding laufen auf der Grafikkarte, und nur solange jemand zuschaut. Beim Testen brauchte der Host für 1080p60 rund 12 % eines CPU-Kerns und 85 MB RAM (Windows, AMD-Grafikkarte).
 - **Ton nach Wahl**: alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen, unter Linux auch einzelne Kanäle virtueller Mischpulte.
 - **Profile**: Bild, Ton, Bildrate und Qualität unter einem eigenen Namen speichern.
@@ -20,8 +22,9 @@
 
 ## Benutzen
 
-1. **Streamen**: Bild und Ton auswählen, **Stream starten**, **Code kopieren** und verschicken.
-2. **Zuschauen**: Code einfügen, **Verbinden**. Danach steht der Host unter „Zuletzt“.
+1. **Freunde anlegen**: Unter **Freunde** einen Namen eintragen, **Code kopieren** und verschicken.
+2. **Streamen**: Bild und Ton auswählen, **Stream starten**.
+3. **Zuschauen**: Code einfügen, **Verbinden**. Danach steht der Host unter „Zuletzt“.
 
 F11 oder Doppelklick schaltet auf Vollbild.
 
@@ -32,7 +35,7 @@ Ohne Installation geht es im Browser, siehe [Zuschauen im Browser](#zuschauen-im
 | 8 Mbit/s | Filme und Serien |
 | 15 Mbit/s | 1080p mit 60 fps |
 
-Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung knapp, senkt die App die Bitrate selbst.
+Der Host braucht so viel Upload wie Qualität × Bilder × Zuschauer. Wird die Leitung knapp, senkt die App die Bitrate selbst.
 
 **Gut zu wissen**
 
@@ -41,15 +44,38 @@ Der Host braucht so viel Upload wie Qualität × Zuschauer. Wird die Leitung kna
 - Mehr als 60 Bilder/s brauchen mehr Qualität (Mbit/s) und bei allen Zuschauern genug Rechenleistung.
 - Kopiergeschützte Dienste wie Netflix liefern beim Aufnehmen meist nur ein schwarzes Bild.
 
+### Freunde
+
+Jeder Freund hat seinen eigenen Code und eigene Rechte. Änderungen gelten sofort, auch mitten im Stream.
+
+- **Darf zuschauen**: Ist das aus, wartet sein Programm, bis er wieder darf.
+- **Steuern**: **nie**, **mit Rückfrage** oder **ohne Rückfrage**, siehe [Fernsteuern](#fernsteuern).
+- **Sieht**: alle Bilder oder nur das erste. Einstellbar, sobald mehrere Bilder ausgewählt sind.
+
+**Mehr → Neuer Code…** ersetzt den Code. Der alte gilt dann sofort nicht mehr, auch wenn gerade jemand damit zuschaut. Die Rechte bleiben. **Alle Codes erneuern…** macht das für alle auf einmal, **Mehr → Entfernen…** löscht einen Freund samt Code.
+
+Bis Version 0.3 hatten alle denselben Code. Nach dem Update steht er als „Alter gemeinsamer Code“ in der Liste und gilt weiter, bis du ihn entfernst.
+
+### Mehrere Bilder
+
+Unter **Bild** lassen sich bis zu vier Monitore und Fenster anhaken, auch während des Streams. Unter Linux wählt man sie zusammen im Systemdialog, sofern der Desktop das anbietet.
+
+Zuschauer sehen die Bilder neben- oder untereinander, je nachdem, wie sie größer werden. Ein Klick vergrößert eines davon, ein weiterer zeigt wieder alle. In der Leiste unten lässt sich auch gezielt eines auswählen.
+
+- Die Qualität gilt für jedes Bild. Zwei Bilder mit 15 Mbit/s brauchen also 30 Mbit/s Upload je Zuschauer.
+- Ein Bild, das gerade niemand ansieht, wird weder encodiert noch übertragen.
+- Den Ton gibt es nur einmal, für alle Bilder zusammen.
+- Zuschauer mit Version 0.3 oder älter sehen nur das erste Bild.
+
 ### Während des Streams ändern
 
-Ton, Bild, Auflösung, Bildrate und Qualität lassen sich im laufenden Stream ändern. Zuschauer bleiben verbunden, beim Umschalten kann es kurz haken. Unter Linux öffnet **Anderes Bild wählen** den Systemdialog; bis zur Auswahl läuft das bisherige Bild weiter.
+Ton, Bild, Auflösung, Bildrate und Qualität lassen sich im laufenden Stream ändern. Zuschauer bleiben verbunden, beim Umschalten kann es kurz haken. Unter Linux öffnet **Anderes Bild wählen** den Systemdialog; bis zur Auswahl geht es mit dem bisherigen weiter.
 
 ### Auflösung
 
 Der Host legt bei **Auflösung** fest, was höchstens übertragen wird. Jeder Zuschauer meldet außerdem, wie viel er braucht. Mit **Automatisch** ist das die Auflösung seines Bildschirms. Streamt jemand 2560×1440 und der einzige Zuschauer hat einen Bildschirm mit 1920×1080, werden also nur 1920×1080 übertragen.
 
-Bei mehreren Zuschauern bekommen alle dasselbe Bild: so groß, wie es der Zuschauer mit dem größten Bedarf braucht, aber nie größer als das Maximum des Hosts. Kleinere Bildschirme verkleinern es selbst. Zuschauer im Browser oder mit älteren Versionen melden nichts und zählen als „Original“. Vergrößert wird nie, und das Seitenverhältnis bleibt.
+Bei mehreren Zuschauern bekommen alle dasselbe Bild: so groß, wie es der Zuschauer mit dem größten Bedarf braucht, aber nie größer als das Maximum des Hosts. Kleinere Bildschirme verkleinern es selbst. Zuschauer im Browser oder mit älteren Versionen melden keine Auflösung und zählen als „Original“. Vergrößert wird nie, und das Seitenverhältnis bleibt.
 
 ### Ton auswählen
 
@@ -76,11 +102,13 @@ Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://ca
    Die Adresse steht danach in der Ausgabe. Sie ist ohne Anmeldung erreichbar, solange die Container laufen. Name, Port und Pfade lassen sich in `web/.env` ändern, siehe `web/.env.example`.
 
    Ohne Tunnel startet `make up-local` beides unter `http://localhost:8080`. Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Ohne Docker baut `make web` die Dateien nach `web/dist`; nötig sind Node 20 oder neuer, clang und einmalig `make setup-web`. Jeder Webserver geht, wenn er für `/t/…` die `index.html` liefert.
-2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Beim Streamen gibt es dann **Link für den Browser kopieren**.
+2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Danach gibt es bei jedem Freund auch **Mehr → Link für den Browser kopieren**.
 
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
 - Niemand muss sich anmelden oder einen Namen eingeben. Zuschauer heißen zuerst zum Beispiel „Gast 123“ und können ihren Namen unten links ändern, auch während des Streams.
-- Der Link enthält den Code, und der bleibt immer gleich: Wer ihn hat, kann jeden Stream sehen. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
+- Der Link enthält den Code des Freundes und gilt genauso lange. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
+- Mehrere Bilder zeigt die Seite wie die App. Über ein öffentliches Relay und auf Geräten, die nicht alle gleichzeitig schaffen, gibt es eines auf einmal; umschalten lässt es sich unten in der Leiste.
+- Nach einem Update von nativecast auch die Seite neu bauen, zum Beispiel mit `make up`. Ältere Seiten funktionieren weiter, zeigen aber nur das erste Bild.
 - Zum Verbindungsaufbau nutzen beide Seiten die öffentlichen Server von [iroh](https://www.iroh.computer) sowie STUN-Server von Cloudflare und Google. Diese sehen IP-Adressen, aber keine Inhalte.
 - Gehen unterwegs Pakete verloren, etwa im WLAN, sinkt die Qualität. Im Test blieben bei 0,1 % Verlust noch etwa 5 bis 10 Mbit/s. Das gilt dann für alle, denn es gibt nur eine Bitrate für alle Zuschauer.
 - Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann läuft der Stream über das Relay neben der Webseite, weiterhin Ende zu Ende verschlüsselt. Seine Geschwindigkeit hängt vom Pangolin-Server ab. nativecast findet es über die eingetragene Adresse; am besten läuft beides auf demselben Rechner.
@@ -91,7 +119,7 @@ Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://ca
 
 **Profil → Neues Profil…** speichert die aktuellen Einstellungen unter einem eigenen Namen, zum Beispiel für Filmabende oder ein bestimmtes Spiel. Es gibt beliebig viele Profile, und jedes lässt sich ändern, umbenennen und löschen. Weichen die Einstellungen vom gewählten Profil ab, erscheinen **Profil speichern** und **Verwerfen**, auch während eines Streams.
 
-- **Windows**: Das Profil merkt sich Monitor oder Fenster. Ist das Fenster nicht offen, fragt die App nach einem anderen Bild.
+- **Windows**: Das Profil merkt sich die angehakten Monitore und Fenster. Was davon gerade nicht da ist, wird ausgelassen. Ist nichts davon da, fragt die App nach einem anderen Bild.
 - **Linux**: Beim ersten Start mit einem Profil fragt der Systemdialog nach dem Bild. Erlaubt man dort das Merken, startet das Profil danach ohne Rückfrage. **Neu wählen** öffnet den Dialog beim nächsten Start wieder.
 
 ### Fernsteuern
@@ -100,12 +128,12 @@ Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://ca
 2. Der Host sieht oben im Fenster, wer fragt, und klickt auf **Erlauben** oder **Ablehnen**.
 3. **Steuerung beenden** oder Strg+Alt+X gibt die Steuerung zurück. Der Host kann sie jederzeit mit **Beenden** wegnehmen.
 
-Es steuert immer nur eine Person. Solange sie steuert, wird kopierter Text in beide Richtungen abgeglichen: hier kopieren, dort einfügen und umgekehrt. Was der Zuschauer zuletzt kopiert hat, geht gleich zu Beginn an den Host. Bilder und Dateien werden nicht übertragen, Texte über 1 MB auch nicht.
+Es steuert immer nur eine Person. Bei mehreren Bildern wirkt die Maus in dem, auf das sie zeigt. Solange sie steuert, wird kopierter Text in beide Richtungen abgeglichen: hier kopieren, dort einfügen und umgekehrt. Was der Zuschauer zuletzt kopiert hat, geht gleich zu Beginn an den Host. Bilder und Dateien werden nicht übertragen, Texte über 1 MB auch nicht.
 
-**Ohne Rückfrage erlauben** überspringt die Frage. Dann kann jeder, der den Code hat, den PC sofort bedienen. Deshalb ist das ausgeschaltet. Nimmt der Host die Steuerung weg, wird bis zur nächsten Zusage wieder gefragt.
+Was bei einer Anfrage passiert, stellt der Host unter **Steuern** für jeden Freund einzeln ein: **mit Rückfrage** ist voreingestellt, **nie** lehnt immer ab, **ohne Rückfrage** überspringt die Frage. Dann kann jeder, der diesen Code hat, den PC sofort bedienen. Nimmt der Host die Steuerung weg, wird bis zur nächsten Zusage bei allen wieder gefragt.
 
-- **Windows**: Programme, die als Administrator laufen, nehmen keine Eingaben an, ebenso die Abfrage der Benutzerkontensteuerung. Ist nur ein Fenster geteilt, gelten Klicks und Tasten nur für dieses Programm. Ein sicherer Schutz ist das nicht, also nur Leuten erlauben, denen man vertraut.
-- **Linux**: Steuern lässt sich nur ein ganzer Monitor, kein einzelnes Fenster. Unter niri, Sway und Hyprland geht es direkt. KDE und GNOME fragen den Host zusätzlich mit einem Systemdialog. Unter GNOME wird die Zwischenablage nicht abgeglichen.
+- **Windows**: Programme, die als Administrator laufen, nehmen keine Eingaben an, ebenso die Abfrage der Benutzerkontensteuerung. In einem geteilten Fenster gelten Klicks und Tasten nur für dieses Programm. Ein sicherer Schutz ist das nicht, also nur Leuten erlauben, denen man vertraut.
+- **Linux**: Steuern lassen sich nur ganze Monitore, keine einzelnen Fenster. Unter niri, Sway und Hyprland geht es direkt. KDE und GNOME fragen den Host zusätzlich mit einem Systemdialog. Unter GNOME wird die Zwischenablage nicht abgeglichen.
 - Tasten, die das eigene System abfängt, zum Beispiel die Windows-Taste oder Alt+Tab, wirken nur auf dem eigenen PC.
 
 ## Installieren
@@ -141,7 +169,8 @@ Findet die App keinen Encoder auf der Grafikkarte, rechnet der Prozessor. Das ko
 - Die Verbindung läuft über [iroh](https://iroh.computer) (QUIC). Klappt der direkte Weg nicht, geht der Stream über öffentliche Relays des iroh-Projekts. Die App zeigt dann „über Relay“ an.
 - Relays können nicht mitlesen. Sie sind aber gedrosselt und werden mit vielen anderen geteilt, der Stream kann dort also langsamer sein.
 - Wie bei jeder direkten Verbindung sehen Host und Zuschauer gegenseitig ihre IP-Adresse.
-- **Der Code ist der Schlüssel zu deinem Stream.** Er bleibt immer gleich, und wer ihn hat, kann zuschauen und nach der Steuerung fragen, solange du streamst. Für einen neuen Code nativecast schließen und diese Datei löschen. Das setzt auch Einstellungen und „Zuletzt“ zurück:
+- **Ein Code ist der Schlüssel zu deinem Stream.** Wer ihn hat, darf alles, was du diesem Freund erlaubt hast. Ist er in falsche Hände geraten, gib dem Freund einen neuen. Mit dem alten lässt sich dann höchstens noch feststellen, ob nativecast bei dir läuft und welche IP-Adresse du hast.
+- Freunde, Codes, Einstellungen und „Zuletzt“ stehen in dieser Datei. Löschst du sie, während nativecast geschlossen ist, fängst du ganz von vorne an:
   - Windows: `%APPDATA%\nativecast\config`
   - Linux: `~/.config/nativecast/config`
 
@@ -167,7 +196,8 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 
 | Datei | Aufgabe |
 | --- | --- |
-| `src/share.rs` | Host: ein Encoder, Verteilung an alle Zuschauer, Bitrate anpassen |
+| `src/share.rs` | Host: ein Encoder je Bild, Verteilung an alle Zuschauer, Bitrate anpassen |
+| `src/friends.rs` | Freunde, ihre Codes und Rechte |
 | `src/watch.rs` | Zuschauer: empfangen, decodieren, anzeigen, abspielen |
 | `src/remote.rs`, `src/grab.rs` | Fernsteuerung: Regeln und Nachrichten, Eingaben des Zuschauers |
 | `src/audio_select.rs`, `src/audio_mix.rs` | Auswahl der Programme, Mischer für Windows |
