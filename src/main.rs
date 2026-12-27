@@ -5,6 +5,7 @@ mod audio_mix;
 mod audio_select;
 mod clock;
 mod config;
+mod friends;
 mod grab;
 mod instance;
 mod media;
@@ -22,6 +23,7 @@ mod web;
 
 use anyhow::{Context, Result, bail};
 use audio_select::{AudioSelection, Mode};
+use friends::{Friend, Friends};
 use platform::Limit;
 use std::time::{Duration, Instant};
 
@@ -31,7 +33,9 @@ nativecast – Desktop-Streaming in nativer Auflösung
   nativecast                       Fenster öffnen, oder das schon offene nach vorne holen
   nativecast CODE                  Fenster öffnen und gleich zuschauen
   nativecast sources               Bild- und Tonquellen anzeigen
+  nativecast friends               Freunde und ihre Codes anzeigen
   nativecast share [Optionen]      ohne Fenster streamen
+      --friend F    nur den Code von F anzeigen, legt F bei Bedarf an
       --profile P   Einstellungen eines gespeicherten Profils verwenden
       --source N    Quelle aus der Liste (Standard: 0)
       --fps N       Bilder pro Sekunde, 5 bis 240 (Standard: 60)
@@ -129,6 +133,15 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        "friends" => {
+            let (secret, friends) = net::load_identity(&mut config::Config::load());
+            for f in friends {
+                let watch = if f.watch { "darf zuschauen" } else { "darf nicht zuschauen" };
+                let code = proto::ShareCode { id: secret.public(), token: f.token };
+                println!("{} ({watch}, Steuerung {}): {code}", f.name, f.control.label());
+            }
+            Ok(())
+        }
         "share" => cli_share(args),
         "watch" => cli_watch(args),
         "--version" => {
@@ -144,10 +157,23 @@ fn run() -> Result<()> {
 
 fn start_node(rt: &tokio::runtime::Runtime) -> Result<std::sync::Arc<net::Node>> {
     let mut cfg = config::Config::load();
-    let (secret, token) = net::load_identity(&mut cfg);
+    let (secret, friends) = net::load_identity(&mut cfg);
     let name = cfg.get("name").map(str::to_owned).unwrap_or_else(default_name);
     let web_url = cfg.get("web_url").unwrap_or_default().to_owned();
-    rt.block_on(net::Node::start(secret, token, name, web_url))
+    rt.block_on(net::Node::start(secret, Friends::new(friends), name, web_url))
+}
+
+/// Finds a friend, or adds somebody new.
+fn friend(friends: &Friends, name: &str) -> Result<Friend> {
+    let mut list = friends.list();
+    if let Some(known) = list.iter().find(|f| f.name.to_lowercase() == name.trim().to_lowercase()) {
+        return Ok(known.clone());
+    }
+    let new = Friend::new(friends::check_name(&list, name, None).map_err(|e| anyhow::anyhow!("--friend: {e}"))?);
+    list.push(new.clone());
+    friends::save(&mut config::Config::load(), &list);
+    friends.set(list);
+    Ok(new)
 }
 
 fn cli_share(mut args: Args) -> Result<()> {
@@ -198,15 +224,28 @@ fn cli_share(mut args: Args) -> Result<()> {
         remember: saved.map(|p| p.source),
     };
     let seconds = args.number("--seconds", u32::MAX)?;
+    let only = args.value("--friend")?;
     args.finish()?;
 
     let rt = runtime();
     let node = start_node(&rt)?;
+    let everybody = node.friends.list();
+    let shown = match only {
+        Some(name) => vec![friend(&node.friends, &name)?],
+        None if everybody.is_empty() => vec![friend(&node.friends, "Freund 1")?],
+        None => everybody,
+    };
     let share = share::Share::start(rt.handle(), cfg, || {});
     node.set_share(Some(share.clone()));
-    println!("Quelle: {}\nCode: {}", source.label, node.code);
-    if let Some(link) = config::Config::load().get("web_url").and_then(|page| web::link(page, &node.code)) {
-        println!("Link: {link}");
+    println!("Quelle: {}", source.label);
+    let page = config::Config::load().get("web_url").unwrap_or_default().to_owned();
+    for f in &shown {
+        let who = if shown.len() > 1 { format!(" für {}", f.name) } else { String::new() };
+        let code = node.code(f);
+        println!("Code{who}: {code}");
+        if let Some(link) = web::link(&page, &code) {
+            println!("Link{who}: {link}");
+        }
     }
     let start = Instant::now();
     // A restore token works only once, so the profile needs the new one.

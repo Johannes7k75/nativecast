@@ -3,7 +3,7 @@
 use crate::{
     clock::now_us,
     media::{AudioPacket, Frame, VideoPacket},
-    net::{self, CLOSE_DENIED, CLOSE_OFFLINE, Node},
+    net::{self, CLOSE_DENIED, CLOSE_OFFLINE, CLOSE_PAUSED, Node},
     platform::{self, Decoder, Limit},
     proto::{self, ALPN, ShareCode},
     remote::Controller,
@@ -163,7 +163,10 @@ pub async fn run(watch: Arc<Watch>, node: Arc<Node>) {
         };
         let status = match end {
             Err(e) if e.is::<Denied>() => {
-                watch.set_status(WatchStatus::Failed("Code wurde abgelehnt".into()));
+                *watch.current.lock().unwrap() = None;
+                watch.set_status(WatchStatus::Failed(
+                    "Dieser Code gilt nicht mehr.\nLass dir einen neuen schicken.".into(),
+                ));
                 return;
             }
             Err(e) => WatchStatus::Waiting(format!("{e:#}")),
@@ -195,6 +198,9 @@ fn explain(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
         Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CLOSE_DENIED => Denied.into(),
         Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CLOSE_OFFLINE => {
             anyhow!("Stream ist gerade offline")
+        }
+        Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CLOSE_PAUSED => {
+            anyhow!("Du darfst hier gerade nicht zuschauen")
         }
         Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CLOSE_ENDED => anyhow!("Stream beendet"),
         Some(_) => anyhow!("Verbindung verloren"),

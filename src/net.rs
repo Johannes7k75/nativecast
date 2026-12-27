@@ -1,8 +1,10 @@
 //! The iroh endpoint: identity, incoming viewers and connection details.
 
 use crate::{
-    config::Config,
-    proto::{self, ALPN, ShareCode, Token},
+    config::{Config, from_hex, to_hex},
+    friends::{self, Friend, Friends},
+    proto::{self, ALPN, ShareCode},
+    remote::Policy,
     share::{Path, Share},
     web,
 };
@@ -20,28 +22,41 @@ use tokio::sync::watch;
 
 pub const CLOSE_DENIED: VarInt = VarInt::from_u32(1);
 pub const CLOSE_OFFLINE: VarInt = VarInt::from_u32(2);
+/// The code is valid, but its owner may not watch at the moment. Up to version
+/// 0.3 viewers take it for a lost connection and try again, too.
+pub const CLOSE_PAUSED: VarInt = VarInt::from_u32(4);
 
 pub struct Node {
     pub ep: Endpoint,
-    pub code: ShareCode,
+    pub friends: Arc<Friends>,
     pub name: Mutex<String>,
     share: Mutex<Option<Arc<Share>>>,
     web_url: watch::Sender<String>,
 }
 
-/// Loads the persistent identity so the share code stays the same.
-pub fn load_identity(cfg: &mut Config) -> (SecretKey, Token) {
-    let stored = cfg.get("identity").and_then(|s| {
-        let raw: Vec<u8> =
-            (0..s.len() / 2).filter_map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
-        <[u8; 48]>::try_from(raw).ok()
+/// Loads the persistent identity, so that the codes stay the same, and
+/// everybody who has one.
+pub fn load_identity(cfg: &mut Config) -> (SecretKey, Vec<Friend>) {
+    let stored = cfg.get("identity").and_then(|s| <[u8; 48]>::try_from(from_hex(s)?).ok());
+    let friends = friends::load(cfg).unwrap_or_else(|| {
+        // Up to version 0.3 the second part was the token for everybody. It stays
+        // valid until the user removes it from the list.
+        let shared = stored.map(|raw| Friend {
+            name: friends::SHARED.into(),
+            token: raw[32..].try_into().unwrap(),
+            watch: true,
+            control: if cfg.get("remote_auto") == Some("1") { Policy::Accept } else { Policy::Ask },
+        });
+        let list = Vec::from_iter(shared);
+        friends::save(cfg, &list);
+        list
     });
     let raw = stored.unwrap_or_else(|| {
         let raw = new_identity();
-        cfg.set("identity", raw.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        cfg.set("identity", to_hex(&raw));
         raw
     });
-    (SecretKey::from_bytes(raw[..32].try_into().unwrap()), raw[32..].try_into().unwrap())
+    (SecretKey::from_bytes(raw[..32].try_into().unwrap()), friends)
 }
 
 fn new_identity() -> [u8; 48] {
@@ -53,7 +68,7 @@ fn new_identity() -> [u8; 48] {
 
 impl Node {
     /// `web_url` is the address of the page for viewers in the browser, or empty.
-    pub async fn start(secret: SecretKey, token: Token, name: String, web_url: String) -> Result<Arc<Self>> {
+    pub async fn start(secret: SecretKey, friends: Arc<Friends>, name: String, web_url: String) -> Result<Arc<Self>> {
         let ep = Endpoint::builder(presets::N0)
             .secret_key(secret)
             .alpns(vec![ALPN.to_vec(), web::ALPN.to_vec()])
@@ -62,8 +77,8 @@ impl Node {
             .await
             .context("Netzwerk konnte nicht gestartet werden")?;
         let node = Arc::new(Self {
-            code: ShareCode { id: ep.id(), token },
             ep,
+            friends,
             name: Mutex::new(name),
             share: Mutex::new(None),
             web_url: watch::Sender::new(web_url),
@@ -71,6 +86,17 @@ impl Node {
         tokio::spawn(accept_loop(node.clone(), node.ep.clone(), false));
         tokio::spawn(own_relay_loop(node.clone()));
         Ok(node)
+    }
+
+    pub fn code(&self, friend: &Friend) -> ShareCode {
+        ShareCode { id: self.ep.id(), token: friend.token }
+    }
+
+    /// Has to be called after a change in the list of friends.
+    pub fn recheck(&self) {
+        if let Some(share) = self.share() {
+            share.recheck();
+        }
     }
 
     pub fn set_web_url(&self, url: &str) {
@@ -91,6 +117,19 @@ impl Node {
 
     pub fn share(&self) -> Option<Arc<Share>> {
         self.share.lock().unwrap().clone().filter(|s| !s.is_closed())
+    }
+}
+
+#[cfg(test)]
+impl Node {
+    /// A new one with a single friend called Kim.
+    pub fn for_test(rt: &tokio::runtime::Runtime, name: &str) -> Arc<Self> {
+        let friends = Friends::new(vec![Friend::new("Kim".into())]);
+        rt.block_on(Self::start(SecretKey::generate(), friends, name.into(), String::new())).unwrap()
+    }
+
+    pub fn first_code(&self) -> ShareCode {
+        self.code(&self.friends.list()[0])
     }
 }
 
@@ -164,21 +203,25 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -
         anyhow::Ok((send, recv, token, name))
     };
     let (mut send, recv, token, name) = tokio::time::timeout(Duration::from_secs(10), handshake).await??;
-    if token != node.code.token {
+    let Some(guest) = node.friends.guest(token, name) else {
         conn.close(CLOSE_DENIED, b"denied");
         return Ok(());
-    }
+    };
     let Some(share) = node.share() else {
         conn.close(CLOSE_OFFLINE, b"offline");
         return Ok(());
     };
+    if let Some(code) = guest.refusal() {
+        conn.close(code, b"");
+        return Ok(());
+    }
     let own_name = node.name.lock().unwrap().clone();
     proto::write_welcome(&mut send, &own_name).await?;
     if conn.alpn() == web::ALPN {
         let fallback = if own_relay { Path::OwnRelay } else { Path::WebRelay };
-        web::serve(share, conn, name, send, recv, fallback).await;
+        web::serve(share, conn, guest, send, recv, fallback).await;
     } else {
-        share.serve(conn, name, recv).await;
+        share.serve(conn, guest, recv).await;
     }
     Ok(())
 }
@@ -194,4 +237,83 @@ pub fn path_info(conn: &Connection) -> (bool, u32) {
 pub fn close(rt: &tokio::runtime::Runtime, node: &Node) {
     node.set_share(None);
     let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), node.ep.close()).await });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::endpoint::ConnectionError;
+
+    #[test]
+    fn the_code_from_older_versions_stays_valid() {
+        let mut cfg = Config::in_memory();
+        // A new user starts without anybody.
+        let (secret, friends) = load_identity(&mut cfg);
+        assert!(friends.is_empty());
+        let (again, friends) = load_identity(&mut cfg);
+        assert!(again.to_bytes() == secret.to_bytes() && friends.is_empty());
+
+        let mut cfg = Config::in_memory();
+        cfg.set("identity", to_hex(&[7; 48]));
+        cfg.set("remote_auto", 1);
+        let (secret, friends) = load_identity(&mut cfg);
+        assert_eq!(secret.to_bytes(), [7; 32]);
+        let shared = Friend { name: friends::SHARED.into(), token: [7; 16], watch: true, control: Policy::Accept };
+        assert_eq!(friends, [shared]);
+        // Once it is removed, it does not come back.
+        friends::save(&mut cfg, &[]);
+        assert!(load_identity(&mut cfg).1.is_empty());
+    }
+
+    #[test]
+    fn a_new_code_shuts_out_only_its_owner() {
+        let rt = crate::runtime();
+        let host = Node::for_test(&rt, "host");
+        let mut friends = ["Anna", "Ben"].map(|name| Friend::new(name.into()));
+        let change = |friends: &[Friend]| {
+            host.friends.set(friends.to_vec());
+            host.recheck();
+        };
+        change(&friends);
+        let share = Share::for_test(rt.handle());
+        host.set_share(Some(share.clone()));
+        rt.block_on(async {
+            let ep = Endpoint::bind(presets::Minimal).await.unwrap();
+            // Returns whether there was a welcome, and what keeps the connection open.
+            let join = async |friend: &Friend| {
+                let conn = ep.connect(host.ep.addr(), ALPN).await.unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                proto::write_hello(&mut send, &friend.token, "").await.unwrap();
+                (proto::read_name(&mut recv).await.is_ok(), conn, send)
+            };
+            let closed =
+                async |conn: &Connection| match tokio::time::timeout(Duration::from_secs(5), conn.closed()).await {
+                    Ok(ConnectionError::ApplicationClosed(c)) => c.error_code,
+                    other => panic!("{other:?}"),
+                };
+            let (anna, ben) = (join(&friends[0]).await, join(&friends[1]).await);
+            assert!(anna.0 && ben.0);
+            let old = friends[0].clone();
+            friends[0].renew();
+            change(&friends);
+            assert_eq!(closed(&anna.1).await, CLOSE_DENIED);
+            let again = join(&old).await;
+            assert!(!again.0 && closed(&again.1).await == CLOSE_DENIED);
+            assert!(join(&friends[0]).await.0);
+
+            // Ben has not noticed any of this, but he may not watch any more.
+            assert!(ben.1.close_reason().is_none());
+            friends[1].watch = false;
+            change(&friends);
+            assert_eq!(closed(&ben.1).await, CLOSE_PAUSED);
+            let again = join(&friends[1]).await;
+            assert!(!again.0 && closed(&again.1).await == CLOSE_PAUSED);
+            friends[1].watch = true;
+            change(&friends);
+            assert!(join(&friends[1]).await.0);
+            ep.close().await;
+        });
+        host.set_share(None);
+        share.wait_for_end();
+    }
 }

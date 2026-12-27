@@ -3,9 +3,11 @@
 use crate::{
     audio_select::{AudioSelection, Mode},
     clock::now_us,
+    friends::Guest,
     media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
     platform::{self, Limit, SourceId, VideoConfig, VideoCtl, VideoSink},
-    proto, remote,
+    proto,
+    remote::{self, Asker},
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -81,6 +83,7 @@ pub struct ShareStatus {
 
 pub struct ViewerInfo {
     pub name: String,
+    pub token: proto::Token,
     pub relay: bool,
     pub rtt_ms: u32,
 }
@@ -99,14 +102,11 @@ pub enum Path {
     WebRelay,
 }
 
-/// Viewers in the browser may change theirs at any time.
-pub type Name = Arc<Mutex<String>>;
-
 /// The largest picture that a viewer can make use of, which may change as well.
 pub type Wish = Arc<Mutex<Limit>>;
 
 pub struct Viewer {
-    name: Name,
+    guest: Guest,
     conn: Connection,
     path: Path,
     /// Round-trip time in ms on a direct web path.
@@ -124,6 +124,13 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    /// Disconnects somebody who may not watch any more.
+    fn check(&self) {
+        if let Some(code) = self.guest.refusal() {
+            self.conn.close(code, b"");
+        }
+    }
+
     fn queued(&self) -> usize {
         self.video.max_capacity() - self.video.capacity()
     }
@@ -259,13 +266,21 @@ impl Share {
                 } else {
                     crate::net::path_info(&v.conn)
                 };
-                ViewerInfo { name: v.name.lock().unwrap().clone(), relay, rtt_ms }
+                ViewerInfo { name: v.guest.name(), token: v.guest.token, relay, rtt_ms }
             })
             .collect()
     }
 
+    /// Applies changed rights to everybody who is connected.
+    pub fn recheck(&self) {
+        for v in self.viewers.lock().unwrap().iter() {
+            v.check();
+        }
+        self.remote.recheck();
+    }
+
     /// Serves one authenticated viewer until it disconnects.
-    pub async fn serve(self: &Arc<Self>, conn: Connection, name: String, mut control: RecvStream) {
+    pub async fn serve(self: &Arc<Self>, conn: Connection, guest: Guest, mut control: RecvStream) {
         let limit = Wish::default();
         let control_loop = async {
             let mut b = [0u8];
@@ -284,11 +299,12 @@ impl Share {
             }
         };
         // One request at a time. Older viewers never open such a stream.
+        let who = Arc::new(guest.clone());
         let remote_control = async {
             while let Ok((send, recv)) = conn.accept_bi().await {
                 let share = self.clone();
                 let target = Arc::new(move || *share.target.lock().unwrap());
-                if let Err(e) = self.remote.serve(&name, send, recv, target, &*self.repaint).await {
+                if let Err(e) = self.remote.serve(who.clone(), send, recv, target, &*self.repaint).await {
                     eprintln!("Fernsteuerung: {e:#}");
                 }
             }
@@ -299,7 +315,7 @@ impl Share {
                 _ = remote_control => {}
             }
         };
-        self.serve_streams(&conn, Arc::new(Mutex::new(name.clone())), Path::Iroh, limit.clone(), control).await;
+        self.serve_streams(&conn, guest, Path::Iroh, limit.clone(), control).await;
         conn.close(VarInt::from_u32(0), b"");
     }
 
@@ -307,12 +323,12 @@ impl Share {
     pub async fn serve_streams(
         &self,
         conn: &Connection,
-        name: Name,
+        guest: Guest,
         path: Path,
         limit: Wish,
         control: impl Future<Output = ()>,
     ) {
-        let (viewer, video_rx, audio_rx) = self.join(conn, name, path, limit);
+        let (viewer, video_rx, audio_rx) = self.join(conn, guest, path, limit);
         tokio::select! {
             // Browsers read the streams in this order, and one of video may never end.
             biased;
@@ -328,7 +344,7 @@ impl Share {
     pub fn join(
         &self,
         conn: &Connection,
-        name: Name,
+        guest: Guest,
         path: Path,
         limit: Wish,
     ) -> (Arc<Viewer>, mpsc::Receiver<(VideoPacket, bool)>, mpsc::Receiver<AudioPacket>) {
@@ -336,7 +352,7 @@ impl Share {
         let (video_tx, video_rx) = mpsc::channel(queue_limit(*FPS.end()));
         let (audio_tx, audio_rx) = mpsc::channel(100);
         let viewer = Arc::new(Viewer {
-            name,
+            guest,
             conn: conn.clone(),
             path,
             direct_rtt: AtomicU32::new(0),
@@ -352,6 +368,8 @@ impl Share {
         if self.is_closed() {
             conn.close(CLOSE_ENDED, b"ended");
         }
+        // Something may have changed since the handshake.
+        viewer.check();
         self.request_key();
         (self.repaint)();
         (viewer, video_rx, audio_rx)
@@ -371,8 +389,9 @@ impl Share {
         Some(host.and(wanted?))
     }
 
-    pub fn rename(&self, viewer: &Name, name: String) {
-        *viewer.lock().unwrap() = name;
+    /// Viewers in the browser may change their name at any time.
+    pub fn rename(&self, guest: &Guest, name: String) {
+        guest.rename(name);
         (self.repaint)();
     }
 
@@ -396,6 +415,31 @@ impl Share {
         for v in self.viewers.lock().unwrap().iter() {
             let _ = v.audio.try_send(packet.clone());
         }
+    }
+}
+
+#[cfg(test)]
+impl Share {
+    /// Without sound, and on Windows without a picture, too.
+    pub fn for_test(rt: &tokio::runtime::Handle) -> Arc<Self> {
+        #[cfg(windows)]
+        let source = SourceId::Monitor(0);
+        #[cfg(target_os = "linux")]
+        let source = SourceId::TestPattern(360);
+        let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
+        let settings = Settings { fps: 30, bitrate: 1_000_000, limit: Limit::NONE, audio };
+        Self::start(rt, ShareConfig { source, settings, remember: None }, || {})
+    }
+
+    /// Waits for the encoder. See `main` for what happens if the process ends too early.
+    pub fn wait_for_end(self: Arc<Self>) {
+        self.stop();
+        let start = Instant::now();
+        while Arc::strong_count(&self) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -906,20 +950,16 @@ mod tests {
     #[test]
     #[ignore = "needs PipeWire and a tone"]
     fn settings_change_while_someone_watches() {
-        use crate::{config::Config, net, watch::*};
+        use crate::{net::Node, watch::*};
         let rt = crate::runtime();
-        let node = |name: &str| {
-            let (secret, token) = net::load_identity(&mut Config::in_memory());
-            rt.block_on(net::Node::start(secret, token, name.into(), String::new())).unwrap()
-        };
-        let (host, viewer) = (node("host"), node("viewer"));
+        let (host, viewer) = (Node::for_test(&rt, "host"), Node::for_test(&rt, "viewer"));
         let only = |app: &str| AudioSelection { mode: Mode::Only, include: vec![app.into()], exclude: vec![] };
         let mut settings = Settings { fps: 30, bitrate: 5_000_000, limit: Limit::NONE, audio: only("firefox") };
         let source = SourceId::TestPattern(720);
         let share =
             Share::start(rt.handle(), ShareConfig { source, settings: settings.clone(), remember: None }, || {});
         host.set_share(Some(share.clone()));
-        let watch = Watch::start(rt.handle(), viewer, host.code, || {});
+        let watch = Watch::start(rt.handle(), viewer, host.first_code(), || {});
         watch.set_volume(0.0);
 
         let started = std::cell::Cell::new(false);
@@ -970,13 +1010,7 @@ mod tests {
         assert_eq!(share.viewers().len(), 1);
         watch.stop();
         host.set_share(None);
-        // See `main` for what happens if the process ends too early.
-        let start = Instant::now();
-        while Arc::strong_count(&share) > 1 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_secs(1));
+        share.wait_for_end();
     }
 
     /// Run by ci/e2e-linux.sh. Slow pictures, so that any computer can keep up.
@@ -984,12 +1018,9 @@ mod tests {
     #[test]
     #[ignore = "needs an encoder"]
     fn the_most_demanding_viewer_decides_the_size() {
-        use crate::{config::Config, net, watch::*};
+        use crate::{net::Node, watch::*};
         let rt = crate::runtime();
-        let node = |name: &str| {
-            let (secret, token) = net::load_identity(&mut Config::in_memory());
-            rt.block_on(net::Node::start(secret, token, name.into(), String::new())).unwrap()
-        };
+        let node = |name: &str| Node::for_test(&rt, name);
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
         let mut settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio };
         let cfg = ShareConfig { source: SourceId::TestPattern(1440), settings: settings.clone(), remember: None };
@@ -997,7 +1028,7 @@ mod tests {
         let host = node("host");
         host.set_share(Some(share.clone()));
         let join = |name: &str, limit| {
-            let watch = Watch::new(host.code, || {});
+            let watch = Watch::new(host.first_code(), || {});
             watch.set_limit(limit);
             rt.spawn(run(watch.clone(), node(name)));
             watch
@@ -1041,12 +1072,7 @@ mod tests {
         assert_eq!(widths, [1920, 2560, 1280, 2560, 1920, 1080]);
         a.stop();
         host.set_share(None);
-        let start = Instant::now();
-        while Arc::strong_count(&share) > 1 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_secs(1));
+        share.wait_for_end();
     }
 
     /// Run by ci/remote-linux.sh, which checks what has arrived.
@@ -1055,23 +1081,18 @@ mod tests {
     #[ignore = "needs an invisible desktop"]
     fn a_viewer_controls_the_desktop() {
         use crate::{
-            config::Config,
-            net,
+            net::Node,
             remote::{Input, Phase, Policy, Reason},
             watch::*,
         };
         let rt = crate::runtime();
-        let node = |name: &str| {
-            let (secret, token) = net::load_identity(&mut Config::in_memory());
-            rt.block_on(net::Node::start(secret, token, name.into(), String::new())).unwrap()
-        };
-        let (host, viewer) = (node("host"), node("viewer"));
+        let (host, viewer) = (Node::for_test(&rt, "host"), Node::for_test(&rt, "viewer"));
         let audio = AudioSelection { mode: Mode::Off, ..Default::default() };
         let settings = Settings { fps: 30, bitrate: 3_000_000, limit: Limit::NONE, audio };
         let cfg = ShareConfig { source: SourceId::TestPattern(360), settings, remember: None };
         let share = Share::start(rt.handle(), cfg, || {});
         host.set_share(Some(share.clone()));
-        let watch = Watch::start(rt.handle(), viewer, host.code, || {});
+        let watch = Watch::start(rt.handle(), viewer, host.first_code(), || {});
         let wait = |what: &str, done: &dyn Fn() -> bool| {
             let start = Instant::now();
             while !done() {
@@ -1088,10 +1109,14 @@ mod tests {
         wait("picture", &|| watch.frame().is_some());
         watch.remote.ask();
         wait("refused", &|| watch.remote.phase() == Phase::Off(Some(Reason::Refused)));
-        share.remote.set_policy(Policy::Accept);
+        share.remote.attend();
+        let mut friends = host.friends.list();
+        friends[0].control = Policy::Accept;
+        host.friends.set(friends);
+        host.recheck();
         watch.remote.ask();
         wait("control", &|| watch.remote.phase() == Phase::Active);
-        assert_eq!(share.remote.active().as_deref(), Some("viewer"));
+        assert_eq!(share.remote.active().as_deref(), Some("Kim („viewer“)"));
         assert!(watch.stats().delay_ms <= 150);
 
         let send = |inputs: &[Input]| {

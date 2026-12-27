@@ -263,12 +263,29 @@ impl Drop for Hands {
 }
 
 /// What happens when a viewer asks for control.
-#[derive(Clone, Copy, PartialEq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Policy {
-    #[default]
     Refuse,
     Ask,
     Accept,
+}
+
+impl Policy {
+    pub const ALL: [Self; 3] = [Self::Refuse, Self::Ask, Self::Accept];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Refuse => "nie",
+            Self::Ask => "mit Rückfrage",
+            Self::Accept => "ohne Rückfrage",
+        }
+    }
+}
+
+/// A viewer who may ask for control. The answers can change at any time.
+pub trait Asker: Send + Sync {
+    fn name(&self) -> String;
+    fn policy(&self) -> Policy;
 }
 
 /// Opens the input devices for a picture that may change while they are used.
@@ -278,19 +295,20 @@ pub type TargetFn = Arc<dyn Fn() -> Option<Target> + Send + Sync>;
 
 struct Asking {
     id: u32,
-    name: String,
+    who: Arc<dyn Asker>,
     answer: oneshot::Sender<Arc<Notify>>,
 }
 
 struct Active {
     id: u32,
-    name: String,
+    who: Arc<dyn Asker>,
     stop: Arc<Notify>,
 }
 
 #[derive(Default)]
 struct State {
-    policy: Policy,
+    /// Somebody can see who is in control and end it. Until then nobody gets it.
+    attended: bool,
     /// The host has taken control back. From then on nobody gets it without
     /// asking until the host agrees again.
     ended: bool,
@@ -311,18 +329,31 @@ impl Host {
         Self { state: Default::default(), open }
     }
 
-    pub fn set_policy(&self, policy: Policy) {
-        self.state.lock().unwrap().policy = policy;
+    /// Has to be called by whoever shows the questions and the viewer in control.
+    pub fn attend(&self) {
+        self.state.lock().unwrap().attended = true;
     }
 
     /// Viewers waiting for an answer.
     pub fn asking(&self) -> Vec<(u32, String)> {
-        self.state.lock().unwrap().asking.iter().map(|a| (a.id, a.name.clone())).collect()
+        self.state.lock().unwrap().asking.iter().map(|a| (a.id, a.who.name())).collect()
     }
 
     /// Who is in control.
     pub fn active(&self) -> Option<String> {
-        self.state.lock().unwrap().active.as_ref().map(|a| a.name.clone())
+        self.state.lock().unwrap().active.as_ref().map(|a| a.who.name())
+    }
+
+    /// Takes control from a viewer who has lost the right to it.
+    pub fn recheck(&self) {
+        let state = &mut *self.state.lock().unwrap();
+        // They learn that they were refused.
+        state.asking.retain(|a| a.who.policy() != Policy::Refuse);
+        if let Some(active) = &state.active
+            && active.who.policy() == Policy::Refuse
+        {
+            active.stop.notify_one();
+        }
     }
 
     /// Why control failed the last time.
@@ -331,8 +362,8 @@ impl Host {
     }
 
     #[cfg(test)]
-    pub fn pretend_request(&self, name: &str) {
-        let _ = self.request(name);
+    pub fn pretend_request(&self, who: impl Asker + 'static) {
+        let _ = self.request(Arc::new(who));
     }
 
     /// The host's own answer to a request.
@@ -347,7 +378,7 @@ impl Host {
         let asking = state.asking.remove(i);
         if accept && state.active.is_none() {
             let stop = Arc::new(Notify::new());
-            state.active = Some(Active { id, name: asking.name, stop: stop.clone() });
+            state.active = Some(Active { id, who: asking.who, stop: stop.clone() });
             // If the viewer has just left, the lease ends together with the request.
             let _ = asking.answer.send(stop);
             // The others learn that they are too late.
@@ -367,7 +398,7 @@ impl Host {
     /// Serves one request until control ends.
     pub async fn serve(
         &self,
-        name: &str,
+        who: Arc<dyn Asker>,
         mut send: impl AsyncWrite + Unpin,
         mut recv: impl AsyncRead + Unpin,
         target: TargetFn,
@@ -376,7 +407,7 @@ impl Host {
         let mut hello = [0; 2];
         tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut hello)).await??;
         ensure!(hello == HELLO, "Unbekannter Stream");
-        let end = self.control(name, &mut send, &mut recv, target, repaint).await;
+        let end = self.control(who, &mut send, &mut recv, target, repaint).await;
         repaint();
         let reason = *end.as_ref().unwrap_or(&Reason::Ended);
         // Fails if the viewer is the one who ended it.
@@ -390,13 +421,13 @@ impl Host {
 
     async fn control(
         &self,
-        name: &str,
+        who: Arc<dyn Asker>,
         send: &mut (impl AsyncWrite + Unpin),
         recv: &mut (impl AsyncRead + Unpin),
         target: TargetFn,
         repaint: &(dyn Fn() + Sync),
     ) -> Result<Reason> {
-        let (id, answer) = match self.request(name) {
+        let (id, answer) = match self.request(who) {
             Ok(r) => r,
             Err(reason) => return Ok(reason),
         };
@@ -456,10 +487,11 @@ impl Host {
     }
 
     /// Queues the request. Nobody can queue behind an active viewer.
-    fn request(&self, name: &str) -> Result<(u32, oneshot::Receiver<Arc<Notify>>), Reason> {
+    fn request(&self, who: Arc<dyn Asker>) -> Result<(u32, oneshot::Receiver<Arc<Notify>>), Reason> {
         let (answer, receiver) = oneshot::channel();
         let mut state = self.state.lock().unwrap();
-        if state.policy == Policy::Refuse {
+        let policy = who.policy();
+        if !state.attended || policy == Policy::Refuse {
             return Err(Reason::Refused);
         }
         if state.active.is_some() {
@@ -467,8 +499,8 @@ impl Host {
         }
         state.next_id += 1;
         let id = state.next_id;
-        state.asking.push(Asking { id, name: name.to_owned(), answer });
-        if state.policy == Policy::Accept && !state.ended {
+        state.asking.push(Asking { id, who, answer });
+        if policy == Policy::Accept && !state.ended {
             Self::settle(&mut state, id, true);
         }
         Ok((id, receiver))
@@ -690,6 +722,30 @@ mod tests {
     use super::*;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
 
+    /// A viewer whose rights can be changed.
+    #[derive(Clone)]
+    struct Person(&'static str, Arc<Mutex<Policy>>);
+
+    impl Person {
+        fn new(name: &'static str, policy: Policy) -> Self {
+            Self(name, Arc::new(Mutex::new(policy)))
+        }
+
+        fn set(&self, policy: Policy) {
+            *self.1.lock().unwrap() = policy;
+        }
+    }
+
+    impl Asker for Person {
+        fn name(&self) -> String {
+            self.0.into()
+        }
+
+        fn policy(&self) -> Policy {
+            *self.1.lock().unwrap()
+        }
+    }
+
     /// Records what would have happened to a real computer.
     #[derive(Clone, Default)]
     struct Fake {
@@ -719,7 +775,7 @@ mod tests {
             self.copy.lock().unwrap().as_ref().unwrap().send(copied).ok().unwrap();
         }
 
-        fn host(&self, policy: Policy) -> Arc<Host> {
+        fn host(&self) -> Arc<Host> {
             let fake = self.clone();
             let host = Host::new(Box::new(move |_| {
                 let fake = fake.clone();
@@ -732,7 +788,7 @@ mod tests {
                     Ok(Device { input, clipboard: Some(fake.clipboard("secret of the host")), repeats: false })
                 })
             }));
-            host.set_policy(policy);
+            host.attend();
             Arc::new(host)
         }
 
@@ -748,22 +804,22 @@ mod tests {
     type Stream = (WriteHalf<DuplexStream>, ReadHalf<DuplexStream>);
 
     /// The viewer's end of a stream that the host is serving.
-    fn open(host: &Arc<Host>, name: &'static str) -> Stream {
+    fn open(host: &Arc<Host>, who: &Person) -> Stream {
         let (ours, theirs) = duplex(64 * 1024);
-        let host = host.clone();
+        let (host, who) = (host.clone(), Arc::new(who.clone()));
         tokio::spawn(async move {
             let (recv, send) = split(theirs);
-            let _ = host.serve(name, send, recv, Arc::new(|| None), &|| {}).await;
+            let _ = host.serve(who, send, recv, Arc::new(|| None), &|| {}).await;
         });
         let (recv, send) = split(ours);
         (send, recv)
     }
 
-    fn viewer(host: &Arc<Host>, name: &'static str, fake: &Fake) -> (Arc<Controller>, tokio::task::JoinHandle<()>) {
+    fn viewer(host: &Arc<Host>, who: &Person, fake: &Fake) -> (Arc<Controller>, tokio::task::JoinHandle<()>) {
         let controller = Arc::new(Controller::default());
-        let (c, host, fake) = (controller.clone(), host.clone(), fake.clone());
+        let (c, host, who, fake) = (controller.clone(), host.clone(), who.clone(), fake.clone());
         let task = tokio::spawn(async move {
-            let connect = || async { Ok(open(&host, name)) };
+            let connect = || async { Ok(open(&host, &who)) };
             let _ = c.run(connect, || Some(fake.clipboard("from the viewer")), |_| {}, &|| {}).await;
         });
         (controller, task)
@@ -792,8 +848,8 @@ mod tests {
     #[tokio::test]
     async fn the_host_decides_and_can_end_it() {
         let (local, remote) = (Fake::default(), Fake::default());
-        let host = remote.host(Policy::Ask);
-        let (viewer, _task) = viewer(&host, "Anna", &local);
+        let host = remote.host();
+        let (viewer, _task) = viewer(&host, &Person::new("Anna", Policy::Ask), &local);
         ask(&viewer).await;
         until("asking", || !host.asking().is_empty()).await;
         viewer.send(Input::Key(30, true));
@@ -827,8 +883,8 @@ mod tests {
     #[tokio::test]
     async fn accepting_on_its_own_stops_after_the_host_took_control_back() {
         let (local, remote) = (Fake::default(), Fake::default());
-        let host = remote.host(Policy::Accept);
-        let (viewer, _task) = viewer(&host, "Anna", &local);
+        let host = remote.host();
+        let (viewer, _task) = viewer(&host, &Person::new("Anna", Policy::Accept), &local);
         ask(&viewer).await;
         until("active", || viewer.phase() == Phase::Active).await;
         viewer.stop();
@@ -850,10 +906,11 @@ mod tests {
     #[tokio::test]
     async fn only_one_viewer_controls() {
         let (local, remote) = (Fake::default(), Fake::default());
-        let host = remote.host(Policy::Ask);
-        let (anna, task) = viewer(&host, "Anna", &local);
-        let (ben, _task) = viewer(&host, "Ben", &Fake::default());
-        let (cleo, _task) = viewer(&host, "Cleo", &Fake::default());
+        let host = remote.host();
+        let join = |name, fake: Fake| viewer(&host, &Person::new(name, Policy::Ask), &fake);
+        let (anna, task) = join("Anna", local.clone());
+        let (ben, _task) = join("Ben", Fake::default());
+        let (cleo, _task) = join("Cleo", Fake::default());
         ask(&anna).await;
         until("Anna asks", || host.asking().len() == 1).await;
         ask(&ben).await;
@@ -879,8 +936,8 @@ mod tests {
     #[tokio::test]
     async fn copied_text_travels_both_ways_without_echo() {
         let (local, remote) = (Fake::default(), Fake::default());
-        let host = remote.host(Policy::Accept);
-        let (viewer, _task) = viewer(&host, "Anna", &local);
+        let host = remote.host();
+        let (viewer, _task) = viewer(&host, &Person::new("Anna", Policy::Accept), &local);
         ask(&viewer).await;
         until("old text", || remote.written() == ["from the viewer"]).await;
         remote.copy("from the host");
@@ -905,28 +962,64 @@ mod tests {
     #[tokio::test]
     async fn a_viewer_cannot_break_the_rules() {
         let remote = Fake::default();
-        let host = remote.host(Policy::Ask);
+        let host = remote.host();
+        let eve = Person::new("Eve", Policy::Ask);
         // Input before the host has agreed withdraws the request.
-        let (mut send, mut recv) = open(&host, "Eve");
+        let (mut send, mut recv) = open(&host, &eve);
         send.write_all(&HELLO).await.unwrap();
         until("asking", || !host.asking().is_empty()).await;
         Message::Input(Input::Button(0, true)).send(&mut send).await.unwrap();
         assert_eq!(Message::read(&mut recv).await.unwrap(), Message::Ended(Reason::Ended));
         assert!(host.asking().is_empty());
 
-        host.set_policy(Policy::Accept);
+        eve.set(Policy::Accept);
         for broken in [&[1, BUTTONS, 1][..], &[3, 0, 0, 1], &[3, 0xff, 0xff, 1], &[4, 1, 0, 16, 0], &[5], &[99]] {
-            let (mut send, mut recv) = open(&host, "Eve");
+            let (mut send, mut recv) = open(&host, &eve);
             send.write_all(&HELLO).await.unwrap();
             assert_eq!(Message::read(&mut recv).await.unwrap(), Message::Granted);
             send.write_all(broken).await.unwrap();
             assert_eq!(Message::read(&mut recv).await.unwrap(), Message::Ended(Reason::Ended), "{broken:?}");
         }
-        host.set_policy(Policy::Refuse);
-        let (mut send, mut recv) = open(&host, "Eve");
+        eve.set(Policy::Refuse);
+        let (mut send, mut recv) = open(&host, &eve);
         send.write_all(&HELLO).await.unwrap();
         assert_eq!(Message::read(&mut recv).await.unwrap(), Message::Ended(Reason::Refused));
         assert!(remote.inputs().is_empty() && remote.written().is_empty());
+    }
+
+    #[tokio::test]
+    async fn everybody_has_rights_of_their_own_and_can_lose_them() {
+        let (local, remote) = (Fake::default(), Fake::default());
+        let host = remote.host();
+        let (anna, ben) = (Person::new("Anna", Policy::Accept), Person::new("Ben", Policy::Ask));
+        let (annas, _task) = viewer(&host, &anna, &local);
+        let (bens, _task) = viewer(&host, &ben, &Fake::default());
+        ask(&bens).await;
+        until("Ben asks", || host.asking().len() == 1).await;
+        host.recheck();
+        assert_eq!(host.asking().len(), 1);
+        ben.set(Policy::Refuse);
+        host.recheck();
+        until("Ben is refused", || bens.phase() == Phase::Off(Some(Reason::Refused))).await;
+
+        // Nobody has to agree here.
+        ask(&annas).await;
+        until("Anna", || annas.phase() == Phase::Active).await;
+        annas.send(Input::Key(42, true));
+        until("held", || !remote.inputs().is_empty()).await;
+        host.recheck();
+        settle().await;
+        assert_eq!(host.active().as_deref(), Some("Anna"));
+        anna.set(Policy::Refuse);
+        host.recheck();
+        until("Anna is out", || annas.phase() == Phase::Off(Some(Reason::Ended)) && host.active().is_none()).await;
+        assert_eq!(remote.inputs(), [Input::Key(42, true), Input::Key(42, false)]);
+
+        // Without a window nobody could end it, so nobody gets it.
+        let unattended = Arc::new(Host::new(Box::new(|_| unreachable!())));
+        let (mut send, mut recv) = open(&unattended, &Person::new("Cleo", Policy::Accept));
+        send.write_all(&HELLO).await.unwrap();
+        assert_eq!(Message::read(&mut recv).await.unwrap(), Message::Ended(Reason::Refused));
     }
 
     /// Never stops sending once it has started.
@@ -960,12 +1053,13 @@ mod tests {
             let input = Box::new(move |_| counter.fetch_add(1, Relaxed) < u32::MAX);
             Box::pin(async move { Ok(Device { input, clipboard: None, repeats: false }) })
         }));
-        host.set_policy(Policy::Accept);
+        host.attend();
         let host = Arc::new(host);
         let (ours, theirs) = duplex(1024);
         let granted = Arc::new(AtomicBool::new(false));
         let (server, flood) = (host.clone(), Flood(granted.clone(), 0));
-        tokio::spawn(async move { server.serve("Eve", theirs, flood, Arc::new(|| None), &|| {}).await });
+        let eve = Arc::new(Person::new("Eve", Policy::Accept));
+        tokio::spawn(async move { server.serve(eve, theirs, flood, Arc::new(|| None), &|| {}).await });
         let mut answers = ours;
         assert_eq!(Message::read(&mut answers).await.unwrap(), Message::Granted);
         granted.store(true, Relaxed);

@@ -9,15 +9,16 @@
 //! sequences of messages: kind, length (u32) and content.
 
 use crate::{
+    friends::Guest,
     media::{AudioPacket, VideoPacket},
     proto,
-    share::{Name, Path, Share, Viewer, Wish},
+    share::{Path, Share, Viewer, Wish},
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use str0m::{
@@ -84,20 +85,19 @@ pub fn page_url(page: &str) -> Option<String> {
 pub async fn serve(
     share: Arc<Share>,
     conn: Connection,
-    name: String,
+    guest: Guest,
     mut send: SendStream,
     recv: RecvStream,
     fallback: Path,
 ) {
     let (tx, mut messages) = mpsc::channel(32);
-    let name: Name = Arc::new(Mutex::new(or_guest(name)));
     let direct = async {
         let peer = tokio::select! {
             peer = negotiate(&mut send, &mut messages) => peer?,
             _ = conn.closed() => return Ok(()),
         };
         if let Some(peer) = peer {
-            let (viewer, video, audio) = share.join(&conn, name.clone(), Path::WebDirect, Wish::default());
+            let (viewer, video, audio) = share.join(&conn, guest.clone(), Path::WebDirect, Wish::default());
             let result = tokio::select! {
                 r = peer.run(&share, &viewer, video, audio, &mut messages) => r,
                 _ = conn.closed() => Ok(Ended::Done),
@@ -115,20 +115,16 @@ pub async fn serve(
             }
         };
         // The page does not say yet how large the picture may be.
-        share.serve_streams(&conn, name.clone(), fallback, Wish::default(), control).await;
+        share.serve_streams(&conn, guest.clone(), fallback, Wish::default(), control).await;
         anyhow::Ok(())
     };
     // Can come at any time, also while the way for the stream is not clear yet.
-    let rename = |new: &[u8]| share.rename(&name, or_guest(proto::clean_name(new)));
+    let rename = |new: &[u8]| share.rename(&guest, proto::clean_name(new));
     tokio::select! {
         r = direct => if let Err(e) = r { eprintln!("Web-Zuschauer: {e:#}") },
         _ = read_messages(recv, tx, rename) => {}
     }
     conn.close(0u32.into(), b"");
-}
-
-fn or_guest(name: String) -> String {
-    if name.trim().is_empty() { "Gast".into() } else { name }
 }
 
 async fn read_messages(mut recv: RecvStream, out: mpsc::Sender<Message>, rename: impl Fn(&[u8])) -> Result<()> {
@@ -605,20 +601,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn viewers_change_their_name_while_watching() {
-        use crate::{
-            audio_select::*,
-            config::Config,
-            net,
-            platform::{Limit, SourceId},
-            share::*,
-        };
+        use crate::net::Node;
         let rt = crate::runtime();
-        let (secret, token) = net::load_identity(&mut Config::in_memory());
-        let host = rt.block_on(net::Node::start(secret, token, "host".into(), String::new())).unwrap();
-        let audio = AudioSelection { mode: Mode::Off, include: vec![], exclude: vec![] };
-        let settings = Settings { fps: 30, bitrate: 1_000_000, limit: Limit::NONE, audio };
-        let source = SourceId::TestPattern(360);
-        let share = Share::start(rt.handle(), ShareConfig { source, settings, remember: None }, || {});
+        let host = Node::for_test(&rt, "host");
+        let share = Share::for_test(rt.handle());
         host.set_share(Some(share.clone()));
         let named = async |name: &str| {
             let shown = || share.viewers().iter().map(|v| v.name.clone()).collect::<Vec<_>>();
@@ -632,27 +618,23 @@ mod tests {
             let ep = iroh::Endpoint::bind(iroh::endpoint::presets::Minimal).await.unwrap();
             let conn = ep.connect(host.ep.addr(), ALPN).await.unwrap();
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
-            proto::write_hello(&mut send, &token, "").await.unwrap();
+            proto::write_hello(&mut send, &host.first_code().token, "").await.unwrap();
             assert_eq!(proto::read_name(&mut recv).await.unwrap(), "host");
             // This one comes before the way for the stream is clear.
             write_message(&mut send, NAME, "Früh".as_bytes()).await.unwrap();
             write_message(&mut send, USE_RELAY, b"Test").await.unwrap();
-            named("Früh").await;
+            named("Kim („Früh“)").await;
             write_message(&mut send, NAME, "Kim\n".as_bytes()).await.unwrap();
             named("Kim").await;
+            write_message(&mut send, NAME, "Jo".as_bytes()).await.unwrap();
+            named("Kim („Jo“)").await;
             write_message(&mut send, NAME, b" ").await.unwrap();
-            named("Gast").await;
+            named("Kim").await;
             conn.close(0u32.into(), b"");
             ep.close().await;
         });
         host.set_share(None);
-        // See `main` for what happens if the process ends too early.
-        let start = Instant::now();
-        while Arc::strong_count(&share) > 1 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_secs(1));
+        share.wait_for_end();
     }
 
     #[test]

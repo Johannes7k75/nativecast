@@ -3,12 +3,13 @@
 use crate::{
     audio_select::{self, AudioSelection, CHAT, Mode},
     config::Config,
+    friends::{self, Friend, Friends},
     grab::Grab,
     instance::{self, Call, Claim},
     net::{self, Node},
     platform::{self, Limit, Source},
     profile::{self, Profile},
-    proto::ShareCode,
+    proto::{ShareCode, Token},
     remote::{Phase, Policy},
     render::VideoRenderer,
     share::{FPS, HEIGHTS, MBIT, Settings, Share, ShareConfig, check_height},
@@ -54,6 +55,15 @@ enum Ask {
     Delete,
 }
 
+/// What the lines below a friend are asking about.
+#[derive(Clone, Copy, PartialEq)]
+enum AskFriend {
+    Rename(Token),
+    Renew(Token),
+    Remove(Token),
+    RenewAll,
+}
+
 /// Where the restore token of the source that is being opened belongs.
 enum Renew {
     Profile(String),
@@ -67,6 +77,16 @@ pub struct App {
     rt: tokio::runtime::Runtime,
     cfg: Config,
     node: SharedNode,
+    /// The public part of our identity, which all of our codes start with.
+    id: iroh::PublicKey,
+    friends: Arc<Friends>,
+    ask_friend: Option<AskFriend>,
+    /// Name of somebody new, and the one that is being changed.
+    friend_input: String,
+    friend_name: String,
+    /// New codes that have not been copied yet.
+    unsent: Vec<Token>,
+    copied: Option<(Token, Instant)>,
     name: String,
     sources: Vec<Source>,
     source: usize,
@@ -93,16 +113,12 @@ pub struct App {
     screen: Limit,
     share: Option<Arc<Share>>,
     share_error: Option<String>,
-    /// Viewers get control without being asked about.
-    remote_auto: bool,
     /// The latest request for control and when it was first shown.
     request: Option<(u32, Instant)>,
     title: String,
     grab: Grab,
     /// Since when we control another computer.
     control: Option<Instant>,
-    copied: Option<Instant>,
-    link_copied: Option<Instant>,
     /// Address of the page for viewers without the app.
     web_url: String,
     code_input: String,
@@ -128,17 +144,17 @@ struct Requests {
 struct Start {
     rt: tokio::runtime::Runtime,
     cfg: Config,
-    identity: (iroh::SecretKey, crate::proto::Token),
+    secret: iroh::SecretKey,
     listener: Option<platform::Listener>,
     code: Option<ShareCode>,
 }
 
 pub fn run(code: Option<ShareCode>) -> eframe::Result {
     let mut cfg = Config::load();
-    let identity = net::load_identity(&mut cfg);
+    let (secret, _) = net::load_identity(&mut cfg);
     let rt = crate::runtime();
     let call = Call { code, token: std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()) };
-    let listener = match rt.block_on(instance::claim(&instance::name(&identity.0.public()), &call)) {
+    let listener = match rt.block_on(instance::claim(&instance::name(&secret.public()), &call)) {
         Claim::Ours(listener) => Some(listener),
         Claim::Theirs => {
             println!("nativecast ist schon offen, das Fenster kommt nach vorne.");
@@ -156,7 +172,7 @@ pub fn run(code: Option<ShareCode>) -> eframe::Result {
     if let Some(pos) = cfg.get("pos").and_then(parse_pos).filter(|p| platform::is_on_screen(p.x as i32, p.y as i32)) {
         viewport = viewport.with_position(pos);
     }
-    let start = Start { rt, cfg, identity, listener, code };
+    let start = Start { rt, cfg, secret, listener, code };
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("nativecast", options, Box::new(|cc| Ok(Box::new(App::new(cc, start)))))
 }
@@ -174,7 +190,6 @@ impl App {
             s.spacing.button_padding = Vec2::new(12.0, 6.0);
             s.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
         });
-        let (secret, token) = start.identity;
         let mut app = Self::offline(start.rt, start.cfg, start.code);
         if let Some(listener) = start.listener {
             let take = app.later_starts(cc.egui_ctx.clone(), platform::window_raiser(cc));
@@ -185,20 +200,28 @@ impl App {
         app.select_profile(app.cfg.get("last_profile").and_then(|name| profile::find(&app.profiles, name)));
         app.audio_sources = platform::list_audio_sources();
         let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
-        let web_url = app.web_url.clone();
+        let (friends, web_url) = (app.friends.clone(), app.web_url.clone());
         app.rt.spawn(async move {
-            let result = Node::start(secret, token, name, web_url).await.map_err(|e| format!("{e:#}"));
+            let result = Node::start(start.secret, friends, name, web_url).await.map_err(|e| format!("{e:#}"));
             *node.lock().unwrap() = Some(result);
             ctx.request_repaint();
         });
         app
     }
 
-    fn offline(rt: tokio::runtime::Runtime, cfg: Config, code: Option<ShareCode>) -> Self {
+    fn offline(rt: tokio::runtime::Runtime, mut cfg: Config, code: Option<ShareCode>) -> Self {
         let profiles = profile::load(&cfg);
+        let (secret, friends) = net::load_identity(&mut cfg);
         Self {
             rt,
             node: Default::default(),
+            id: secret.public(),
+            friends: Friends::new(friends),
+            ask_friend: None,
+            friend_input: String::new(),
+            friend_name: String::new(),
+            unsent: Vec::new(),
+            copied: None,
             name: cfg.get("name").map(str::to_owned).unwrap_or_else(crate::default_name),
             sources: Vec::new(),
             source: 0,
@@ -218,7 +241,6 @@ impl App {
             height: check_height(cfg.get_num("height").unwrap_or(0)),
             watch_height: cfg.get_num("watch_height").map(check_height),
             screen: Limit::NONE,
-            remote_auto: cfg.get("remote_auto") == Some("1"),
             cfg,
             share: None,
             share_error: None,
@@ -226,8 +248,6 @@ impl App {
             title: TITLE.into(),
             grab: Grab::default(),
             control: None,
-            copied: None,
-            link_copied: None,
             code_input: String::new(),
             code_error: None,
             tiles: Vec::new(),
@@ -282,7 +302,7 @@ impl App {
         self.share_error = None;
         let ctx = ctx.clone();
         let share = Share::start(self.rt.handle(), cfg, move || ctx.request_repaint());
-        share.remote.set_policy(self.policy());
+        share.remote.attend();
         node.set_share(Some(share.clone()));
         self.share = Some(share);
     }
@@ -290,10 +310,6 @@ impl App {
     fn settings(&self) -> Settings {
         let limit = Limit::from_height(self.height);
         Settings { fps: self.fps, bitrate: self.mbit * 1_000_000, limit, audio: self.audio.clone() }
-    }
-
-    fn policy(&self) -> Policy {
-        if self.remote_auto { Policy::Accept } else { Policy::Ask }
     }
 
     fn watch_limit(&self) -> Limit {
@@ -317,11 +333,13 @@ impl App {
 
     fn start_watch(&mut self, ctx: &egui::Context, code: ShareCode) {
         let Some(node) = self.node() else { return };
-        if code.id == node.code.id {
+        if code.id == self.id {
             self.code_error = Some("Das ist dein eigener Code".into());
             return;
         }
-        if self.tiles.iter().any(|t| t.watch.code == code) {
+        // A new code replaces the old one from the same friend.
+        let known = self.tiles.iter().position(|t| t.watch.code.id == code.id);
+        if known.is_some_and(|i| self.tiles[i].watch.code == code) {
             return;
         }
         if self.tiles.is_empty() && !self.fullscreen {
@@ -333,7 +351,13 @@ impl App {
             repaint.request_repaint_after(Duration::from_nanos(1))
         });
         watch.set_limit(self.watch_limit());
-        self.tiles.push(Tile { watch, renderer: Default::default(), remembered: false });
+        match known {
+            Some(i) => {
+                std::mem::replace(&mut self.tiles[i].watch, watch).stop();
+                self.tiles[i].remembered = false;
+            }
+            None => self.tiles.push(Tile { watch, renderer: Default::default(), remembered: false }),
+        }
         self.code_input.clear();
         self.code_error = None;
         self.menu = false;
@@ -350,7 +374,7 @@ impl App {
 
     fn remember(&mut self, code: ShareCode, name: String) {
         let mut list = self.recent();
-        list.retain(|(c, _)| *c != code);
+        list.retain(|(c, _)| c.id != code.id);
         list.insert(0, (code, name));
         for (i, (code, name)) in list.into_iter().take(RECENT).enumerate() {
             self.cfg.set(&format!("recent{i}"), format!("{code} {name}"));
@@ -376,6 +400,7 @@ impl App {
                 Some(share) => self.sharing(ui, &share),
                 None => self.share_setup(ui),
             });
+            card(ui, "Freunde", |ui| self.friends_card(ui));
             card(ui, "Zuschauen", |ui| self.join(ui));
             card(ui, "Dein Name", |ui| {
                 let edit = egui::TextEdit::singleline(&mut self.name).char_limit(30).desired_width(f32::INFINITY);
@@ -387,7 +412,7 @@ impl App {
                 }
             });
             card(ui, "Zuschauen im Browser", |ui| {
-                ui.weak("Adresse deiner nativecast-Webseite. Damit gibt es beim Streamen auch einen Link.");
+                ui.weak("Adresse deiner nativecast-Webseite. Damit gibt es für jeden Freund auch einen Link.");
                 let edit = egui::TextEdit::singleline(&mut self.web_url)
                     .hint_text("https://cast.example.com")
                     .char_limit(200)
@@ -399,6 +424,187 @@ impl App {
                     }
                 }
             });
+        });
+    }
+
+    /// Everybody who has a code, and what they may do with it.
+    fn friends_card(&mut self, ui: &mut egui::Ui) {
+        let before = self.friends.list();
+        let mut list = before.clone();
+        if list.is_empty() {
+            ui.label(
+                "Leg für jeden, der bei dir zuschauen soll, einen Eintrag an. Er bekommt dann seinen eigenen Code.",
+            );
+        }
+        let viewers = self.share.as_ref().map(|s| s.viewers()).unwrap_or_default();
+        for old in &before {
+            let watching = viewers.iter().any(|v| v.token == old.token);
+            if let Some(f) = list.iter_mut().find(|f| f.token == old.token) {
+                self.friend_rows(ui, f, watching);
+            }
+            let about = [AskFriend::Rename, AskFriend::Renew, AskFriend::Remove].map(|ask| Some(ask(old.token)));
+            if about.contains(&self.ask_friend) {
+                self.friend_question(ui, &mut list);
+            }
+            ui.separator();
+        }
+        ui.horizontal(|ui| {
+            let name = friends::check_name(&list, &self.friend_input, None);
+            if name_field(ui, &mut self.friend_input, "Name des Freundes", "Hinzufügen", name.is_ok())
+                && let Ok(name) = name
+            {
+                self.friend_input.clear();
+                let new = Friend::new(name);
+                self.unsent.push(new.token);
+                list.push(new);
+            }
+        });
+        if let Err(e) = friends::check_name(&list, &self.friend_input, None)
+            && !self.friend_input.is_empty()
+        {
+            ui.colored_label(WARN, e);
+        }
+        if self.ask_friend == Some(AskFriend::RenewAll) {
+            self.friend_question(ui, &mut list);
+        } else if before.iter().filter(|f| f.name != friends::SHARED).count() > 1
+            && ui.button("Alle Codes erneuern…").clicked()
+        {
+            self.ask_friend = Some(AskFriend::RenewAll);
+        }
+        if list != before {
+            friends::save(&mut self.cfg, &list);
+            self.friends.set(list);
+            if let Some(node) = self.node() {
+                node.recheck();
+            }
+        }
+    }
+
+    fn friend_rows(&mut self, ui: &mut egui::Ui, f: &mut Friend, watching: bool) {
+        let code = ShareCode { id: self.id, token: f.token };
+        let shared = f.name == friends::SHARED;
+        let unsent = self.unsent.contains(&f.token);
+        let mut copy = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(shorten(&f.name, 22)).strong());
+            if watching {
+                ui.colored_label(GOOD, "schaut zu");
+            } else if unsent {
+                ui.colored_label(WARN, "neuer Code");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("Mehr", |ui| {
+                    if let Some(link) = web::link(&self.web_url, &code)
+                        && ui.button("Link für den Browser kopieren").clicked()
+                    {
+                        copy = Some(link);
+                    }
+                    // Nobody could tell whose code the new one is.
+                    if !shared && ui.button("Neuer Code…").clicked() {
+                        self.ask_friend = Some(AskFriend::Renew(f.token));
+                    }
+                    if ui.button("Umbenennen…").clicked() {
+                        self.ask_friend = Some(AskFriend::Rename(f.token));
+                        self.friend_name = if shared { String::new() } else { f.name.clone() };
+                    }
+                    if ui.button("Entfernen…").clicked() {
+                        self.ask_friend = Some(AskFriend::Remove(f.token));
+                    }
+                });
+                let copied =
+                    |&(token, at): &(Token, Instant)| token == f.token && at.elapsed() < Duration::from_secs(2);
+                let text = if self.copied.as_ref().is_some_and(copied) { "Kopiert" } else { "Code kopieren" };
+                let button = match unsent {
+                    true => egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(ACCENT),
+                    false => egui::Button::new(text),
+                };
+                if ui.add(button).clicked() {
+                    copy = Some(code.to_string());
+                }
+            });
+        });
+        if let Some(text) = copy {
+            ui.ctx().copy_text(text);
+            self.unsent.retain(|t| *t != f.token);
+            self.copied = Some((f.token, Instant::now()));
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut f.watch, "Darf zuschauen");
+            ui.add_enabled_ui(f.watch, |ui| {
+                ui.label("Steuern:");
+                let combo = egui::ComboBox::from_id_salt(("control", f.token)).selected_text(f.control.label());
+                combo.show_ui(ui, |ui| {
+                    for policy in Policy::ALL {
+                        ui.selectable_value(&mut f.control, policy, policy.label());
+                    }
+                });
+            });
+        });
+        if f.watch && f.control == Policy::Accept {
+            let text = "Kann sofort deinen PC bedienen, ohne dass du zustimmst: Maus, Tastatur und kopierten Text.";
+            ui.colored_label(WARN, text);
+        }
+        if shared {
+            ui.weak("Diesen Code hatten bisher alle. Leg für jeden einen eigenen an und entferne ihn dann.");
+        }
+    }
+
+    /// Asks before something changes that is hard to take back.
+    fn friend_question(&mut self, ui: &mut egui::Ui, list: &mut Vec<Friend>) {
+        let Some(ask) = self.ask_friend else { return };
+        let name = |token| list.iter().find(|f| f.token == token).map(|f| shorten(&f.name, 30)).unwrap_or_default();
+        let (text, button) = match ask {
+            AskFriend::Rename(token) => {
+                let name = friends::check_name(list, &self.friend_name, Some(token));
+                ui.horizontal(|ui| {
+                    if name_field(ui, &mut self.friend_name, "Neuer Name", "Speichern", name.is_ok())
+                        && let (Ok(name), Some(f)) = (&name, list.iter_mut().find(|f| f.token == token))
+                    {
+                        f.name.clone_from(name);
+                        self.ask_friend = None;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        self.ask_friend = None;
+                    }
+                });
+                if let Err(e) = name
+                    && !self.friend_name.is_empty()
+                {
+                    ui.colored_label(WARN, e);
+                }
+                return;
+            }
+            AskFriend::Renew(token) => {
+                (format!("Neuer Code für {}? Der alte gilt dann sofort nicht mehr.", name(token)), "Erneuern")
+            }
+            AskFriend::Remove(token) => {
+                (format!("{} entfernen? Der Code gilt dann sofort nicht mehr.", name(token)), "Entfernen")
+            }
+            AskFriend::RenewAll => (
+                "Alle Codes erneuern? Die alten gelten dann sofort nicht mehr, und jeder braucht seinen neuen von dir."
+                    .into(),
+                "Alle erneuern",
+            ),
+        };
+        ui.label(text);
+        ui.horizontal(|ui| {
+            if ui.button(button).clicked() {
+                self.ask_friend = None;
+                match ask {
+                    AskFriend::Remove(token) => list.retain(|f| f.token != token),
+                    // Nobody needs the common one any more once everybody gets a new one.
+                    AskFriend::RenewAll => list.retain(|f| f.name != friends::SHARED),
+                    _ => {}
+                }
+                for f in list.iter_mut().filter(|f| [AskFriend::RenewAll, AskFriend::Renew(f.token)].contains(&ask)) {
+                    f.renew();
+                    self.unsent.push(f.token);
+                }
+            }
+            if ui.button("Abbrechen").clicked() {
+                self.ask_friend = None;
+            }
         });
     }
 
@@ -530,14 +736,8 @@ impl App {
             let current = self.profile.filter(|_| ask == Ask::Rename);
             let name = profile::check_name(&self.profiles, &self.name_input, current);
             ui.horizontal(|ui| {
-                let edit = egui::TextEdit::singleline(&mut self.name_input)
-                    .hint_text("Name des Profils")
-                    .char_limit(40)
-                    .desired_width(ui.available_width() - 200.0);
-                let entered = ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let clicked = ui.add_enabled(name.is_ok(), egui::Button::new("Speichern")).clicked();
-                if let Ok(name) = &name
-                    && (clicked || entered)
+                if name_field(ui, &mut self.name_input, "Name des Profils", "Speichern", name.is_ok())
+                    && let Ok(name) = &name
                 {
                     match current {
                         Some(i) => {
@@ -775,16 +975,6 @@ impl App {
             }
             ui.end_row();
 
-            ui.label("Steuerung");
-            let auto = ui.checkbox(&mut self.remote_auto, "Ohne Rückfrage erlauben");
-            if auto.on_hover_text("Sonst fragt dich nativecast, wenn ein Zuschauer steuern möchte.").changed() {
-                self.cfg.set("remote_auto", self.remote_auto as u32);
-                if let Some(share) = &self.share {
-                    share.remote.set_policy(self.policy());
-                }
-            }
-            ui.end_row();
-
             // Below the settings, so that nothing moves away under the pointer.
             if self.ask.is_none() && self.profile_changed() {
                 ui.label("");
@@ -800,12 +990,6 @@ impl App {
                 ui.end_row();
             }
         });
-        if self.remote_auto {
-            ui.colored_label(
-                WARN,
-                "Jeder mit deinem Code kann damit sofort deinen PC bedienen: Maus, Tastatur und kopierten Text.",
-            );
-        }
         ui.weak("Upload-Bedarf: Qualität × Zuschauer. Bei Engpässen wird automatisch reduziert.");
         // On Linux our own playback is never part of the stream.
         if cfg!(windows) && self.audio.mode == Mode::System && !self.tiles.is_empty() {
@@ -833,6 +1017,13 @@ impl App {
         if clicked.inner {
             self.start_share(&ui.ctx().clone());
         }
+        self.nobody_hint(ui);
+    }
+
+    fn nobody_hint(&self, ui: &mut egui::Ui) {
+        if !self.friends.list().iter().any(|f| f.watch) {
+            ui.colored_label(WARN, "Noch darf niemand zuschauen. Leg unten bei „Freunde“ jemanden an.");
+        }
     }
 
     fn sharing(&mut self, ui: &mut egui::Ui, share: &Arc<Share>) {
@@ -852,31 +1043,10 @@ impl App {
             }
             return;
         }
-        ui.label("Diesen Code verschicken (er bleibt immer gleich):");
-        let code = self.node().map(|n| n.code.to_string()).unwrap_or_default();
-        ui.add(egui::Label::new(RichText::new(&code).monospace().small()).wrap());
-        let just_copied = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        ui.horizontal(|ui| {
-            let text = if just_copied { "Kopiert" } else { "Code kopieren" };
-            if ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(ACCENT)).clicked() {
-                ui.ctx().copy_text(code);
-                self.copied = Some(Instant::now());
-                ui.ctx().request_repaint_after(Duration::from_secs(2));
-            }
-            if ui.button("Stream beenden").clicked() {
-                self.stop_share();
-            }
-        });
-        if let Some(link) = self.node().and_then(|n| web::link(&self.web_url, &n.code)) {
-            let just_copied = self.link_copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            let text = if just_copied { "Kopiert" } else { "Link für den Browser kopieren" };
-            if ui.button(text).on_hover_text("Zum Zuschauen ohne nativecast").clicked() {
-                ui.ctx().copy_text(link);
-                self.link_copied = Some(Instant::now());
-                ui.ctx().request_repaint_after(Duration::from_secs(2));
-            }
+        if ui.button("Stream beenden").clicked() {
+            self.stop_share();
         }
-        ui.separator();
+        self.nobody_hint(ui);
         match (&status.error, &status.format) {
             (Some(e), _) => {
                 ui.colored_label(BAD, e);
@@ -1296,6 +1466,15 @@ fn paint_notice(ui: &egui::Ui, rect: Rect, text: &str) {
     ui.painter().galley(place.min, galley, Color32::WHITE);
 }
 
+/// A field for a name with a button. Returns true once a valid one is confirmed.
+fn name_field(ui: &mut egui::Ui, text: &mut String, hint: &str, button: &str, valid: bool) -> bool {
+    let edit =
+        egui::TextEdit::singleline(text).hint_text(hint).char_limit(40).desired_width(ui.available_width() - 200.0);
+    let entered = ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let clicked = ui.add_enabled(valid, egui::Button::new(button)).clicked();
+    valid && (entered || clicked)
+}
+
 fn height_label(height: u32) -> String {
     match Limit::from_height(height) {
         Limit::NONE => "Original".into(),
@@ -1355,7 +1534,11 @@ mod tests {
 
     impl Harness {
         fn new(tiles: u8) -> Self {
-            let mut app = App::offline(crate::runtime(), Config::in_memory(), None);
+            Self::with(Config::in_memory(), tiles)
+        }
+
+        fn with(cfg: Config, tiles: u8) -> Self {
+            let mut app = App::offline(crate::runtime(), cfg, None);
             for i in 0..tiles {
                 let code = ShareCode { id: iroh::SecretKey::from_bytes(&[i + 1; 32]).public(), token: [i; 16] };
                 app.tiles.push(Tile {
@@ -1513,22 +1696,23 @@ mod tests {
     #[test]
     fn the_host_is_asked_before_someone_gets_control() {
         let mut h = Harness::new(0);
-        #[cfg(windows)]
-        let source = platform::SourceId::Monitor(0);
-        #[cfg(target_os = "linux")]
-        let source = platform::SourceId::TestPattern(720);
-        let cfg = ShareConfig { source, settings: h.app.settings(), remember: None };
-        let share = Share::start(h.app.rt.handle(), cfg, || {});
+        let share = Share::for_test(h.app.rt.handle());
         while !share.status().ready {
             std::thread::sleep(Duration::from_millis(10));
         }
         h.app.share = Some(share.clone());
-        // Nobody is asked and nobody gets in as long as it is not allowed.
-        share.remote.pretend_request("Eve");
+        let anna = Friend::new("Anna".into());
+        let mut ben = Friend::new("Ben".into());
+        ben.control = Policy::Refuse;
+        let ask =
+            |f: &Friend, app: &App| share.remote.pretend_request(app.friends.guest(f.token, String::new()).unwrap());
+        h.app.friends.set(vec![anna.clone(), ben.clone()]);
+        share.remote.attend();
+        // Nobody is asked about somebody who may not control anything.
+        ask(&ben, &h.app);
         assert!(share.remote.asking().is_empty());
 
-        share.remote.set_policy(h.app.policy());
-        share.remote.pretend_request("Anna");
+        ask(&anna, &h.app);
         h.frame(vec![]);
         h.frame(vec![]);
         assert!(h.shows("Anna möchte deinen PC steuern"));
@@ -1540,22 +1724,85 @@ mod tests {
         h.click_text("Ablehnen");
         assert!(share.remote.active().is_none() && share.remote.asking().is_empty());
 
-        share.remote.pretend_request("Ben");
+        ask(&anna, &h.app);
         h.frame(vec![]);
         h.frame(vec![]);
         h.app.request.as_mut().unwrap().1 -= THINK;
         h.frame(vec![]);
         h.click_text("Erlauben");
-        assert_eq!(share.remote.active().as_deref(), Some("Ben"));
-        assert!(h.shows("Ben steuert deinen PC") && h.app.title.starts_with("Ben steuert"));
+        assert_eq!(share.remote.active().as_deref(), Some("Anna"));
+        assert!(h.shows("Anna steuert deinen PC") && h.app.title.starts_with("Anna steuert"));
         h.click_text("Beenden");
-
-        // The setting is off at first and says what it means.
-        assert_eq!(h.app.policy(), Policy::Ask);
-        h.click_text("Ohne Rückfrage erlauben");
-        assert!(h.app.policy() == Policy::Accept && h.app.cfg.get("remote_auto") == Some("1"));
-        assert!(h.texts.iter().any(|(t, _)| t.starts_with("Jeder mit deinem Code")));
         h.app.stop_share();
+    }
+
+    #[test]
+    fn every_friend_has_a_code_and_rights_of_their_own() {
+        let mut h = Harness::new(0);
+        h.frame(vec![]);
+        assert!(h.shows("Noch darf niemand zuschauen. Leg unten bei „Freunde“ jemanden an."));
+        for name in ["Anna", "Ben"] {
+            h.click_text("Name des Freundes");
+            h.enter(name);
+        }
+        let saved = |h: &Harness| friends::load(&h.app.cfg).unwrap();
+        let first = saved(&h);
+        assert_eq!(first.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Anna", "Ben"]);
+        assert_eq!(h.app.friends.list(), first);
+        assert!(first[0].token != first[1].token && h.shows("neuer Code"));
+        // The last widget with this text belongs to Ben.
+        h.click_text("Code kopieren");
+        assert!(h.shows("Kopiert") && h.app.unsent == [first[0].token]);
+
+        h.click_text("mit Rückfrage");
+        h.click_text("ohne Rückfrage");
+        assert_eq!([0, 1].map(|i| saved(&h)[i].control), [Policy::Ask, Policy::Accept]);
+        assert!(h.texts.iter().any(|(t, _)| t.starts_with("Kann sofort deinen PC bedienen")));
+        h.click_text("Darf zuschauen");
+        assert_eq!([0, 1].map(|i| saved(&h)[i].watch), [true, false]);
+
+        h.click_text("Mehr");
+        h.click_text("Neuer Code…");
+        assert_eq!(saved(&h)[1].token, first[1].token);
+        h.click_text("Erneuern");
+        assert!(saved(&h)[1].token != first[1].token && saved(&h)[0] == first[0]);
+        // The rest stays as it was.
+        assert!(!saved(&h)[1].watch && saved(&h)[1].control == Policy::Accept);
+
+        h.click_text("Mehr");
+        h.click_text("Umbenennen…");
+        h.click_text("Ben");
+        h.enter(" 2");
+        assert_eq!(saved(&h)[1].name, "Ben 2");
+        let second = saved(&h);
+        h.click_text("Alle Codes erneuern…");
+        h.click_text("Abbrechen");
+        assert_eq!(saved(&h), second);
+        h.click_text("Alle Codes erneuern…");
+        h.click_text("Alle erneuern");
+        assert!((0..2).all(|i| saved(&h)[i].token != second[i].token && saved(&h)[i].name == second[i].name));
+
+        h.click_text("Mehr");
+        h.click_text("Entfernen…");
+        h.click_text("Entfernen");
+        assert_eq!(h.app.friends.list().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Anna"]);
+        assert_eq!(saved(&h), h.app.friends.list());
+    }
+
+    #[test]
+    fn the_old_common_code_can_be_given_to_somebody_or_removed() {
+        let mut cfg = Config::in_memory();
+        cfg.set("identity", crate::config::to_hex(&[7; 48]));
+        let mut h = Harness::with(cfg, 0);
+        h.frame(vec![]);
+        assert!(h.shows(friends::SHARED));
+        h.click_text("Mehr");
+        assert!(!h.shows("Neuer Code…"));
+        h.click_text("Umbenennen…");
+        h.click_text("Neuer Name");
+        h.enter("Anna");
+        let list = h.app.friends.list();
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].token), (1, "Anna", [7; 16]));
     }
 
     #[test]

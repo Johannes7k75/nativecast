@@ -90,8 +90,17 @@ pub fn find(profiles: &[Profile], name: &str) -> Option<usize> {
 /// The name as it will be stored, or why it cannot be used. `current` is the
 /// profile that is being renamed.
 pub fn check_name(profiles: &[Profile], name: &str, current: Option<usize>) -> Result<String, &'static str> {
+    unique_name(profiles.iter().map(|p| p.name.as_str()), name, current)
+}
+
+/// The same for any list of names. `current` is the place of the one that may stay.
+pub fn unique_name<'a>(
+    mut taken: impl Iterator<Item = &'a str>,
+    name: &str,
+    current: Option<usize>,
+) -> Result<String, &'static str> {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    match find(profiles, &name) {
+    match taken.position(|n| n.to_lowercase() == name.to_lowercase()) {
         _ if name.is_empty() => Err("Bitte einen Namen eingeben"),
         Some(i) if Some(i) != current => Err("Diesen Namen gibt es schon"),
         _ => Ok(name),

@@ -77,6 +77,15 @@ impl Config {
     }
 }
 
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>()?;
+    digits.chunks(2).map(|pair| Some(pair[0] << 4 | pair.get(1)?)).collect()
+}
+
 fn parse(text: &str) -> BTreeMap<String, String> {
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())).collect()
 }
@@ -89,5 +98,11 @@ mod tests {
         assert_eq!(v["fps"], "60");
         assert_eq!(v["name"], "a=b");
         assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn hex_survives_the_trip() {
+        assert_eq!(super::from_hex(&super::to_hex(&[0, 0xa5, 0xff])), Some(vec![0, 0xa5, 0xff]));
+        assert_eq!((super::from_hex("abc"), super::from_hex("xy"), super::from_hex("ää")), (None, None, None));
     }
 }
