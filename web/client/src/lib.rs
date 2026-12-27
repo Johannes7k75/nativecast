@@ -10,15 +10,24 @@ mod sync;
 
 use iroh::{
     Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl,
-    endpoint::{ApplicationClose, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, presets},
+    endpoint::{
+        ApplicationClose, ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
+        presets,
+    },
 };
 use js_sys::{Function, Uint8Array};
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    time::Duration,
+};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-const ALPN: &[u8] = b"nativecast-web/1";
-const MAX_MESSAGE: usize = 64 << 10;
+const ALPN: &[u8] = b"nativecast-web/2";
+/// Up to version 0.3 hosts had a single picture.
+const ALPN_1: &[u8] = b"nativecast-web/1";
 
 /// Data on its way through a relay. The public ones carry a few hundred kbit/s,
 /// so more than this would only pile up and delay the stream by seconds.
@@ -32,6 +41,7 @@ fn reason(conn: &Connection) -> &'static str {
             1 => "denied",
             2 => "offline",
             3 => "ended",
+            4 => "paused",
             _ => "lost",
         },
         _ => "lost",
@@ -83,10 +93,13 @@ impl Client {
         if let Some(relay) = &self.relay {
             address = address.with_relay_url(relay.clone());
         }
-        let conn = self.ep.connect(address, ALPN).await.map_err(|e| {
+        let explain = |e: &dyn std::fmt::Debug| {
             web_sys::console::warn_1(&format!("{e:?}").into());
-            if is_outdated(&e) { "outdated" } else { "unreachable" }
-        })?;
+            if is_outdated(e) { "outdated" } else { "unreachable" }
+        };
+        let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_1.to_vec()]);
+        let connecting = self.ep.connect_with_opts(address, ALPN, options).await.map_err(|e| explain(&e))?;
+        let conn = connecting.await.map_err(|e| explain(&e))?;
         let hello = async {
             let (mut send, mut recv) = conn.open_bi().await?;
             proto::write_hello(&mut send, &code.token, name).await?;
@@ -118,13 +131,16 @@ impl Session {
         self.host_name.clone()
     }
 
+    /// Whether the host can have several pictures and tells them apart by numbers.
+    #[wasm_bindgen(getter)]
+    pub fn numbered(&self) -> bool {
+        self.conn.alpn() == ALPN
+    }
+
     /// Sends control messages, one after the other. Wait for the previous one.
-    pub async fn send(&self, kind: char, body: &str) -> Result<(), JsValue> {
+    pub async fn send(&self, kind: char, body: &[u8]) -> Result<(), JsValue> {
         let Some(mut stream) = self.send.borrow_mut().take() else { return Err("busy".into()) };
-        let mut message = vec![kind as u8];
-        message.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        message.extend_from_slice(body.as_bytes());
-        let result = stream.write_all(&message).await;
+        let result = stream.write_all(&proto::message(kind as u8, body)).await;
         *self.send.borrow_mut() = Some(stream);
         result.map_err(|_| "lost".into())
     }
@@ -133,36 +149,38 @@ impl Session {
     pub fn listen(&self, on_message: Function) {
         let Some(mut recv) = self.recv.borrow_mut().take() else { return };
         spawn_local(async move {
-            loop {
-                let mut head = [0u8; 5];
-                if recv.read_exact(&mut head).await.is_err() {
-                    return;
-                }
-                let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-                let mut body = vec![0; len.min(MAX_MESSAGE)];
-                if len > MAX_MESSAGE || recv.read_exact(&mut body).await.is_err() {
-                    return;
-                }
-                let kind = (head[0] as char).to_string();
+            while let Ok((kind, body)) = proto::read_message(&mut recv).await {
+                let kind = (kind as char).to_string();
                 let _ = on_message.call2(&JsValue::NULL, &kind.into(), &String::from_utf8_lossy(&body).as_ref().into());
             }
         });
     }
 
-    /// Calls `on_packet(is_video, pts_us, key, data)` for media sent through the relay.
+    /// Calls `on_packet(picture, pts_us, key, data)` for media sent through the relay.
+    /// `picture` is a number, or null for sound.
     pub fn receive(&self, on_packet: Function) {
-        let conn = self.conn.clone();
+        let (conn, numbered) = (self.conn.clone(), self.numbered());
         spawn_local(async move {
+            // The streams of a picture follow each other, but several pictures go on side by side.
+            let waiting: Rc<RefCell<HashMap<u8, VecDeque<RecvStream>>>> = Default::default();
             while let Ok(mut stream) = conn.accept_uni().await {
-                let mut kind = [0u8];
+                let (mut kind, mut number) = ([0u8], [0u8]);
                 if stream.read_exact(&mut kind).await.is_err() {
                     continue;
                 }
-                let read = read_stream(stream, kind[0], on_packet.clone());
                 match kind[0] {
-                    proto::STREAM_AUDIO => spawn_local(read),
-                    // Streams of video follow each other.
-                    proto::STREAM_VIDEO => read.await,
+                    proto::STREAM_AUDIO => spawn_local(read_stream(stream, None, on_packet.clone())),
+                    proto::STREAM_VIDEO => {
+                        if numbered && stream.read_exact(&mut number).await.is_err() {
+                            continue;
+                        }
+                        let picture = number[0];
+                        let is_read = waiting.borrow().contains_key(&picture);
+                        waiting.borrow_mut().entry(picture).or_default().push_back(stream);
+                        if !is_read {
+                            spawn_local(read_picture(waiting.clone(), picture, on_packet.clone()));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -188,11 +206,21 @@ impl Session {
     }
 }
 
-async fn read_stream(mut stream: RecvStream, kind: u8, on_packet: Function) {
-    let video = kind == proto::STREAM_VIDEO;
+/// Reads streams in their order until none is waiting any more.
+async fn read_picture(waiting: Rc<RefCell<HashMap<u8, VecDeque<RecvStream>>>>, picture: u8, on_packet: Function) {
+    loop {
+        let next = waiting.borrow_mut().get_mut(&picture).and_then(VecDeque::pop_front);
+        let Some(stream) = next else { break };
+        read_stream(stream, Some(picture), on_packet.clone()).await;
+    }
+    waiting.borrow_mut().remove(&picture);
+}
+
+async fn read_stream(mut stream: RecvStream, picture: Option<u8>, on_packet: Function) {
+    let kind = if picture.is_some() { proto::STREAM_VIDEO } else { proto::STREAM_AUDIO };
     while let Ok(Some((pts_us, key, data))) = proto::read_media(&mut stream, kind).await {
         let args = js_sys::Array::of4(
-            &video.into(),
+            &picture.map_or(JsValue::NULL, JsValue::from),
             &(pts_us as f64).into(),
             &key.into(),
             &Uint8Array::from(data.as_ref()).into(),

@@ -40,6 +40,16 @@ pub enum SourceId {
     TestPattern(u32),
 }
 
+impl SourceId {
+    /// Always stands for the same picture, unlike the picker of the desktop.
+    pub fn is_fixed(self) -> bool {
+        #[cfg(windows)]
+        return true;
+        #[cfg(target_os = "linux")]
+        return self != Self::Portal;
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Source {
     pub id: SourceId,

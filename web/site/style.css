@@ -20,7 +20,11 @@ button.primary:hover { background: #4274ec; }
 #join #join-error:empty { display: none; }
 
 #watch { position: fixed; inset: 0; background: #000; }
-#picture { width: 100%; height: 100%; object-fit: contain; display: block; }
+#pictures { width: 100%; height: 100%; display: flex; flex-wrap: wrap; justify-content: center; }
+.picture { position: relative; flex: none; width: calc(100% / var(--columns) - .1px); height: calc(100% / var(--rows)); }
+.picture canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+.several .picture { cursor: pointer; }
+.name { position: absolute; top: calc(var(--top) + .75rem); left: calc(var(--left) + .75rem); max-width: calc(100% - 2 * var(--left) - 1.5rem); padding: .15em .6em; border-radius: 6px; background: #000a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; transition: opacity .2s; }
 #message { background: #000c; position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .5rem; padding: 1.5rem; text-align: center; }
 #message p { margin: 0; max-width: 32rem; }
 #text { font-size: 1.2rem; }
@@ -38,6 +42,9 @@ button.primary:hover { background: #4274ec; }
 #dismiss { margin-left: .5rem; padding: .2em .7em; background: #5a451c; }
 #bar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; padding: .6rem 1rem; background: #1b1b1bea; transition: opacity .2s; }
 #stats { color: #b0b0b0; font-variant-numeric: tabular-nums; margin-right: auto; }
+#choice { display: flex; flex-wrap: wrap; gap: .3rem; }
+#choice button { max-width: 12rem; padding: .25em .8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#choice [aria-pressed=true] { background: #3566dd; color: #fff; }
 #me { display: flex; align-items: center; gap: .5rem; }
 #name { width: 9rem; padding: .2em .5em; border: 1px solid #4a4a4a; border-radius: 6px; background: #0c0c0c; color: inherit; font: inherit; }
 #from { max-width: 18rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -46,6 +53,7 @@ button.primary:hover { background: #4274ec; }
 #path.relay { color: var(--warn); }
 #sound { display: flex; align-items: center; gap: .5rem; }
 #volume { width: 7rem; accent-color: var(--accent); }
-.idle { cursor: none; }
+.idle, .idle .picture { cursor: none; }
+.idle .name { opacity: 0; }
 .idle #bar:not(:has(:focus-visible)) { opacity: 0; pointer-events: none; }
 @media (max-width: 40rem) { #stats { order: 1; width: 100%; } #sound { margin-left: auto; } #volume { width: 5rem; } }

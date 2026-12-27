@@ -65,12 +65,18 @@ const WRONG_MONITOR: &str = "Der geteilte Monitor wurde nicht gefunden";
 pub async fn open_device(target: TargetFn) -> Result<Device> {
     let shared = target().unwrap_or_default();
     ensure!(!shared.window, "Unter Linux lässt sich nur ein ganzer Monitor steuern, kein einzelnes Fenster");
-    let input: Box<dyn FnMut(Input) -> bool + Send> = match VirtualDevices::open(target)? {
+    let input: Box<dyn FnMut(Input) -> bool + Send> = match VirtualDevices::open(target.clone())? {
         Some(mut devices) => Box::new(move |input| devices.apply(input).is_ok()),
-        None => open_portal(&shared).await?,
+        None => open_portal(target).await?,
     };
     // Whoever has the keyboard focus repeats held keys itself.
     Ok(Device { input, clipboard: open_clipboard(), repeats: false })
+}
+
+/// Keys go to whatever has the focus. That may be something else than a window
+/// the host has changed to in the meantime.
+fn may_press(target: &TargetFn) -> bool {
+    target().is_some_and(|t| !t.window)
 }
 
 #[derive(Default)]
@@ -94,9 +100,9 @@ struct VirtualDevices {
     queue: EventQueue<Compositor>,
     compositor: Compositor,
     seat: WlSeat,
-    pointers: ZwlrVirtualPointerManagerV1,
-    /// Moves on the monitor of this target.
-    pointer: Option<(Target, ZwlrVirtualPointerV1)>,
+    manager: ZwlrVirtualPointerManagerV1,
+    /// One for each monitor so far. They stay, because a button may be held on them.
+    pointers: Vec<(Target, ZwlrVirtualPointerV1)>,
     target: TargetFn,
     keyboard: ZwpVirtualKeyboardV1,
     layout: Layout,
@@ -109,7 +115,7 @@ impl VirtualDevices {
         let Ok(connection) = Connection::connect_to_env() else { return Ok(None) };
         let (globals, mut queue) = registry_queue_init::<Compositor>(&connection)?;
         let handle = queue.handle();
-        let (Ok(pointers), Ok(keyboards)) = (
+        let (Ok(manager), Ok(keyboards)) = (
             globals.bind::<ZwlrVirtualPointerManagerV1, _, _>(&handle, 2..=2, ()),
             globals.bind::<ZwpVirtualKeyboardManagerV1, _, _>(&handle, 1..=1, ()),
         ) else {
@@ -138,18 +144,21 @@ impl VirtualDevices {
         keyboard.keymap(KeymapFormat::XkbV1 as u32, file.as_fd(), keymap.to_bytes_with_nul().len() as u32);
         queue.roundtrip(&mut compositor)?;
         let start = Instant::now();
-        Ok(Some(Self { queue, compositor, seat, pointers, pointer: None, target, keyboard, layout, start }))
+        Ok(Some(Self { queue, compositor, seat, manager, pointers: vec![], target, keyboard, layout, start }))
     }
 
     /// Fails if the compositor is gone.
     fn apply(&mut self, input: Input) -> Result<()> {
         let time = self.start.elapsed().as_millis() as u32;
         if let Input::Key(code, down) = input {
+            if down && !may_press(&self.target) {
+                return Ok(());
+            }
             self.keyboard.key(time, code as u32, down as u32);
             // Compositors do not work this out themselves.
             let [depressed, latched, locked, group] = self.layout.update(code, down);
             self.keyboard.modifiers(depressed, latched, locked, group);
-        } else if let Some(pointer) = self.pointer() {
+        } else if let Some(pointer) = self.pointer(matches!(input, Input::Button(_, false))) {
             match input {
                 Input::Move(x, y) => pointer.motion_absolute(time, x as u32, y as u32, 1 << 16, 1 << 16),
                 Input::Button(button, down) => {
@@ -170,7 +179,7 @@ impl VirtualDevices {
                         }
                     }
                 }
-                Input::Key(..) => {}
+                Input::Key(..) | Input::Picture(_) => {}
             }
             pointer.frame();
         }
@@ -183,19 +192,21 @@ impl VirtualDevices {
         Ok(())
     }
 
-    /// Follows the host to another monitor.
-    fn pointer(&mut self) -> Option<&ZwlrVirtualPointerV1> {
-        let target = (self.target)()?;
-        if self.pointer.as_ref().is_none_or(|(t, _)| *t != target) {
-            if let Some((_, old)) = self.pointer.take() {
-                old.destroy();
-            }
-            let output = self.compositor.output(&target).filter(|_| !target.window)?;
-            let handle = self.queue.handle();
-            let pointer = self.pointers.create_virtual_pointer_with_output(Some(&self.seat), Some(output), &handle, ());
-            self.pointer = Some((target, pointer));
+    /// Follows the viewer to another picture and the host to another monitor.
+    /// Releasing is always possible, or a button could get stuck.
+    fn pointer(&mut self, releasing: bool) -> Option<&ZwlrVirtualPointerV1> {
+        let target = (self.target)().filter(|t| !t.window);
+        let known = self.pointers.iter().position(|(t, _)| Some(*t) == target);
+        if known.is_none()
+            && let Some(target) = target
+            && let Some(output) = self.compositor.output(&target)
+        {
+            let (seat, handle) = (Some(&self.seat), self.queue.handle());
+            let pointer = self.manager.create_virtual_pointer_with_output(seat, Some(output), &handle, ());
+            self.pointers.push((target, pointer));
+            return self.pointers.last().map(|(_, p)| p);
         }
-        self.pointer.as_ref().map(|(_, p)| p)
+        known.or(self.pointers.len().checked_sub(1).filter(|_| releasing)).map(|i| &self.pointers[i].1)
     }
 }
 
@@ -347,7 +358,7 @@ impl Drop for Leave {
     }
 }
 
-async fn open_portal(target: &Target) -> Result<Box<dyn FnMut(Input) -> bool + Send>> {
+async fn open_portal(target: TargetFn) -> Result<Box<dyn FnMut(Input) -> bool + Send>> {
     let connection = zbus::Connection::session().await.context("D-Bus nicht erreichbar")?;
     let leave = Leave(connection.clone(), tokio::runtime::Handle::current());
     let portal = RemoteDesktop::with_connection(connection.clone()).await.context(UNSUPPORTED)?;
@@ -363,19 +374,22 @@ async fn open_portal(target: &Target) -> Result<Box<dyn FnMut(Input) -> bool + S
         .await?
         .response()
         .map_err(|_| anyhow!("Im Systemdialog abgelehnt"))?;
-    let (stream, size) = find_stream(selected.streams(), target).context(WRONG_MONITOR)?;
+    let streams = selected.streams().to_vec();
+    find_stream(&streams, &target).context(WRONG_MONITOR)?;
 
     let (sender, inputs) = unbounded_channel();
     tokio::spawn(async move {
         let _leave = leave;
-        if let Err(e) = forward(&portal, &session, stream, size, inputs).await {
+        if let Err(e) = forward(&portal, &session, &streams, target, inputs).await {
             eprintln!("Fernsteuerung: {e:#}");
         }
     });
     Ok(Box::new(move |input| sender.send(input).is_ok()))
 }
 
-fn find_stream(streams: &[Stream], target: &Target) -> Option<(u32, (i32, i32))> {
+/// The monitor that is controlled at the moment, and its size.
+fn find_stream(streams: &[Stream], target: &TargetFn) -> Option<(u32, (i32, i32))> {
+    let target = target().filter(|t| !t.window)?;
     let stream = match streams {
         [only] if only.position().is_none() || target.position.is_none() => only,
         all => all.iter().find(|s| s.position() == target.position)?,
@@ -387,8 +401,8 @@ fn find_stream(streams: &[Stream], target: &Target) -> Option<(u32, (i32, i32))>
 async fn forward(
     portal: &RemoteDesktop,
     session: &Session<RemoteDesktop>,
-    stream: u32,
-    size: (i32, i32),
+    streams: &[Stream],
+    target: TargetFn,
     mut inputs: UnboundedReceiver<Input>,
 ) -> Result<()> {
     let mut next = None;
@@ -409,6 +423,7 @@ async fn forward(
         let state = |down| if down { KeyState::Pressed } else { KeyState::Released };
         match input {
             Input::Move(x, y) => {
+                let Some((stream, size)) = find_stream(streams, &target) else { continue };
                 let [x, y] = [(x, size.0), (y, size.1)].map(|(at, size)| at as f64 / 65536.0 * size as f64);
                 portal.notify_pointer_motion_absolute(session, stream, x, y, Default::default()).await?
             }
@@ -420,9 +435,10 @@ async fn forward(
                 let [dx, dy] = [x as f64, -(y as f64)].map(|d| d / 120.0 * NOTCH);
                 portal.notify_pointer_axis(session, dx, dy, Default::default()).await?
             }
-            Input::Key(code, down) => {
+            Input::Key(code, down) if !down || may_press(&target) => {
                 portal.notify_keyboard_keycode(session, code as i32, state(down), Default::default()).await?
             }
+            Input::Key(..) | Input::Picture(_) => {}
         }
     }
 }
@@ -431,13 +447,22 @@ async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Arc, thread::sleep};
+    use std::{
+        sync::{Arc, Mutex},
+        thread::sleep,
+    };
 
     const PAUSE: Duration = Duration::from_millis(150);
 
-    fn open(rt: &tokio::runtime::Runtime, position: (i32, i32), window: bool) -> Result<Device> {
-        let target = Target { position: Some(position), window };
-        rt.block_on(open_device(Arc::new(move || Some(target))))
+    fn monitor(x: i32) -> Option<Target> {
+        Some(Target { position: Some((x, 0)), window: false })
+    }
+
+    /// The target can be changed later.
+    fn open(rt: &tokio::runtime::Runtime, target: Option<Target>) -> (Result<Device>, Arc<Mutex<Option<Target>>>) {
+        let shared = Arc::new(Mutex::new(target));
+        let target = shared.clone();
+        (rt.block_on(open_device(Arc::new(move || *target.lock().unwrap()))), shared)
     }
 
     fn play(device: &mut Device, inputs: &[Input]) {
@@ -451,7 +476,7 @@ mod tests {
     #[test]
     #[ignore = "needs an invisible desktop"]
     fn hold_a_keyboard() {
-        let _device = open(&crate::runtime(), (0, 0), false).unwrap();
+        let _device = open(&crate::runtime(), monitor(0)).0.unwrap();
         sleep(Duration::from_secs(60));
     }
 
@@ -459,22 +484,31 @@ mod tests {
     #[ignore = "needs an invisible desktop"]
     fn virtual_devices_reach_the_second_monitor() {
         let rt = crate::runtime();
-        let mut device = open(&rt, (1280, 0), false).unwrap();
+        let (device, target) = open(&rt, monitor(1280));
+        let mut device = device.unwrap();
         play(&mut device, &[Input::Move(32768, 32768), Input::Button(0, true), Input::Button(0, false)]);
-        assert!(open(&rt, (77, 0), false).is_err());
-        assert!(open(&rt, (0, 0), true).is_err());
+        // The viewer goes on with another picture, which then disappears.
+        *target.lock().unwrap() = monitor(0);
+        play(&mut device, &[Input::Move(16384, 16384), Input::Button(1, true)]);
+        *target.lock().unwrap() = None;
+        play(&mut device, &[Input::Move(0, 0), Input::Button(2, true), Input::Button(1, false)]);
+        assert!(open(&rt, monitor(77)).0.is_err());
+        assert!(open(&rt, Some(Target { position: None, window: true })).0.is_err());
     }
 
     #[test]
     #[ignore = "needs the mock portal"]
     fn portal_devices_reach_the_second_monitor() {
         let rt = crate::runtime();
-        let mut device = open(&rt, (1920, 0), false).unwrap();
+        let (device, target) = open(&rt, monitor(1920));
+        let mut device = device.unwrap();
         assert!(device.clipboard.is_none());
         let all = [Input::Move(32768, 16384), Input::Button(1, true), Input::Wheel(0, -120), Input::Key(30, true)];
         play(&mut device, &all);
+        *target.lock().unwrap() = monitor(0);
+        play(&mut device, &[Input::Move(32768, 32768)]);
         drop(device);
-        assert!(open(&rt, (77, 0), false).is_err());
+        assert!(open(&rt, monitor(77)).0.is_err());
         sleep(Duration::from_secs(1));
     }
 }

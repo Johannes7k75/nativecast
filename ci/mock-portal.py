@@ -5,7 +5,7 @@ Logs every call and whether the picker is open. Real portals close the sessions
 and requests of a client that leaves the bus, so this one does the same.
 The picker answers after a moment, unless MOCK_PORTAL_HOLD names an existing file.
 A valid restore token skips the picker and is replaced by a new one.
-MOCK_PORTAL_NODE is the PipeWire node that is shown as the picture.
+MOCK_PORTAL_NODES are the PipeWire nodes of the pictures, separated by commas.
 """
 import os
 import socket
@@ -83,7 +83,9 @@ def pick(session):
 
 
 def finish(session, sender, request):
-    streams = [(int(os.environ.get("MOCK_PORTAL_NODE", 42)), {})]
+    nodes = os.environ.get("MOCK_PORTAL_NODES", "42,43").split(",")
+    several = sessions[session]["options"].get("multiple")
+    streams = [(int(node), {}) for node in nodes[: None if several else 1]]
     results = {}
     if sessions[session]["remote"]:
         monitors = [(50, (0, 0), (1920, 1080)), (51, (1920, 0), (2560, 1440))]

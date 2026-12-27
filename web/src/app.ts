@@ -1,6 +1,7 @@
 import init, { Client, Clock, type Session, isValidCode } from "../client/pkg/nativecast_web.js";
 import { Connection, type Path } from "./connection.ts";
-import { AudioPlayer, Speaker, VideoPlayer, now } from "./player.ts";
+import { AudioPlayer, Speaker, now } from "./player.ts";
+import { type Stats, View } from "./view.ts";
 
 /** The elements of index.html that are more than plain ones. */
 interface Elements {
@@ -8,7 +9,6 @@ interface Elements {
   code: HTMLInputElement;
   name: HTMLInputElement;
   volume: HTMLInputElement;
-  picture: HTMLCanvasElement;
 }
 
 function $<K extends keyof Elements>(id: K): Elements[K];
@@ -32,6 +32,7 @@ const REASONS = {
   ended: ["Der Stream wurde beendet", "Es geht von selbst weiter, wenn er wieder startet."],
   unreachable: ["Der Streamer ist nicht erreichbar", "Läuft nativecast dort? Ich versuche es weiter."],
   lost: ["Verbindung verloren", "Ich verbinde neu."],
+  paused: ["Du darfst hier gerade nicht zuschauen", "Es geht von selbst los, sobald du es wieder darfst."],
   denied: ["Dieser Link ist nicht mehr gültig", "Lass dir einen neuen schicken."],
   invalid: ["Dieser Link ist unvollständig", "Lass ihn dir noch einmal schicken."],
   outdated: ["Der Streamer nutzt eine ältere Version", "Zum Zuschauen im Browser braucht er eine neuere von nativecast."],
@@ -53,6 +54,7 @@ const NOTICES = {
   silent: "Dein Browser kann den Ton nicht abspielen. Aktualisiere ihn oder nimm einen anderen. ",
   blocked: "Dein Browser oder ein VPN sperrt direkte Verbindungen (WebRTC). Der Stream nimmt deshalb einen Umweg. ",
   relay: "Das Bild kommt über ein langsames öffentliches Relay und ist deshalb unscharf. In einem anderen Netz oder mit der nativecast-App klappt es meist besser. ",
+  many: "Dein Gerät kann nicht alle Bilder gleichzeitig abspielen. Unten kannst du zwischen ihnen wechseln. ",
 };
 const PATHS: Record<Path, string> = {
   direct: "direkt",
@@ -88,6 +90,12 @@ function say(text: string | null, hint = "", { busy = false, retry = false } = {
   $("hint").textContent = hint;
   $("spinner").hidden = !busy;
   $("retry").hidden = !retry;
+}
+
+/** Shows a notice above the picture until it is dismissed. */
+function tell(text: string): void {
+  $("notice-text").textContent = text;
+  $("notice").hidden = !text || dismissed;
 }
 
 /** Nobody has to enter a name. The number tells guests apart. */
@@ -172,7 +180,7 @@ function setUpControls(speaker: Speaker): void {
   };
   $("fullscreen").hidden = !document.fullscreenEnabled;
   $("fullscreen").onclick = toggle;
-  $("picture").ondblclick = toggle;
+  $("pictures").ondblclick = toggle;
   document.onfullscreenchange = () => {
     $("fullscreen").textContent = document.fullscreenElement ? "Vollbild beenden" : "Vollbild";
   };
@@ -223,24 +231,30 @@ async function play(code: string, speaker: Speaker): Promise<string> {
   say("Verbinde direkt…", "", { busy: true });
 
   const clock = new Clock();
-  const video = new VideoPlayer(
-    $("picture"),
-    clock,
-    () => connection.send("K"),
-    () => connection.end("unsupported"),
-  );
+  const view = new View($("pictures"), $("choice"), clock, {
+    want: (picture, wanted) => connection.want(picture, wanted),
+    requestKey: (picture) => connection.requestKey(picture),
+    tooMany: () => tell(NOTICES.many),
+    giveUp: () => connection.end("unsupported"),
+  });
   const audio = new AudioPlayer(speaker, clock);
   let bytes = 0;
-  const connection: Connection = new Connection(session, ownRelay, (packet) => {
-    bytes += packet.data.length;
-    clock.arrived(packet.pts, now());
-    (packet.video ? video : audio).push(packet);
-  });
+  const connection: Connection = new Connection(
+    session,
+    ownRelay,
+    (picture, packet) => {
+      bytes += packet.data.length;
+      clock.arrived(packet.pts, now());
+      if (picture === null) audio.push(packet);
+      else view.push(picture, packet);
+    },
+    (pictures) => view.update(pictures),
+  );
   rename = (name) => connection.send("M", name);
   if (viewer !== introduced) rename(viewer);
   const visible = () => {
     if (document.hidden) return;
-    video.restart();
+    view.restart();
     keepAwake();
   };
   document.addEventListener("visibilitychange", visible);
@@ -257,9 +271,9 @@ async function play(code: string, speaker: Speaker): Promise<string> {
   const measure = setInterval(async () => {
     const seconds = (now() - last) / 1e6;
     last = now();
-    const fps = video.shown / seconds;
+    const pictures = view.measure(seconds);
     const mbps = (bytes * 8e-6) / seconds;
-    video.shown = bytes = 0;
+    bytes = 0;
     if (!connection.path) return;
     // One hiccup makes the clock wait longer, and it would take minutes to get
     // back. Where they happen again and again, the delay is needed.
@@ -269,7 +283,7 @@ async function play(code: string, speaker: Speaker): Promise<string> {
       patience *= 2;
       lag = calm = 0;
       clock.reset();
-      video.restart();
+      view.restart();
       audio.skip();
     }
     const rtt = await connection.roundTrip().catch(() => null);
@@ -278,17 +292,20 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     $("path").className = connection.path;
     $("path").textContent = PATHS[connection.path] + (rtt == null ? "" : `, ${Math.round(rtt)} ms`);
     $("path").title = relay ? "Es gibt keinen direkten Weg zum Streamer. Bild und Ton sind trotzdem Ende zu Ende verschlüsselt." : "";
-    const { width, height } = $("picture");
-    $("stats").textContent = hadPicture ? `${width}×${height}, ${fps.toFixed(0)} fps, ${mbps.toFixed(1)} Mbit/s` : "";
+    const size = (p: Stats) => `${p.width}×${p.height}, ${p.fps.toFixed(0)} fps`;
+    const [first, ...others] = pictures;
+    const summary = first && !others.length ? size(first) : `${pictures.length} Bilder`;
+    $("stats").textContent = hadPicture ? `${summary}, ${mbps.toFixed(1)} Mbit/s` : "";
+    $("stats").title = others.length ? pictures.map((p) => `${p.name}: ${size(p)}`).join("\n") : "";
     window.nativecast = {
-      path: connection.path, rtt, width, height, fps, mbps, delay: clock.delayMs,
-      audioPackets: audio.packets, peak: audio.peak, codec: video.codec, error: video.error,
+      ...first, path: connection.path, rtt, mbps, delay: clock.delayMs, pictures,
+      audioPackets: audio.packets, peak: audio.peak,
       audioAhead: audio.next ? audio.next - speaker.context.currentTime : null, drift: audio.drift,
     };
     audio.peak = 0;
   }, 1000);
   const waiting = setInterval(() => {
-    if (!video.shown || hadPicture) return;
+    if (!view.started || hadPicture) return;
     hadPicture = playing = true;
     say(null);
     wake();
@@ -299,11 +316,10 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     const opened = connection.open(!new URLSearchParams(location.search).has("relay"));
     opened.then((path) => {
       if (over || !path) return;
+      view.setSingle(path === "relay");
       const blocked = connection.blocked && !load("blocked-known");
       const silent = !AudioPlayer.supported;
-      const text = (silent ? NOTICES.silent : "") + (blocked ? NOTICES.blocked : "") + (path === "relay" ? NOTICES.relay : "");
-      $("notice-text").textContent = text;
-      $("notice").hidden = !text || dismissed;
+      tell((silent ? NOTICES.silent : "") + (blocked ? NOTICES.blocked : "") + (path === "relay" ? NOTICES.relay : ""));
       if (!hadPicture) say("Warte auf das Bild…", "", { busy: true });
     });
     return await connection.ended;
@@ -319,10 +335,9 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     awake?.release().catch(() => {});
     $("notice").hidden = true;
     connection.close();
-    video.close();
+    view.close();
     audio.close();
     $("path").textContent = $("stats").textContent = "";
-    $("picture").width = $("picture").height = 0;
   }
 }
 

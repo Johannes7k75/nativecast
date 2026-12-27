@@ -3,17 +3,18 @@
 use crate::{
     clock::now_us,
     media::{AudioPacket, Frame, VideoPacket},
-    net::{self, CLOSE_DENIED, CLOSE_OFFLINE, Node},
+    net::{self, CLOSE_DENIED, CLOSE_OFFLINE, CLOSE_PAUSED, Node},
     platform::{self, Decoder, Limit},
-    proto::{self, ALPN, ShareCode},
+    proto::{self, ALPN, ALPN_1, ShareCode, Wish},
     remote::Controller,
     share::CLOSE_ENDED,
     sync::{AudioRing, PlayClock},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, VarInt};
+use iroh::endpoint::{ConnectOptions, Connection, ConnectionError, RecvStream, VarInt};
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -21,7 +22,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 /// How long before presentation a packet is decoded. Holding back compressed
 /// packets instead of decoded pictures keeps memory use small.
@@ -41,29 +46,74 @@ pub enum WatchStatus {
 
 #[derive(Clone, Default, Debug)]
 pub struct WatchStats {
-    pub width: u32,
-    pub height: u32,
-    pub fps: f32,
     pub mbps: f32,
     pub relay: bool,
     pub rtt_ms: u32,
     pub delay_ms: u32,
-    pub skipped: u32,
+}
+
+/// One of the pictures that the host shares at the same time.
+pub struct Picture {
+    /// Tells it apart from the others. 0 if the host only knows one.
+    pub number: u8,
+    name: Mutex<String>,
+    current: Mutex<Option<Arc<Frame>>>,
+    /// Whether anybody can see it here.
+    wanted: AtomicBool,
+    want_key: AtomicBool,
+    shown: AtomicU32,
+    /// Pictures per second as f32 bits.
+    fps: AtomicU32,
+    skipped: AtomicU32,
+}
+
+impl Picture {
+    fn new(number: u8) -> Self {
+        Self {
+            number,
+            name: Default::default(),
+            current: Default::default(),
+            wanted: AtomicBool::new(true),
+            want_key: AtomicBool::new(false),
+            shown: AtomicU32::new(0),
+            fps: AtomicU32::new(0),
+            skipped: AtomicU32::new(0),
+        }
+    }
+
+    /// What the host calls it. Older ones do not tell.
+    pub fn name(&self) -> String {
+        self.name.lock().unwrap().clone()
+    }
+
+    pub fn frame(&self) -> Option<Arc<Frame>> {
+        self.current.lock().unwrap().clone()
+    }
+
+    pub fn fps(&self) -> f32 {
+        f32::from_bits(self.fps.load(Relaxed))
+    }
+
+    /// How many came too late to be shown.
+    pub fn skipped(&self) -> u32 {
+        self.skipped.load(Relaxed)
+    }
 }
 
 pub struct Watch {
     pub code: ShareCode,
     status: Mutex<WatchStatus>,
     pub host_name: Mutex<String>,
-    current: Mutex<Option<Arc<Frame>>>,
+    /// In the order of the host. Empty while there is no connection.
+    pictures: Mutex<Vec<Arc<Picture>>>,
     stats: Mutex<WatchStats>,
     volume: AtomicU32,
+    /// The largest useful size of a picture.
     limit: Mutex<Limit>,
-    limit_changed: Notify,
+    /// There is something to ask the host for.
+    asked: Notify,
     closed: AtomicBool,
     close: Notify,
-    shown: AtomicU32,
-    skipped: AtomicU32,
     bytes: AtomicU64,
     pub audio_packets: AtomicU32,
     /// Loudest received sample since the last reading, as f32 bits.
@@ -90,15 +140,13 @@ impl Watch {
             code,
             status: Mutex::new(WatchStatus::Connecting),
             host_name: Default::default(),
-            current: Default::default(),
+            pictures: Default::default(),
             stats: Default::default(),
             volume: AtomicU32::new(1f32.to_bits()),
             limit: Default::default(),
-            limit_changed: Notify::new(),
+            asked: Notify::new(),
             closed: AtomicBool::new(false),
             close: Notify::new(),
-            shown: AtomicU32::new(0),
-            skipped: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
             audio_packets: AtomicU32::new(0),
             peak: AtomicU32::new(0),
@@ -107,11 +155,38 @@ impl Watch {
         })
     }
 
-    /// Asks the host for a picture that is not larger than this.
+    /// Asks the host for pictures that are not larger than this.
     pub fn set_limit(&self, limit: Limit) {
         if std::mem::replace(&mut *self.limit.lock().unwrap(), limit) != limit {
-            self.limit_changed.notify_one();
+            self.asked.notify_one();
         }
+    }
+
+    /// Hosts do not send what is not wanted. Only older ones always do.
+    pub fn set_wanted(&self, picture: &Picture, wanted: bool) {
+        if picture.wanted.swap(wanted, Relaxed) != wanted {
+            self.asked.notify_one();
+        }
+    }
+
+    /// What the host does not know yet. `told` holds the sizes that it knows,
+    /// see [`Wish::Size`].
+    pub fn wishes(&self, told: &mut HashMap<u8, Option<Limit>>, numbered: bool) -> Vec<Wish> {
+        let pictures = self.pictures();
+        let limit = *self.limit.lock().unwrap();
+        let size = |p: &Arc<Picture>| (!numbered || p.wanted.load(Relaxed)).then_some(limit);
+        let sizes = pictures.iter().map(|p| (p.number, size(p)));
+        let mut wishes = Vec::new();
+        // The first one is for pictures that are still unknown.
+        for (number, size) in std::iter::once((0, Some(limit))).chain(sizes) {
+            if told.get(&number).or(told.get(&0)) != Some(&size) {
+                told.insert(number, size);
+                wishes.push(Wish::Size(number, size));
+            }
+        }
+        let keys = pictures.iter().filter(|p| p.want_key.swap(false, Relaxed));
+        wishes.extend(keys.map(|p| Wish::Keyframe(p.number)));
+        wishes
     }
 
     pub fn stop(&self) {
@@ -127,13 +202,20 @@ impl Watch {
         self.stats.lock().unwrap().clone()
     }
 
-    pub fn frame(&self) -> Option<Arc<Frame>> {
-        self.current.lock().unwrap().clone()
+    pub fn pictures(&self) -> Vec<Arc<Picture>> {
+        self.pictures.lock().unwrap().clone()
     }
 
+    /// Adds a picture with a name like "Monitor 1".
     #[cfg(test)]
-    pub fn pretend(&self, frame: Frame) {
-        *self.current.lock().unwrap() = Some(Arc::new(frame));
+    pub fn pretend(&self, number: u8, width: u32, height: u32) {
+        let (stride, size) = (width as usize, (width * height) as usize);
+        let data = vec![0; size * 3 / 2];
+        let frame = Frame { width, height, stride, pts_us: 0, uv_offset: size, data, pool: None };
+        let picture = Picture::new(number);
+        *picture.name.lock().unwrap() = format!("Monitor {number}");
+        *picture.current.lock().unwrap() = Some(Arc::new(frame));
+        self.pictures.lock().unwrap().push(Arc::new(picture));
         self.set_status(WatchStatus::Playing);
     }
 
@@ -163,16 +245,19 @@ pub async fn run(watch: Arc<Watch>, node: Arc<Node>) {
         };
         let status = match end {
             Err(e) if e.is::<Denied>() => {
-                watch.set_status(WatchStatus::Failed("Code wurde abgelehnt".into()));
+                watch.pictures.lock().unwrap().clear();
+                watch.set_status(WatchStatus::Failed(
+                    "Dieser Code gilt nicht mehr.\nLass dir einen neuen schicken.".into(),
+                ));
                 return;
             }
             Err(e) => WatchStatus::Waiting(format!("{e:#}")),
             Ok(()) => WatchStatus::Waiting("Verbindung getrennt".into()),
         };
-        *watch.current.lock().unwrap() = None;
+        watch.pictures.lock().unwrap().clear();
         watch.set_status(status);
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = sleep(Duration::from_secs(3)) => {}
             _ = watch.close.notified() => break,
         }
     }
@@ -196,6 +281,9 @@ fn explain(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
         Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CLOSE_OFFLINE => {
             anyhow!("Stream ist gerade offline")
         }
+        Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CLOSE_PAUSED => {
+            anyhow!("Du darfst hier gerade nicht zuschauen")
+        }
         Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CLOSE_ENDED => anyhow!("Stream beendet"),
         Some(_) => anyhow!("Verbindung verloren"),
         None => error,
@@ -203,8 +291,11 @@ fn explain(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
 }
 
 async fn session(watch: &Arc<Watch>, node: &Node) -> Result<()> {
-    let connect = node.ep.connect(watch.code.id, ALPN);
-    let conn = tokio::time::timeout(Duration::from_secs(20), connect)
+    let connect = async {
+        let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_1.to_vec()]);
+        anyhow::Ok(node.ep.connect_with_opts(watch.code.id, ALPN, options).await?.await?)
+    };
+    let conn = timeout(Duration::from_secs(20), connect)
         .await
         .context("Host nicht erreichbar")?
         .map_err(|_| anyhow!("Host nicht erreichbar"))?;
@@ -222,55 +313,79 @@ impl Drop for CloseGuard {
 }
 
 async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> {
+    let numbered = conn.alpn() == ALPN;
     let (mut control, mut recv) = conn.open_bi().await?;
     let own_name = node.name.lock().unwrap().clone();
     proto::write_hello(&mut control, &watch.code.token, &own_name).await?;
-    // Right away, so that the first picture already has the right size.
+    // Right away, so that the first pictures already have the right size.
     let limit = *watch.limit.lock().unwrap();
-    control.write_all(&proto::limit_message(limit)).await?;
+    let mut told = HashMap::from([(0, Some(limit))]);
+    control.write_all(&Wish::Size(0, Some(limit)).message(numbered)).await?;
     *watch.host_name.lock().unwrap() = proto::read_name(&mut recv).await?;
     watch.set_status(WatchStatus::Playing);
 
     let clock = Arc::new(PlayClock::new(MIN_DELAY_US));
-    let want_key = Arc::new(Notify::new());
     let alive = Arc::new(AtomicBool::new(true));
     let _stop_threads = StopFlag(alive.clone());
-
-    let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(2);
-    let (video_tx, video_rx) = mpsc::channel::<VideoPacket>();
+    let feeds = Feeds { watch: watch.clone(), clock: clock.clone(), alive, list: Default::default() };
+    let feeds = Arc::new(feeds);
+    if !numbered {
+        feeds.update(vec![(0, String::new())]);
+    }
     let (audio_tx, audio_rx) = mpsc::channel::<AudioPacket>();
-    {
-        let (clock, want_key, alive) = (clock.clone(), want_key.clone(), alive.clone());
-        spawn_thread("decode", move || decode_loop(video_rx, frame_tx, &clock, &want_key, &alive));
-    }
-    {
-        let (watch, clock, alive) = (watch.clone(), clock.clone(), alive.clone());
-        spawn_thread("present", move || present_loop(frame_rx, &watch, &clock, &alive));
-    }
     {
         let (watch, clock) = (watch.clone(), clock.clone());
         spawn_thread("audio", move || audio_loop(audio_rx, &watch, &clock));
     }
 
-    let receive = async {
-        let mut video: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    let messages = async {
+        if !numbered {
+            // Older hosts never send any.
+            std::future::pending::<()>().await;
+        }
         loop {
-            let mut stream = conn.accept_uni().await?;
-            let mut kind = [0u8];
-            if stream.read_exact(&mut kind).await.is_err() {
+            let (kind, content) = proto::read_message(&mut recv).await?;
+            if kind == proto::PICTURES {
+                feeds.update(proto::parse_pictures(&content));
+            }
+        }
+    };
+    let receive = async {
+        let mut readers = JoinSet::new();
+        // Told when the last stream of a picture has been read.
+        let mut finished = HashMap::new();
+        loop {
+            let mut stream = tokio::select! {
+                stream = conn.accept_uni() => stream?,
+                Some(end) = readers.join_next() => {
+                    end??;
+                    continue;
+                }
+            };
+            let mut byte = [0u8];
+            if stream.read_exact(&mut byte).await.is_err() {
                 continue;
             }
-            match kind[0] {
+            match byte[0] {
                 proto::STREAM_VIDEO => {
-                    // The previous epoch was reset; finish it before the next.
-                    if let Some(v) = video.take() {
-                        v.await??;
+                    let mut number = [0u8];
+                    if numbered && stream.read_exact(&mut number).await.is_err() {
+                        continue;
                     }
-                    let (watch, clock, tx) = (watch.clone(), clock.clone(), video_tx.clone());
-                    video = Some(tokio::spawn(read_video(stream, watch, clock, tx)));
+                    let (done, end) = oneshot::channel::<()>();
+                    let previous = finished.insert(number[0], end);
+                    let feeds = feeds.clone();
+                    readers.spawn(async move {
+                        // The previous epoch was reset; finish it before the next.
+                        if let Some(previous) = previous {
+                            let _ = previous.await;
+                        }
+                        let _done = done;
+                        read_video(stream, number[0], &feeds).await
+                    });
                 }
                 proto::STREAM_AUDIO => {
-                    tokio::spawn(read_audio(stream, watch.clone(), clock.clone(), audio_tx.clone()));
+                    readers.spawn(read_audio(stream, watch.clone(), clock.clone(), audio_tx.clone()));
                 }
                 other => bail!("Unbekannter Stream-Typ {other}"),
             }
@@ -278,31 +393,26 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
     };
     let requests = async {
         loop {
-            tokio::select! {
-                _ = want_key.notified() => control.write_all(&[proto::CTRL_KEYFRAME]).await?,
-                _ = watch.limit_changed.notified() => {
-                    let limit = *watch.limit.lock().unwrap();
-                    control.write_all(&proto::limit_message(limit)).await?;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            watch.asked.notified().await;
+            let wishes = watch.wishes(&mut told, numbered);
+            let messages: Vec<u8> = wishes.into_iter().flat_map(|w| w.message(numbered)).collect();
+            control.write_all(&messages).await?;
+            sleep(Duration::from_millis(500)).await;
         }
     };
     let measure = async {
         let mut last = now_us();
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            sleep(Duration::from_secs(1)).await;
             let now = now_us();
             let secs = (now - last) as f32 * 1e-6;
             last = now;
+            for p in watch.pictures() {
+                p.fps.store((p.shown.swap(0, Relaxed) as f32 / secs).to_bits(), Relaxed);
+            }
             let (relay, rtt_ms) = net::path_info(conn);
-            let mut s = watch.stats.lock().unwrap();
-            s.fps = watch.shown.swap(0, Relaxed) as f32 / secs;
-            s.mbps = watch.bytes.swap(0, Relaxed) as f32 * 8e-6 / secs;
-            s.skipped = watch.skipped.load(Relaxed);
-            s.delay_ms = clock.delay_ms();
-            (s.relay, s.rtt_ms) = (relay, rtt_ms);
-            drop(s);
+            let mbps = watch.bytes.swap(0, Relaxed) as f32 * 8e-6 / secs;
+            *watch.stats.lock().unwrap() = WatchStats { mbps, relay, rtt_ms, delay_ms: clock.delay_ms() };
             (watch.repaint)();
         }
     };
@@ -311,6 +421,7 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
     let remote_control = watch.remote.run(connect, platform::open_clipboard, set_delay, &*watch.repaint);
     tokio::select! {
         r = receive => r,
+        r = messages => r,
         r = requests => r,
         r = remote_control => r,
         _ = measure => Ok(()),
@@ -330,16 +441,69 @@ fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().name(name.into()).spawn(f).expect("spawn thread");
 }
 
-async fn read_video(
-    mut stream: RecvStream,
+/// A picture and the way to its decoder, which ends together with this.
+#[derive(Clone)]
+struct Feed {
+    picture: Arc<Picture>,
+    packets: mpsc::Sender<VideoPacket>,
+}
+
+/// Follows the host's list of pictures. They have one clock in common, so that
+/// they fit together and to the sound.
+struct Feeds {
     watch: Arc<Watch>,
     clock: Arc<PlayClock>,
-    tx: mpsc::Sender<VideoPacket>,
-) -> Result<()> {
+    alive: Arc<AtomicBool>,
+    list: tokio::sync::watch::Sender<Vec<Feed>>,
+}
+
+impl Feeds {
+    fn update(&self, pictures: Vec<(u8, String)>) {
+        self.list.send_modify(|list| {
+            let old = std::mem::take(list);
+            for (number, name) in pictures {
+                let known = old.iter().find(|f| f.picture.number == number).cloned();
+                let feed = known.unwrap_or_else(|| self.open(number));
+                *feed.picture.name.lock().unwrap() = name;
+                list.push(feed);
+            }
+            *self.watch.pictures.lock().unwrap() = list.iter().map(|f| f.picture.clone()).collect();
+        });
+        (self.watch.repaint)();
+    }
+
+    fn open(&self, number: u8) -> Feed {
+        let picture = Arc::new(Picture::new(number));
+        let (packets, packet_rx) = mpsc::channel::<VideoPacket>();
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(2);
+        {
+            let (watch, picture) = (self.watch.clone(), picture.clone());
+            let (clock, alive) = (self.clock.clone(), self.alive.clone());
+            spawn_thread("decode", move || decode_loop(packet_rx, frame_tx, &watch, &picture, &clock, &alive));
+        }
+        {
+            let (watch, picture) = (self.watch.clone(), picture.clone());
+            let (clock, alive) = (self.clock.clone(), self.alive.clone());
+            spawn_thread("present", move || present_loop(frame_rx, &watch, &picture, &clock, &alive));
+        }
+        Feed { picture, packets }
+    }
+
+    /// Waits for the list if the stream was faster.
+    async fn get(&self, number: u8) -> Option<Feed> {
+        let mut list = self.list.subscribe();
+        let find = |list: &Vec<Feed>| list.iter().find(|f| f.picture.number == number).cloned();
+        let list = timeout(Duration::from_secs(10), list.wait_for(|l| find(l).is_some())).await.ok()?.ok()?;
+        find(&list)
+    }
+}
+
+async fn read_video(mut stream: RecvStream, number: u8, feeds: &Feeds) -> Result<()> {
+    let Some(feed) = feeds.get(number).await else { return Ok(()) };
     while let Some((pts_us, key, data)) = proto::read_media(&mut stream, proto::STREAM_VIDEO).await? {
-        clock.on_arrival(pts_us, now_us());
-        watch.bytes.fetch_add(data.len() as u64, Relaxed);
-        if tx.send(VideoPacket { pts_us, key, data }).is_err() {
+        feeds.clock.on_arrival(pts_us, now_us());
+        feeds.watch.bytes.fetch_add(data.len() as u64, Relaxed);
+        if feed.packets.send(VideoPacket { pts_us, key, data }).is_err() {
             break;
         }
     }
@@ -378,17 +542,22 @@ fn wait_until_due(clock: &PlayClock, pts_us: u64, lead: u64, alive: &AtomicBool)
 fn decode_loop(
     rx: mpsc::Receiver<VideoPacket>,
     tx: mpsc::SyncSender<Frame>,
+    watch: &Watch,
+    picture: &Picture,
     clock: &PlayClock,
-    want_key: &Notify,
     alive: &AtomicBool,
 ) {
+    let want_key = || {
+        picture.want_key.store(true, Relaxed);
+        watch.asked.notify_one();
+    };
     let mut decoder: Option<Decoder> = None;
     for packet in rx {
         if !alive.load(Relaxed) {
             return;
         }
         if decoder.is_none() && !packet.key {
-            want_key.notify_one();
+            want_key();
             continue;
         }
         wait_until_due(clock, packet.pts_us, DECODE_LEAD_US, alive);
@@ -404,12 +573,12 @@ fn decode_loop(
         if let Err(e) = result {
             eprintln!("Decoder: {e:#}");
             decoder = None;
-            want_key.notify_one();
+            want_key();
         }
     }
 }
 
-fn present_loop(rx: mpsc::Receiver<Frame>, watch: &Watch, clock: &PlayClock, alive: &AtomicBool) {
+fn present_loop(rx: mpsc::Receiver<Frame>, watch: &Watch, picture: &Picture, clock: &PlayClock, alive: &AtomicBool) {
     let mut next = rx.recv().ok();
     while let Some(frame) = next {
         wait_until_due(clock, frame.pts_us, 0, alive);
@@ -419,15 +588,11 @@ fn present_loop(rx: mpsc::Receiver<Frame>, watch: &Watch, clock: &PlayClock, ali
         next = rx.try_recv().ok();
         let late = clock.due(frame.pts_us).is_some_and(|d| now_us() > d + 50_000);
         if late && next.is_some() {
-            watch.skipped.fetch_add(1, Relaxed);
+            picture.skipped.fetch_add(1, Relaxed);
             continue;
         }
-        {
-            let mut s = watch.stats.lock().unwrap();
-            (s.width, s.height) = (frame.width, frame.height);
-        }
-        *watch.current.lock().unwrap() = Some(Arc::new(frame));
-        watch.shown.fetch_add(1, Relaxed);
+        *picture.current.lock().unwrap() = Some(Arc::new(frame));
+        picture.shown.fetch_add(1, Relaxed);
         (watch.repaint)();
         if next.is_none() {
             next = rx.recv().ok();

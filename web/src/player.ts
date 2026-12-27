@@ -33,6 +33,7 @@ export class VideoPlayer {
     private readonly clock: Clock,
     private readonly requestKey: () => void,
     private readonly giveUp: () => void,
+    private readonly resized: () => void,
   ) {
     this.context = canvas.getContext("2d", { alpha: false, desynchronized: true })!;
     this.timer = setInterval(() => this.decodeDue(), 8);
@@ -56,6 +57,15 @@ export class VideoPlayer {
     this.packets.length = 0;
     this.needKey = true;
     if (ask) this.askKey();
+  }
+
+  /** Frees the decoder while nobody can see the picture. The last one stays. */
+  pause(): void {
+    this.restart(false);
+    this.shown = this.failures = 0;
+    if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
+    this.decoder = null;
+    this.frames.splice(0).forEach((f) => f.close());
   }
 
   private decodeDue(): void {
@@ -136,6 +146,7 @@ export class VideoPlayer {
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
       this.canvas.height = height;
+      this.resized();
     }
     this.context.drawImage(current, 0, 0);
     current.close();
@@ -147,9 +158,7 @@ export class VideoPlayer {
   close(): void {
     this.closed = true;
     clearInterval(this.timer);
-    if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
-    this.frames.forEach((f) => f.close());
-    this.frames.length = 0;
+    this.pause();
   }
 }
 

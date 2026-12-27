@@ -22,7 +22,7 @@
   </form>
 </main>
 <main id="watch" hidden>
-  <canvas id="picture" aria-label="Übertragenes Bild"></canvas>
+  <div id="pictures"></div>
   <div id="message" role="status">
     <div class="spinner" id="spinner"></div>
     <p id="text"></p>
@@ -37,6 +37,7 @@
       <span id="from" hidden>Stream von <strong id="host"></strong></span>
       <span id="path"></span>
       <span id="stats"></span>
+      <div id="choice" role="group" aria-label="Bild auswählen" hidden></div>
       <label id="sound">Ton <input id="volume" type="range" min="0" max="100" value="100"></label>
       <button id="fullscreen">Vollbild</button>
     </div>

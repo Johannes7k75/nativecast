@@ -9,11 +9,11 @@ use crate::{
     media::VideoPacket,
     platform::{Limit, Source, SourceId, VideoConfig, VideoCtl, VideoSink},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ashpd::{
     desktop::{
         PersistMode, Session,
-        screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+        screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream},
     },
     zbus,
 };
@@ -32,7 +32,13 @@ use std::{
 use tokio::{sync::Semaphore, time::timeout};
 
 pub enum Capture {
-    Portal { portal: Portal, node: u32, target: Target, restore_token: Option<String> },
+    /// The session ends with the last one of its pictures.
+    Portal {
+        portal: Arc<Portal>,
+        node: u32,
+        target: Target,
+        restore_token: Option<String>,
+    },
     TestPattern(u32),
 }
 
@@ -50,6 +56,11 @@ impl Capture {
             Self::Portal { target, .. } => *target,
             Self::TestPattern(_) => Target { position: Some((0, 0)), window: false },
         }
+    }
+
+    /// The portal does not tell what was chosen.
+    pub fn name(&self) -> Option<String> {
+        None
     }
 }
 
@@ -110,22 +121,22 @@ pub fn list_sources() -> Vec<Source> {
     vec![Source { id: SourceId::Portal, label: "Auswahl im Systemdialog".into(), key: String::new() }]
 }
 
-/// Shows the desktop's own picker and waits for the user's choice. Dropping the
-/// future closes the picker.
+/// Shows the desktop's own picker and waits for the user's choice, which can be
+/// more than one picture. Dropping the future closes the picker.
 ///
 /// With `remember` the choice can be repeated later through its restore token,
 /// and a token from last time skips the picker if the source still exists.
-pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Capture> {
+pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Vec<Capture>> {
     gst::init()?;
     if let SourceId::TestPattern(height) = id {
-        return Ok(Capture::TestPattern(height));
+        return Ok(vec![Capture::TestPattern(height)]);
     }
-    let portal = Portal::open().await?;
+    let portal = Arc::new(Portal::open().await?);
     let persist = if remember.is_some() { PersistMode::ExplicitlyRevoked } else { PersistMode::DoNot };
     let options = SelectSourcesOptions::default()
         .set_cursor_mode(CursorMode::EMBEDDED)
         .set_sources(SourceType::MONITOR | SourceType::WINDOW)
-        .set_multiple(false)
+        .set_multiple(true)
         .set_persist_mode(persist)
         .set_restore_token(remember.filter(|t| !t.is_empty()));
     timed("select_sources", portal.proxy.select_sources(&portal.session, options)).await?;
@@ -133,10 +144,14 @@ pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Capture
         .await?
         .response()
         .map_err(|_| anyhow!("Auswahl abgebrochen"))?;
-    let stream = streams.streams().first().context("Keine Quelle ausgewählt")?;
-    let node = stream.pipe_wire_node_id();
-    let target = Target { position: stream.position(), window: stream.source_type() == Some(SourceType::WINDOW) };
-    Ok(Capture::Portal { portal, node, target, restore_token: streams.restore_token().map(str::to_owned) })
+    ensure!(!streams.streams().is_empty(), "Keine Quelle ausgewählt");
+    let capture = |stream: &Stream| Capture::Portal {
+        portal: portal.clone(),
+        node: stream.pipe_wire_node_id(),
+        target: Target { position: stream.position(), window: stream.source_type() == Some(SourceType::WINDOW) },
+        restore_token: streams.restore_token().map(str::to_owned),
+    };
+    Ok(streams.streams().iter().map(capture).collect())
 }
 
 struct Candidate {
@@ -472,38 +487,68 @@ fn to_packet(sample: &gst::Sample, pipeline: &gst::Pipeline) -> Option<VideoPack
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     fn open(rt: &tokio::runtime::Runtime, remember: Option<&str>) -> Capture {
         rt.block_on(async { timeout(Duration::from_secs(5), open_source(SourceId::Portal, remember)).await })
             .expect("the picker must open every time")
             .unwrap()
+            .remove(0)
+    }
+
+    #[derive(Default)]
+    struct Log {
+        /// The current width, and when the last picture came.
+        now: Mutex<Option<(u32, Instant)>>,
+        count: AtomicU32,
+        longest: Mutex<Duration>,
+    }
+
+    impl VideoSink for Log {
+        fn started(&self, width: u32, _: u32, encoder: &str) {
+            println!("{width} {encoder}");
+            let mut now = self.now.lock().unwrap();
+            let last = now.map_or(Instant::now(), |(_, t)| t);
+            *now = Some((width, last));
+        }
+        fn packet(&self, _: VideoPacket) {
+            self.count.fetch_add(1, Relaxed);
+            if let Some((_, last)) = &mut *self.now.lock().unwrap() {
+                let mut longest = self.longest.lock().unwrap();
+                *longest = longest.max(last.elapsed());
+                *last = Instant::now();
+            }
+        }
+    }
+
+    /// Run by ci/portal-linux.sh, which provides two PipeWire sources.
+    #[test]
+    #[ignore = "needs the mock portal and PipeWire"]
+    fn one_session_has_two_pictures() {
+        let rt = crate::runtime();
+        let captures = rt.block_on(open_source(SourceId::Portal, None)).unwrap();
+        assert_eq!(captures.len(), 2);
+        let logs = [0, 1].map(|_| Arc::new(Log::default()));
+        let ctls = [0, 1].map(|_| VideoCtl::default());
+        std::thread::scope(|s| {
+            for ((capture, log), ctl) in captures.iter().zip(&logs).zip(&ctls) {
+                ctl.bitrate.store(3_000_000, Relaxed);
+                s.spawn(|| super::super::run_video(capture, &VideoConfig { fps: 20 }, ctl, log.clone()));
+            }
+            let start = Instant::now();
+            while logs.iter().any(|l| l.count.load(Relaxed) < 60) && start.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            ctls.iter().for_each(|c| c.stop.store(true, Relaxed));
+        });
+        assert!(logs.iter().all(|l| l.count.load(Relaxed) >= 60));
+        assert_eq!(logs.map(|l| l.now.lock().unwrap().map(|(width, _)| width)), [Some(1280), Some(640)]);
     }
 
     /// Run by ci/portal-linux.sh, which provides a PipeWire source.
     #[test]
     #[ignore = "needs the mock portal and PipeWire"]
     fn size_changes_without_a_pause() {
-        #[derive(Default)]
-        struct Log {
-            /// The current width, and when the last picture came.
-            now: Mutex<Option<(u32, Instant)>>,
-            longest: Mutex<Duration>,
-        }
-        impl VideoSink for Log {
-            fn started(&self, width: u32, _: u32, encoder: &str) {
-                println!("{width} {encoder}");
-                let mut now = self.now.lock().unwrap();
-                let last = now.map_or(Instant::now(), |(_, t)| t);
-                *now = Some((width, last));
-            }
-            fn packet(&self, _: VideoPacket) {
-                if let Some((_, last)) = &mut *self.now.lock().unwrap() {
-                    let mut longest = self.longest.lock().unwrap();
-                    *longest = longest.max(last.elapsed());
-                    *last = Instant::now();
-                }
-            }
-        }
         let rt = crate::runtime();
         let capture = open(&rt, None);
         let (log, ctl) = (Arc::new(Log::default()), VideoCtl::default());

@@ -56,11 +56,38 @@ impl Capture {
     pub fn target(&self) -> super::Target {
         self.0
     }
+
+    /// What viewers read.
+    pub fn name(&self) -> Option<String> {
+        match self.0 {
+            SourceId::Monitor(h) => Some(format!("Monitor {}", number(&monitor_info(HMONITOR(h as _))?))),
+            SourceId::Window(h) => Some(title(HWND(h as _))),
+        }
+    }
 }
 
-pub async fn open_source(id: SourceId, _remember: Option<&str>) -> Result<Capture> {
+/// Always a single picture here.
+pub async fn open_source(id: SourceId, _remember: Option<&str>) -> Result<Vec<Capture>> {
     ensure!(GraphicsCaptureSession::IsSupported().unwrap_or(false), "Windows 10 1903 oder neuer nötig");
-    Ok(Capture(id))
+    Ok(vec![Capture(id)])
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO).as_bool().then_some(info) }
+}
+
+/// The one that the settings of Windows show.
+fn number(info: &MONITORINFOEXW) -> String {
+    let name = String::from_utf16_lossy(&info.szDevice);
+    name.trim_end_matches('\0').trim_start_matches(r"\\.\DISPLAY").to_owned()
+}
+
+fn title(window: HWND) -> String {
+    let mut title = [0u16; 256];
+    let n = unsafe { GetWindowTextW(window, &mut title) } as usize;
+    String::from_utf16_lossy(&title[..n])
 }
 
 pub fn list_sources() -> Vec<Source> {
@@ -77,22 +104,17 @@ pub fn list_sources() -> Vec<Source> {
 
 unsafe extern "system" fn on_monitor(monitor: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
     let sources = unsafe { &mut *(out.0 as *mut Vec<Source>) };
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    unsafe {
-        if GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO).as_bool() {
-            let device = windows::core::PCWSTR(info.szDevice.as_ptr());
-            let _ = EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode);
-            let main = if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 { "Hauptmonitor" } else { "Monitor" };
-            let name = String::from_utf16_lossy(&info.szDevice);
-            let number = name.trim_end_matches('\0').trim_start_matches(r"\\.\DISPLAY");
-            sources.push(Source {
-                id: SourceId::Monitor(monitor.0 as isize),
-                label: format!("{main} {number} ({}×{})", mode.dmPelsWidth, mode.dmPelsHeight),
-                key: format!("monitor:{number}"),
-            });
-        }
+    if let Some(info) = monitor_info(monitor) {
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        let device = windows::core::PCWSTR(info.szDevice.as_ptr());
+        let _ = unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode) };
+        let main = if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 { "Hauptmonitor" } else { "Monitor" };
+        let number = number(&info);
+        sources.push(Source {
+            id: SourceId::Monitor(monitor.0 as isize),
+            label: format!("{main} {number} ({}×{})", mode.dmPelsWidth, mode.dmPelsHeight),
+            key: format!("monitor:{number}"),
+        });
     }
     true.into()
 }
@@ -106,9 +128,7 @@ unsafe extern "system" fn on_window(hwnd: HWND, out: LPARAM) -> BOOL {
         let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
         let tool = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
         if IsWindowVisible(hwnd).as_bool() && cloaked == 0 && !tool && pid != std::process::id() {
-            let mut title = [0u16; 256];
-            let n = GetWindowTextW(hwnd, &mut title) as usize;
-            let title = String::from_utf16_lossy(&title[..n]);
+            let title = title(hwnd);
             if !title.trim().is_empty() && title != "Program Manager" {
                 let app = super::audio::process_name(pid).unwrap_or_default();
                 let key = format!("window:{app}\t{}", title.replace(['\t', '\n', '\r'], " ").trim());

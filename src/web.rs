@@ -5,19 +5,24 @@
 //! WebRTC connection, and video and sound then take that one. Only if no direct
 //! path exists does the relay carry them, too.
 //!
-//! After the usual hello and welcome, both directions of the control stream are
-//! sequences of messages: kind, length (u32) and content.
+//! The control stream is the same as for desktop viewers, with a few more kinds of
+//! messages. On a direct connection every message in a data channel is a piece of a
+//! packet, see [`Outgoing`].
 
 use crate::{
-    media::{AudioPacket, VideoPacket},
-    proto,
-    share::{Name, Path, Share, Viewer, Wish},
+    friends::Guest,
+    media::AudioPacket,
+    proto::{self, Wish},
+    share::{self, Lane, Packets, Path, Share, Viewer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use std::{
+    collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    pin::pin,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    task::Poll,
     time::{Duration, Instant},
 };
 use str0m::{
@@ -32,7 +37,9 @@ use tokio::{
     time::{sleep, sleep_until, timeout, timeout_at},
 };
 
-pub const ALPN: &[u8] = b"nativecast-web/1";
+pub const ALPN: &[u8] = b"nativecast-web/2";
+/// Up to version 0.3 there was a single picture, like in [`proto::ALPN_1`].
+pub const ALPN_1: &[u8] = b"nativecast-web/1";
 
 // Messages from the browser.
 const OFFER: u8 = b'O';
@@ -43,8 +50,6 @@ const NAME: u8 = b'M';
 // Messages to the browser.
 const ANSWER: u8 = b'A';
 const NO_DIRECT: u8 = b'N';
-
-const MAX_MESSAGE: usize = 64 << 10;
 
 /// They only tell us our own public address. The page uses the same ones.
 const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
@@ -84,42 +89,41 @@ pub fn page_url(page: &str) -> Option<String> {
 pub async fn serve(
     share: Arc<Share>,
     conn: Connection,
-    name: String,
+    guest: Guest,
     mut send: SendStream,
     recv: RecvStream,
     fallback: Path,
 ) {
+    let numbered = conn.alpn() == ALPN;
     let (tx, mut messages) = mpsc::channel(32);
-    let name: Name = Arc::new(Mutex::new(or_guest(name)));
     let direct = async {
         let peer = tokio::select! {
             peer = negotiate(&mut send, &mut messages) => peer?,
             _ = conn.closed() => return Ok(()),
         };
         if let Some(peer) = peer {
-            let (viewer, video, audio) = share.join(&conn, name.clone(), Path::WebDirect, Wish::default());
+            let (viewer, audio) = share.join(&conn, guest.clone(), Path::WebDirect, numbered);
             let result = tokio::select! {
-                r = peer.run(&share, &viewer, video, audio, &mut messages) => r,
+                r = peer.run(&share, &viewer, audio, &mut send, &mut messages) => r,
                 _ = conn.closed() => Ok(Ended::Done),
             };
-            share.leave(&viewer);
             if let Ended::Done = result? {
                 return Ok(());
             }
         }
+        let (viewer, audio) = share.join(&conn, guest.clone(), fallback, numbered);
         let control = async {
-            while let Some((kind, _)) = messages.recv().await {
-                if kind == proto::CTRL_KEYFRAME {
-                    share.request_key();
+            while let Some((kind, content)) = messages.recv().await {
+                if let Some(wish) = Wish::parse(kind, &content) {
+                    share.wish(&viewer, wish);
                 }
             }
         };
-        // The page does not say yet how large the picture may be.
-        share.serve_streams(&conn, name.clone(), fallback, Wish::default(), control).await;
+        share::serve_streams(&viewer, audio, &mut send, control).await;
         anyhow::Ok(())
     };
     // Can come at any time, also while the way for the stream is not clear yet.
-    let rename = |new: &[u8]| share.rename(&name, or_guest(proto::clean_name(new)));
+    let rename = |new: &[u8]| share.rename(&guest, proto::clean_name(new));
     tokio::select! {
         r = direct => if let Err(e) = r { eprintln!("Web-Zuschauer: {e:#}") },
         _ = read_messages(recv, tx, rename) => {}
@@ -127,31 +131,19 @@ pub async fn serve(
     conn.close(0u32.into(), b"");
 }
 
-fn or_guest(name: String) -> String {
-    if name.trim().is_empty() { "Gast".into() } else { name }
-}
-
 async fn read_messages(mut recv: RecvStream, out: mpsc::Sender<Message>, rename: impl Fn(&[u8])) -> Result<()> {
     loop {
-        let mut head = [0u8; 5];
-        recv.read_exact(&mut head).await?;
-        let len = u32::from_le_bytes(head[1..].try_into().unwrap()) as usize;
-        ensure!(len <= MAX_MESSAGE, "Nachricht zu groß");
-        let mut body = vec![0; len];
-        recv.read_exact(&mut body).await?;
-        if head[0] == NAME {
-            rename(&body);
+        let (kind, content) = proto::read_message(&mut recv).await?;
+        if kind == NAME {
+            rename(&content);
             continue;
         }
-        out.send((head[0], body)).await?;
+        out.send((kind, content)).await?;
     }
 }
 
-async fn write_message(send: &mut SendStream, kind: u8, body: &[u8]) -> Result<()> {
-    let mut m = vec![kind];
-    m.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    m.extend_from_slice(body);
-    send.write_all(&m).await?;
+async fn write_message(send: &mut SendStream, kind: u8, content: &[u8]) -> Result<()> {
+    send.write_all(&proto::message(kind, content)).await?;
     Ok(())
 }
 
@@ -226,8 +218,17 @@ struct Socket {
     udp: Arc<UdpSocket>,
 }
 
-/// The host's end of a WebRTC connection with one data channel for each of
-/// video and sound.
+/// A picture on its way to the browser.
+struct Sending {
+    lane: Arc<Lane>,
+    packets: Packets,
+    out: Outgoing,
+    /// After an overflow everything up to the next epoch is discarded.
+    discarding: bool,
+}
+
+/// The host's end of a WebRTC connection with one data channel for all pictures
+/// and one for the sound.
 struct Peer {
     rtc: Rtc,
     sockets: Vec<Socket>,
@@ -333,49 +334,85 @@ impl Peer {
         mut self,
         share: &Share,
         viewer: &Viewer,
-        mut video: mpsc::Receiver<(VideoPacket, bool)>,
         mut audio: mpsc::Receiver<AudioPacket>,
+        send: &mut SendStream,
         messages: &mut mpsc::Receiver<Message>,
     ) -> Result<Ended> {
         let (video_channel, audio_channel) = (self.video.context("Kanal fehlt")?, self.audio.context("Kanal fehlt")?);
-        let mut video_out = Outgoing::default();
-        let mut audio_out = Outgoing::default();
-        // After an overflow everything up to the next epoch is discarded.
-        let mut discarding = false;
+        let mut audio_out = Outgoing::new(None);
+        // The one that has waited longest comes first.
+        let mut pictures: VecDeque<Sending> = VecDeque::new();
         let started = Instant::now();
         // Not every browser tells it.
         let mut round_trip = MAX_ROUND_TRIP;
         loop {
-            let video_limit =
-                if started.elapsed() < START { SEND_BUFFER } else { video_buffer(share.bitrate(), round_trip) };
-            let sent = audio_out.write(&mut self.rtc, audio_channel, SEND_BUFFER)?
-                | video_out.write(&mut self.rtc, video_channel, video_limit)?;
+            for p in &mut pictures {
+                if pin!(p.lane.abort_epoch.notified()).enable() {
+                    p.out.clear();
+                    p.discarding = true;
+                }
+            }
+            let mut sent = false;
+            while audio_out.write(&mut self.rtc, audio_channel, SEND_BUFFER)? {
+                sent = true;
+            }
+            let video_limit = if started.elapsed() < START {
+                SEND_BUFFER
+            } else {
+                video_buffer(share.bitrate() as f64 * viewer.watched() as f64, round_trip)
+            };
+            // Piece by piece in turn, so that a large packet does not hold up the other pictures.
+            let mut idle = 0;
+            while idle < pictures.len() {
+                let more = pictures[0].out.write(&mut self.rtc, video_channel, video_limit)?;
+                idle = if more { 0 } else { idle + 1 };
+                sent |= more;
+                pictures.rotate_left(1);
+            }
             let due = self.poll().await?;
             if sent {
                 // Sending may have made room for more.
                 self.rtc.handle_input(Input::Timeout(Instant::now()))?;
             }
+            let next = std::future::poll_fn(|cx| {
+                for (i, p) in pictures.iter_mut().enumerate().filter(|(_, p)| p.out.is_empty()) {
+                    if let Poll::Ready(packet) = p.packets.poll_recv(cx) {
+                        return Poll::Ready((i, packet));
+                    }
+                }
+                Poll::Pending
+            });
             tokio::select! {
                 r = self.step(due) => r?,
                 p = audio.recv(), if audio_out.is_empty() => {
                     let p = p.context("Stream beendet")?;
                     audio_out.set(p.pts_us, true, p.data);
                 }
-                p = video.recv(), if video_out.is_empty() => {
-                    let (p, new_epoch) = p.context("Stream beendet")?;
-                    discarding &= !new_epoch;
-                    if !discarding {
-                        video_out.set(p.pts_us, p.key, p.data);
+                (i, packet) = next => {
+                    let (packet, new_epoch) = packet.context("Stream beendet")?;
+                    let p = &mut pictures[i];
+                    p.discarding &= !new_epoch;
+                    if !p.discarding {
+                        p.out.set(packet.pts_us, packet.key, packet.data);
                     }
                 }
-                _ = viewer.abort_epoch.notified() => {
-                    video_out = Outgoing::default();
-                    discarding = true;
+                // Also right after joining.
+                _ = viewer.changed.notified() => {
+                    let lanes = viewer.lanes();
+                    if viewer.numbered {
+                        write_message(send, proto::PICTURES, viewer.pictures_text().as_bytes()).await?;
+                    }
+                    pictures.retain(|p| lanes.iter().any(|l| Arc::ptr_eq(l, &p.lane)));
+                    for lane in lanes {
+                        if let Some(packets) = lane.take_packets() {
+                            let out = Outgoing::new(viewer.numbered.then_some(lane.picture));
+                            pictures.push_back(Sending { lane, packets, out, discarding: false });
+                        }
+                    }
                 }
                 m = messages.recv() => match m.context("Verbindung getrennt")? {
-                    (proto::CTRL_KEYFRAME, _) => share.request_key(),
-                    (ROUND_TRIP, body) => {
-                        let ms = String::from_utf8_lossy(&body).parse().unwrap_or(0);
+                    (ROUND_TRIP, content) => {
+                        let ms = String::from_utf8_lossy(&content).parse().unwrap_or(0);
                         viewer.direct_rtt.store(ms, Relaxed);
                         round_trip = Duration::from_millis(ms.into());
                     }
@@ -383,7 +420,11 @@ impl Peer {
                         log_relay(&String::from_utf8_lossy(&reason));
                         return Ok(Ended::WantsRelay);
                     }
-                    _ => {}
+                    (kind, content) => {
+                        if let Some(wish) = Wish::parse(kind, &content) {
+                            share.wish(viewer, wish);
+                        }
+                    }
                 },
             }
         }
@@ -391,20 +432,30 @@ impl Peer {
 }
 
 /// How many bytes of video may wait for a confirmation from the browser.
-fn video_buffer(bitrate: u32, round_trip: Duration) -> usize {
+/// `bitrate` is the one of all its pictures together.
+fn video_buffer(bitrate: f64, round_trip: Duration) -> usize {
     let time = BUFFERED + round_trip.min(MAX_ROUND_TRIP);
-    ((bitrate as f64 / 8.0 * time.as_secs_f64()) as usize).min(SEND_BUFFER)
+    ((bitrate / 8.0 * time.as_secs_f64()) as usize).min(SEND_BUFFER)
 }
 
 /// One media packet on its way into a data channel, cut into messages. The first
-/// byte of each message tells whether a new packet starts there.
-#[derive(Default)]
+/// byte of each message tells whether a new packet starts there. For video the
+/// number of the picture follows, unless the page only knows one.
 struct Outgoing {
+    picture: Option<u8>,
     head: Option<[u8; 13]>,
     data: bytes::Bytes,
 }
 
 impl Outgoing {
+    fn new(picture: Option<u8>) -> Self {
+        Self { picture, head: None, data: bytes::Bytes::new() }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::new(self.picture);
+    }
+
     fn set(&mut self, pts_us: u64, key: bool, data: bytes::Bytes) {
         self.head = Some(proto::media_header(pts_us, key, data.len()));
         self.data = data;
@@ -414,27 +465,27 @@ impl Outgoing {
         self.head.is_none() && self.data.is_empty()
     }
 
-    /// Hands over as much as fits, until `limit` bytes wait for a confirmation.
-    /// Returns whether that was anything.
+    /// Hands over the next message, unless `limit` bytes wait for a confirmation.
+    /// Returns whether there was one.
     fn write(&mut self, rtc: &mut Rtc, channel: ChannelId, limit: usize) -> Result<bool> {
-        let mut any = false;
-        while !self.is_empty() {
-            let mut channel = rtc.channel(channel).context("Kanal geschlossen")?;
-            if channel.buffered_amount() >= limit {
-                break;
-            }
-            let mut m = vec![self.head.is_some() as u8];
-            m.extend(self.head.iter().flatten());
-            let n = self.data.len().min(CHUNK - m.len());
-            m.extend_from_slice(&self.data[..n]);
-            if !channel.write(true, &m)? {
-                break;
-            }
-            any = true;
-            self.head = None;
-            let _ = self.data.split_to(n);
+        if self.is_empty() {
+            return Ok(false);
         }
-        Ok(any)
+        let mut channel = rtc.channel(channel).context("Kanal geschlossen")?;
+        if channel.buffered_amount() >= limit {
+            return Ok(false);
+        }
+        let mut m = vec![self.head.is_some() as u8];
+        m.extend(self.picture);
+        m.extend(self.head.iter().flatten());
+        let n = self.data.len().min(CHUNK - m.len());
+        m.extend_from_slice(&self.data[..n]);
+        if !channel.write(true, &m)? {
+            return Ok(false);
+        }
+        self.head = None;
+        let _ = self.data.split_to(n);
+        Ok(true)
     }
 }
 
@@ -575,13 +626,13 @@ mod tests {
     #[test]
     fn buffered_video_follows_the_bitrate_and_the_distance() {
         let ms = Duration::from_millis;
-        assert_eq!(video_buffer(8_000_000, ms(0)), 100_000);
-        assert_eq!(video_buffer(4_000_000, ms(0)), 50_000);
+        assert_eq!(video_buffer(8e6, ms(0)), 100_000);
+        assert_eq!(video_buffer(4e6, ms(0)), 50_000);
         // Data on its way is not waiting.
-        assert_eq!(video_buffer(8_000_000, ms(150)), 250_000);
+        assert_eq!(video_buffer(8e6, ms(150)), 250_000);
         // Congestion must not allow for more and more.
-        assert_eq!(video_buffer(8_000_000, ms(5000)), 400_000);
-        assert_eq!(video_buffer(200_000_000, ms(300)), SEND_BUFFER);
+        assert_eq!(video_buffer(8e6, ms(5000)), 400_000);
+        assert_eq!(video_buffer(200e6, ms(300)), SEND_BUFFER);
     }
 
     #[tokio::test]
@@ -605,20 +656,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn viewers_change_their_name_while_watching() {
-        use crate::{
-            audio_select::*,
-            config::Config,
-            net,
-            platform::{Limit, SourceId},
-            share::*,
-        };
+        use crate::net::Node;
         let rt = crate::runtime();
-        let (secret, token) = net::load_identity(&mut Config::in_memory());
-        let host = rt.block_on(net::Node::start(secret, token, "host".into(), String::new())).unwrap();
-        let audio = AudioSelection { mode: Mode::Off, include: vec![], exclude: vec![] };
-        let settings = Settings { fps: 30, bitrate: 1_000_000, limit: Limit::NONE, audio };
-        let source = SourceId::TestPattern(360);
-        let share = Share::start(rt.handle(), ShareConfig { source, settings, remember: None }, || {});
+        let host = Node::for_test(&rt, "host");
+        let share = Share::for_test(rt.handle());
         host.set_share(Some(share.clone()));
         let named = async |name: &str| {
             let shown = || share.viewers().iter().map(|v| v.name.clone()).collect::<Vec<_>>();
@@ -632,27 +673,23 @@ mod tests {
             let ep = iroh::Endpoint::bind(iroh::endpoint::presets::Minimal).await.unwrap();
             let conn = ep.connect(host.ep.addr(), ALPN).await.unwrap();
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
-            proto::write_hello(&mut send, &token, "").await.unwrap();
+            proto::write_hello(&mut send, &host.first_code().token, "").await.unwrap();
             assert_eq!(proto::read_name(&mut recv).await.unwrap(), "host");
             // This one comes before the way for the stream is clear.
             write_message(&mut send, NAME, "Früh".as_bytes()).await.unwrap();
             write_message(&mut send, USE_RELAY, b"Test").await.unwrap();
-            named("Früh").await;
+            named("Kim („Früh“)").await;
             write_message(&mut send, NAME, "Kim\n".as_bytes()).await.unwrap();
             named("Kim").await;
+            write_message(&mut send, NAME, "Jo".as_bytes()).await.unwrap();
+            named("Kim („Jo“)").await;
             write_message(&mut send, NAME, b" ").await.unwrap();
-            named("Gast").await;
+            named("Kim").await;
             conn.close(0u32.into(), b"");
             ep.close().await;
         });
         host.set_share(None);
-        // See `main` for what happens if the process ends too early.
-        let start = Instant::now();
-        while Arc::strong_count(&share) > 1 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the encoder goes on");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::thread::sleep(Duration::from_secs(1));
+        share.wait_for_end();
     }
 
     #[test]

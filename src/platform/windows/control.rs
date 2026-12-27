@@ -25,18 +25,17 @@ pub type Target = SourceId;
 
 pub async fn open_device(target: TargetFn) -> Result<Device> {
     let input = Box::new(move |input| {
-        if let Some(target) = target() {
-            inject(target, input);
-        }
+        inject(target(), input);
         true
     });
     Ok(Device { input, clipboard: open_clipboard(), repeats: true })
 }
 
-fn inject(target: Target, input: Input) {
+/// Without a target only things can be released.
+fn inject(target: Option<Target>, input: Input) {
     let event = match input {
         Input::Move(x, y) => {
-            let Some(area) = area(target) else { return };
+            let Some(area) = target.and_then(area) else { return };
             let point = point_in(area, x, y);
             let screen = unsafe {
                 let [left, top, width, height] =
@@ -48,8 +47,8 @@ fn inject(target: Target, input: Input) {
             mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, dx, dy, 0)
         }
         // Releasing is always allowed, or a button could get stuck.
-        Input::Button(button, down) if !down || may_click(target) => button_event(button, down),
-        Input::Key(code, down) if !down || may_press(target, code) => {
+        Input::Button(button, down) if !down || target.is_some_and(may_click) => button_event(button, down),
+        Input::Key(code, down) if !down || target.is_some_and(|t| may_press(t, code)) => {
             let Some((scan, extended)) = scan_code(code) else { return };
             let mut flags = KEYEVENTF_SCANCODE;
             if extended {
@@ -61,7 +60,7 @@ fn inject(target: Target, input: Input) {
             let ki = KEYBDINPUT { wScan: scan, dwFlags: flags, ..Default::default() };
             INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
         }
-        Input::Wheel(x, y) if may_click(target) => {
+        Input::Wheel(x, y) if target.is_some_and(may_click) => {
             if x != 0 {
                 send(mouse(MOUSEEVENTF_HWHEEL, 0, 0, x as i32 as u32));
             }
@@ -354,7 +353,7 @@ mod tests {
     fn input_and_clipboard_reach_windows() {
         let monitor = crate::platform::list_sources()[0].id;
         let area = area(monitor).unwrap();
-        inject(monitor, Input::Move(16384, 49151));
+        inject(Some(monitor), Input::Move(16384, 49151));
         std::thread::sleep(std::time::Duration::from_millis(200));
         let mut point = POINT::default();
         unsafe { GetCursorPos(&mut point).unwrap() };
@@ -363,7 +362,7 @@ mod tests {
         let pressed = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) } < 0;
         for (code, key) in [(42, VK_LSHIFT), (100, VK_RMENU), (67, VK_F9)] {
             for down in [true, false] {
-                inject(monitor, Input::Key(code, down));
+                inject(Some(monitor), Input::Key(code, down));
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 assert_eq!(pressed(key), down, "{code}");
             }

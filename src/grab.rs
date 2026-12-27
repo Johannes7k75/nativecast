@@ -10,8 +10,10 @@ const NOTCH_POINTS: f32 = 40.0;
 
 #[derive(Default)]
 pub struct Grab {
-    /// Where the picture is on our screen.
-    pub picture: Option<Rect>,
+    /// The pictures of the other computer and where they are on our screen.
+    pub pictures: Vec<(u8, Rect)>,
+    /// The one that the other computer thinks the pointer is on.
+    current: u8,
     pointer: Pos2,
     buttons: Vec<PointerButton>,
     /// Keys that are held down and the codes they were sent as.
@@ -24,9 +26,16 @@ pub struct Grab {
 
 impl Grab {
     /// Takes the events that belong to the other computer. `typing` tells
-    /// whether one of our own text fields has the keyboard. Returns true if the
-    /// user wants to stop.
-    pub fn take(&mut self, input: &mut RawInput, typing: bool, send: &mut dyn FnMut(Input)) -> bool {
+    /// whether one of our own text fields has the keyboard, and `covered` where
+    /// something of ours lies on top of the pictures. Returns true if the user
+    /// wants to stop.
+    pub fn take(
+        &mut self,
+        input: &mut RawInput,
+        typing: bool,
+        covered: &dyn Fn(Pos2) -> bool,
+        send: &mut dyn FnMut(Input),
+    ) -> bool {
         let mut stop = false;
         let ours = std::mem::take(&mut input.events);
         let mut events = ours.into_iter().peekable();
@@ -37,13 +46,13 @@ impl Grab {
             match event {
                 Event::PointerMoved(pos) => {
                     self.pointer = pos;
-                    if self.is_over(pos) || !self.buttons.is_empty() {
+                    if (self.is_over(pos) && !covered(pos)) || !self.buttons.is_empty() {
                         self.send_position(send);
                     }
                     // Our own cursor and the controls still need it.
                     input.events.push(Event::PointerMoved(pos));
                 }
-                Event::PointerButton { pos, button, pressed: true, .. } if self.is_over(pos) => {
+                Event::PointerButton { pos, button, pressed: true, .. } if self.is_over(pos) && !covered(pos) => {
                     self.pointer = pos;
                     self.send_position(send);
                     if !self.buttons.contains(&button) {
@@ -55,7 +64,7 @@ impl Grab {
                     self.buttons.retain(|b| *b != button);
                     send(Input::Button(button_number(button), false));
                 }
-                Event::MouseWheel { unit, delta, .. } if self.is_over(self.pointer) => {
+                Event::MouseWheel { unit, delta, .. } if self.is_over(self.pointer) && !covered(self.pointer) => {
                     let notches = match unit {
                         MouseWheelUnit::Point => delta / NOTCH_POINTS,
                         MouseWheelUnit::Line => delta,
@@ -146,11 +155,18 @@ impl Grab {
     }
 
     fn is_over(&self, pos: Pos2) -> bool {
-        self.picture.is_some_and(|p| p.contains(pos))
+        self.pictures.iter().any(|(_, p)| p.contains(pos))
     }
 
-    fn send_position(&self, send: &mut dyn FnMut(Input)) {
-        let Some(picture) = self.picture else { return };
+    fn send_position(&mut self, send: &mut dyn FnMut(Input)) {
+        // Outside of all of them, something is being dragged past an edge.
+        let over = self.pictures.iter().find(|(_, p)| p.contains(self.pointer));
+        let over = over.or_else(|| self.pictures.iter().find(|(number, _)| *number == self.current));
+        let Some(&(number, picture)) = over else { return };
+        if number != self.current {
+            self.current = number;
+            send(Input::Picture(number));
+        }
         let at = (self.pointer - picture.min) / picture.size().max(Vec2::splat(1.0));
         let [x, y] = [at.x, at.y].map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
         send(Input::Move(x, y));
@@ -302,19 +318,22 @@ mod tests {
     struct Desk {
         grab: Grab,
         modifiers: Modifiers,
+        menu: Rect,
     }
 
     impl Desk {
         fn new() -> Self {
-            let picture = Some(Rect::from_min_max(pos2(100.0, 50.0), pos2(300.0, 150.0)));
-            Self { grab: Grab { picture, ..Default::default() }, modifiers: Modifiers::NONE }
+            // The only picture of an older host.
+            let pictures = vec![(0, Rect::from_min_max(pos2(100.0, 50.0), pos2(300.0, 150.0)))];
+            Self { grab: Grab { pictures, ..Default::default() }, modifiers: Modifiers::NONE, menu: Rect::NOTHING }
         }
 
         /// Returns what was sent, what is left for us and whether to stop.
         fn feed(&mut self, events: Vec<Event>, typing: bool) -> (Vec<Input>, usize, bool) {
             let mut input = RawInput { events, ..Default::default() };
             let mut sent = Vec::new();
-            let stop = self.grab.take(&mut input, typing, &mut |i| sent.push(i));
+            let menu = self.menu;
+            let stop = self.grab.take(&mut input, typing, &|pos| menu.contains(pos), &mut |i| sent.push(i));
             (sent, input.events.len(), stop)
         }
 
@@ -340,8 +359,28 @@ mod tests {
         // Dragging goes on at the edge, and the release counts wherever it is.
         assert_eq!(d.feed(vec![Event::PointerMoved(outside)], false), (vec![Input::Move(0, 0)], 1, false));
         assert_eq!(d.feed(vec![button(outside, false)], false), (vec![Input::Button(0, false)], 0, false));
-        // Our own buttons keep working.
+        // Our own buttons keep working, also those in a menu above the picture.
         assert_eq!(d.feed(vec![Event::PointerMoved(outside), button(outside, true)], false), (vec![], 2, false));
+        d.menu = Rect::from_center_size(inside, Vec2::splat(10.0));
+        assert_eq!(d.feed(vec![Event::PointerMoved(inside), button(inside, true)], false), (vec![], 2, false));
+    }
+
+    #[test]
+    fn the_other_computer_learns_which_picture_is_meant() {
+        let mut d = Desk::new();
+        let place = |x: f32| Rect::from_min_size(pos2(x, 50.0), Vec2::new(200.0, 100.0));
+        d.grab.pictures = vec![(1, place(100.0)), (2, place(320.0))];
+        let (left, right, middle) = (pos2(200.0, 100.0), pos2(420.0, 100.0), Input::Move(32768, 32768));
+        assert_eq!(d.sent(vec![Event::PointerMoved(right)]), [Input::Picture(2), middle]);
+        assert_eq!(d.sent(vec![button(right, true)]), [middle, Input::Button(0, true)]);
+        // Dragging across the gap in between to the other one.
+        assert_eq!(d.sent(vec![Event::PointerMoved(pos2(310.0, 100.0))]), [Input::Move(0, 32768)]);
+        assert_eq!(d.sent(vec![Event::PointerMoved(left)]), [Input::Picture(1), middle]);
+        assert_eq!(d.sent(vec![button(left, false)]), [Input::Button(0, false)]);
+        // The one in use has disappeared.
+        d.grab.pictures.remove(0);
+        assert!(d.sent(vec![Event::PointerMoved(left)]).is_empty());
+        assert_eq!(d.sent(vec![Event::PointerMoved(right)]), [Input::Picture(2), middle]);
     }
 
     #[test]
