@@ -37,8 +37,8 @@ const RECENT: usize = 5;
 const HOME_SIZE: Vec2 = Vec2::new(460.0, 640.0);
 const TITLE: &str = "nativecast";
 const BAR_HEIGHT: f32 = 44.0;
-/// Below this width the numbers would cover the buttons.
-const WIDE_BAR: f32 = 860.0;
+/// What the numbers in the bar and the buttons to the right of them need together.
+const NUMBERS_WIDTH: f32 = 650.0;
 const SEVERAL_HINT: &str = "Bei vielen Desktops kannst du dort auch mehrere Bildschirme auf einmal wählen.";
 /// A request may appear right under a click that was meant for something else.
 const THINK: Duration = Duration::from_millis(700);
@@ -116,6 +116,8 @@ pub struct App {
     id: iroh::PublicKey,
     friends: Arc<Friends>,
     ask_friend: Option<AskFriend>,
+    /// The question that has been brought into view.
+    seen_question: Option<AskFriend>,
     /// Name of somebody new, and the one that is being changed.
     friend_input: String,
     friend_name: String,
@@ -257,6 +259,7 @@ impl App {
             id: secret.public(),
             friends: Friends::new(friends),
             ask_friend: None,
+            seen_question: None,
             friend_input: String::new(),
             friend_name: String::new(),
             unsent: Vec::new(),
@@ -492,6 +495,7 @@ impl App {
     fn friends_card(&mut self, ui: &mut egui::Ui) {
         let before = self.friends.list();
         let mut list = before.clone();
+        self.seen_question = self.seen_question.filter(|_| self.ask_friend.is_some());
         if list.is_empty() {
             ui.label(
                 "Leg für jeden, der bei dir zuschauen soll, einen Eintrag an. Er bekommt dann seinen eigenen Code.",
@@ -628,6 +632,15 @@ impl App {
     /// Asks before something changes that is hard to take back.
     fn friend_question(&mut self, ui: &mut egui::Ui, list: &mut Vec<Friend>) {
         let Some(ask) = self.ask_friend else { return };
+        let area = ui.scope(|ui| self.friend_question_rows(ui, list, ask)).response;
+        // It may begin right at the edge of the window.
+        if self.seen_question != Some(ask) {
+            self.seen_question = Some(ask);
+            area.scroll_to_me(None);
+        }
+    }
+
+    fn friend_question_rows(&mut self, ui: &mut egui::Ui, list: &mut Vec<Friend>, ask: AskFriend) {
         let name = |token| list.iter().find(|f| f.token == token).map(|f| shorten(&f.name, 30)).unwrap_or_default();
         let (text, button) = match ask {
             AskFriend::Rename(token) => {
@@ -904,7 +917,7 @@ impl App {
 
     /// Several of these can be ticked, viewers then see them side by side.
     fn source_menu(&mut self, ui: &mut egui::Ui) {
-        ui.weak("Hak alles an, was deine Freunde gleichzeitig sehen sollen:");
+        ui.weak("Hak alles an, was deine Freunde sehen sollen:");
         let count = self.chosen().len();
         egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
             let (monitors, windows): (Vec<_>, Vec<_>) =
@@ -1018,6 +1031,12 @@ impl App {
 
     /// All settings. They can also be changed while streaming.
     fn settings_rows(&mut self, ui: &mut egui::Ui) {
+        // Otherwise an open menu closes whenever a line above comes or goes.
+        let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("settings"));
+        ui.scope_builder(fixed, |ui| self.settings_grid(ui));
+    }
+
+    fn settings_grid(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width() - 90.0;
         egui::Grid::new("setup").num_columns(2).min_col_width(70.0).show(ui, |ui| {
             ui.label("Profil");
@@ -1409,7 +1428,7 @@ impl App {
         let s = watch.stats();
         let arrived: Vec<_> = seen.iter().filter_map(|(p, frame)| Some((p, frame.as_ref()?))).collect();
         let describe = |(p, f): &(&Arc<Picture>, &Arc<Frame>)| format!("{}×{}  {:.0} fps", f.width, f.height, p.fps());
-        if !arrived.is_empty() && bar.width() > WIDE_BAR {
+        if !arrived.is_empty() && bar_ui.available_width() > NUMBERS_WIDTH {
             let text = match &arrived[..] {
                 [only] => describe(only),
                 several => format!("{} Bilder", several.len()),
@@ -1808,7 +1827,8 @@ mod tests {
             let pos = found.unwrap_or_else(|| panic!("{text} not in {:?}", self.texts)).1;
             self.time += 1.0;
             self.click(pos);
-            self.frame(vec![]);
+            // Scrolling takes a moment.
+            (0..8).for_each(|_| self.frame(vec![]));
         }
 
         /// Appends to the focused field and confirms.
@@ -1984,9 +2004,16 @@ mod tests {
         h.click_text("Darf zuschauen");
         assert_eq!([0, 1].map(|i| saved(&h)[i].watch), [true, false]);
 
+        // Ben is at the lower edge, and the question comes below him.
+        let height = |h: &Harness| h.texts.iter().rev().find(|(t, _)| t == "Mehr").unwrap().1.y;
+        let missing = SIZE.y - 20.0 - height(&h);
+        h.app.share_error = Some("\n".repeat((missing / 15.0) as usize));
+        h.frame(vec![]);
         h.click_text("Mehr");
         h.click_text("Neuer Code…");
         assert_eq!(saved(&h)[1].token, first[1].token);
+        let button = h.texts.iter().find(|(t, _)| t == "Erneuern").expect("the question is out of sight");
+        assert!(button.1.y < SIZE.y - 10.0, "{button:?}");
         h.click_text("Erneuern");
         assert!(saved(&h)[1].token != first[1].token && saved(&h)[0] == first[0]);
         // The rest stays as it was.
@@ -2286,6 +2313,16 @@ mod tests {
         assert!(h.app.profiles[0].sources == ["old"] && h.shows("Anderes Bild wählen"));
         h.click_text("Profil speichern");
         assert!(h.app.profiles[0].sources.is_empty());
+
+        // A menu stays open when a line above it goes away.
+        let nobody = |h: &Harness| h.texts.iter().any(|(t, _)| t.starts_with("Noch darf niemand zuschauen."));
+        h.click_text("Ganzes System ohne Discord");
+        assert!(nobody(&h) && h.shows("Nur Auswahl"));
+        h.app.friends.set(vec![Friend::new("Anna".into())]);
+        (0..3).for_each(|_| h.frame(vec![]));
+        assert!(!nobody(&h) && h.shows("Nur Auswahl"));
+        h.click_text("Streamen");
+        assert!(!h.shows("Nur Auswahl"));
 
         h.click_text("Stream beenden");
         assert!(share.is_closed() && h.app.share.is_none());
