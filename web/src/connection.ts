@@ -18,17 +18,21 @@ export interface Packet {
   data: Uint8Array<ArrayBuffer>;
 }
 
-export interface MediaPacket extends Packet {
-  video: boolean;
+/** One of the pictures that are shared at the same time. */
+export interface Picture {
+  /** 0 if the host only knows one, which has no name then. */
+  number: number;
+  name: string;
 }
 
 export type Path = "direct" | "own-relay" | "relay";
 
 /**
  * Messages to the host: offer, address, use the relay (with a report for its
- * log), send a keyframe, round-trip time, new name of the viewer.
+ * log), send a keyframe, largest useful size of a picture, round-trip time, new
+ * name of the viewer.
  */
-type Kind = "O" | "C" | "R" | "K" | "T" | "M";
+type Kind = "O" | "C" | "R" | "K" | "L" | "T" | "M";
 
 export class Connection {
   path: Path | null = null;
@@ -42,29 +46,51 @@ export class Connection {
   private own: string[] = [];
   private theirs: string[] = [];
   private sending: Promise<void> = Promise.resolve();
+  private onAnswer: (kind: string, body: string) => void = () => {};
 
+  /** `onPacket` gets the number of a picture, or null for sound. */
   constructor(
     private readonly session: Session,
     private readonly ownRelay: boolean,
-    private readonly onPacket: (packet: MediaPacket) => void,
+    private readonly onPacket: (picture: number | null, packet: Packet) => void,
+    private readonly onPictures: (pictures: Picture[]) => void,
   ) {
     this.ended = new Promise((resolve) => (this.end = resolve));
     this.ended.then(() => (this.over = true));
     session.closed().then(this.end);
   }
 
-  send(kind: Kind, body = ""): void {
-    this.sending = this.sending.then(() => this.session.send(kind, body)).catch(() => {});
+  send(kind: Kind, body: string | number[] = ""): void {
+    const bytes = typeof body === "string" ? new TextEncoder().encode(body) : Uint8Array.from(body);
+    this.sending = this.sending.then(() => this.session.send(kind, bytes)).catch(() => {});
   }
 
-  /** Finds a way for the media. Returns `null` if the connection ended before that. */
+  /** The host only sends what is wanted. Older ones always send their only picture. */
+  want(picture: number, wanted: boolean): void {
+    // Width and height, either without a limit or nothing at all.
+    if (this.session.numbered) this.send("L", [picture, ...Array<number>(4).fill(wanted ? 255 : 0)]);
+  }
+
+  requestKey(picture: number): void {
+    this.send("K", this.session.numbered ? [picture] : "");
+  }
+
+  /**
+   * Finds a way for the media. Returns `null` if the connection ended before that.
+   * The host tells its pictures as soon as it uses that way.
+   */
   async open(allowDirect = true): Promise<Path | null> {
+    this.session.listen((kind: string, body: string) => {
+      if (kind === "P") this.onPictures(parsePictures(body));
+      else this.onAnswer(kind, body);
+    });
+    if (!this.session.numbered) this.onPictures([{ number: 0, name: "" }]);
     const ended = this.ended.then(() => false);
     const direct = allowDirect && (await Promise.race([this.openDirect(), ended]).catch((e) => console.warn("WebRTC:", e?.message ?? e)));
     if (this.over) return null;
     if (!direct) {
       setTimeout(() => this.pc?.close(), CLOSE_DELAY);
-      this.session.receive((video: boolean, pts: number, key: boolean, data: Uint8Array<ArrayBuffer>) => this.onPacket({ video, pts, key, data }));
+      this.session.receive((picture: number | null, pts: number, key: boolean, data: Uint8Array<ArrayBuffer>) => this.onPacket(picture, { pts, key, data }));
       this.send("R", this.report());
     }
     this.path = direct ? "direct" : this.ownRelay ? "own-relay" : "relay";
@@ -94,18 +120,29 @@ export class Connection {
           if (this.path === "direct") this.end("lost");
         }
       });
-      this.session.listen((kind: string, body: string) => {
+      this.onAnswer = (kind, body) => {
         if (kind === "A") this.theirs = body.split("\n").filter((l) => l.startsWith("a=candidate")).map(kindOf);
         if (kind === "A") pc.setRemoteDescription({ type: "answer", sdp: body }).catch(reject);
         if (kind === "N") reject(new Error("Host kann keine direkte Verbindung aufbauen"));
-      });
+      };
     });
     failed.catch(() => {});
     const opened = ["video", "audio"].map((name) => {
       const channel = pc.createDataChannel(name);
       channel.binaryType = "arraybuffer";
-      const parts = new Assembler((packet) => this.onPacket({ video: name === "video", ...packet }));
-      channel.onmessage = (e: MessageEvent<ArrayBuffer>) => parts.push(new Uint8Array(e.data));
+      // Pieces of different pictures may alternate.
+      const numbered = name === "video" && this.session.numbered;
+      const assemblers = new Map<number, Assembler>();
+      channel.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+        const message = new Uint8Array(e.data);
+        const picture = numbered ? message[1]! : 0;
+        let assembler = assemblers.get(picture);
+        if (!assembler) {
+          assembler = new Assembler((packet) => this.onPacket(name === "video" ? picture : null, packet));
+          assemblers.set(picture, assembler);
+        }
+        assembler.push(message[0] === 1, message.subarray(numbered ? 2 : 1));
+      };
       return new Promise<unknown>((resolve) => (channel.onopen = resolve));
     });
     pc.onicegatheringstatechange = () => {
@@ -152,6 +189,14 @@ export class Connection {
   }
 }
 
+/** One line for each picture, with its number and its name. */
+function parsePictures(text: string): Picture[] {
+  return text.split("\n").filter(Boolean).map((line) => {
+    const space = line.indexOf(" ");
+    return { number: Number(line.slice(0, space)), name: line.slice(space + 1) };
+  });
+}
+
 /** For example "srflx/v4" for a public address. */
 function kindOf(candidate: string): string {
   const parts = candidate.trim().split(" ");
@@ -166,9 +211,9 @@ class Assembler {
 
   constructor(private readonly emit: (packet: Packet) => void) {}
 
-  push(message: Uint8Array): void {
-    let content = message.subarray(1);
-    if (message[0] === 1) {
+  /** `starts` tells whether a new packet begins with this. */
+  push(starts: boolean, content: Uint8Array): void {
+    if (starts) {
       // An unfinished packet before this one was given up by the host.
       const head = new DataView(content.buffer, content.byteOffset, MEDIA_HEADER);
       this.packet = {
