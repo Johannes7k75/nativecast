@@ -1,0 +1,10 @@
+<!-- icon.png and icon.ico are rendered from this. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <mask id="behind">
+    <rect width="64" height="64" fill="#fff"/>
+    <rect x="5" y="19" width="44" height="34" rx="8" fill="#000"/>
+  </mask>
+  <rect width="64" height="64" rx="14"/>
+  <rect x="20" y="11" width="36" height="26" rx="5" fill="#fff" fill-opacity=".5" mask="url(#behind)"/>
+  <path fill="#fff" fill-rule="evenodd" d="M13 22h28a5 5 0 0 1 5 5v18a5 5 0 0 1-5 5H13a5 5 0 0 1-5-5V27a5 5 0 0 1 5-5zM21 27.5v17l15-8.5z"/>
+</svg>
