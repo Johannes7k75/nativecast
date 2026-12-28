@@ -1,0 +1,40 @@
+# Page and relay on a server of your own, from finished images. This file is all
+# that is needed there, see "Webseite selbst hosten" in the README:
+#   echo "SITE_ADDRESS=cast.example.com" > .env
+#   docker compose -f compose.server.yml up -d
+name: nativecast
+
+services:
+  web:
+    image: ghcr.io/gingerthighs/nativecast-web:${VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      # With a domain, Caddy gets a certificate by itself. Behind another proxy
+      # that takes care of HTTPS it is ":80".
+      SITE_ADDRESS: ${SITE_ADDRESS:?Bitte in .env eintragen, zum Beispiel cast.example.com}
+      RELAY: relay:3340
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      # The certificates. Without them, every update would ask for new ones.
+      - caddy:/data
+
+  # Carries the stream for browsers that cannot reach the streamer directly.
+  relay:
+    image: n0computer/iroh-relay:v1.7.0
+    command: --config-path /relay.toml
+    restart: unless-stopped
+    configs:
+      - source: relay
+        target: /relay.toml
+
+configs:
+  # The same as relay.toml.
+  relay:
+    content: |
+      http_bind_addr = "[::]:3340"
+      enable_metrics = false
+
+volumes:
+  caddy:

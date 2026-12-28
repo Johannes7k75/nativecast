@@ -3,3 +3,4 @@
 /client/pkg
 /client/target
 /.env
+/compose.override.yml

@@ -1,6 +1,7 @@
 # Built from the repository root, because the page shares code with the app:
 #   docker build -f web/Dockerfile -t nativecast-web .
-FROM rust:1-alpine AS build
+# The files are the same for every kind of processor, so they are built only once.
+FROM --platform=$BUILDPLATFORM rust:1-alpine AS build
 RUN apk add --no-cache bash clang musl-dev npm && rustup target add wasm32-unknown-unknown
 WORKDIR /src
 COPY web/client/Cargo.toml web/client/
