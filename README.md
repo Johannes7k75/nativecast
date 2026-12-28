@@ -96,27 +96,70 @@ Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel di
 
 Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft wenn möglich nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
 
-1. Seite und Relay starten, zusammen mit einem Tunnel über den eigenen [Pangolin](https://github.com/fosrl/pangolin)-Server. Nötig sind Docker mit buildx (unter Arch das Paket `docker-buildx`), der Quelltext von `pangolin-route` und dessen Einrichtung mit `pangolin-route setup`:
-
-   ```sh
-   make up
-   ```
-
-   Die Adresse steht danach in der Ausgabe. Sie ist ohne Anmeldung erreichbar, solange die Container laufen. Name, Port und Pfade lassen sich in `web/.env` ändern, siehe `web/.env.example`.
-
-   Ohne Tunnel startet `make up-local` beides unter `http://localhost:8080`. Davor gehört ein Reverse Proxy mit HTTPS, sonst sperren Browser die Wiedergabe. Ohne Docker baut `make web` die Dateien nach `web/dist`; nötig sind Node 20 oder neuer, clang und einmalig `make setup-web`. Jeder Webserver geht, wenn er für `/t/…` die `index.html` liefert.
-2. In der App unter **Zuschauen im Browser** die Adresse eintragen. Danach gibt es bei jedem Freund auch **Mehr → Link für den Browser kopieren**.
+1. Die Seite auf einen Server bringen, siehe [Webseite selbst hosten](#webseite-selbst-hosten).
+2. In der App unter **Zuschauen im Browser** ihre Adresse eintragen. Danach gibt es bei jedem Freund auch **Mehr → Link für den Browser kopieren**.
 
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
 - Niemand muss sich anmelden oder einen Namen eingeben. Zuschauer heißen zuerst zum Beispiel „Gast 123“ und können ihren Namen unten links ändern, auch während des Streams.
 - Der Link enthält den Code des Freundes und gilt genauso lange. Der Webserver sieht ihn beim Aufruf. Mit `/t/#nc1…` bleibt er im Browser.
 - Mehrere Bilder zeigt die Seite wie die App. Über ein öffentliches Relay und auf Geräten, die nicht alle gleichzeitig schaffen, gibt es eines auf einmal; umschalten lässt es sich unten in der Leiste.
-- Nach einem Update von nativecast auch die Seite neu bauen, zum Beispiel mit `make up`. Ältere Seiten funktionieren weiter, zeigen aber nur das erste Bild.
+- Nach einem Update von nativecast auch die Seite [aktualisieren](#webseite-selbst-hosten). Ältere Seiten funktionieren weiter, zeigen aber nur das erste Bild.
 - Zum Verbindungsaufbau nutzen beide Seiten die öffentlichen Server von [iroh](https://www.iroh.computer) sowie STUN-Server von Cloudflare und Google. Diese sehen IP-Adressen, aber keine Inhalte.
 - Gehen unterwegs Pakete verloren, etwa im WLAN, sinkt die Qualität. Im Test blieben bei 0,1 % Verlust noch etwa 5 bis 10 Mbit/s. Das gilt dann für alle, denn es gibt nur eine Bitrate für alle Zuschauer.
-- Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann läuft der Stream über das Relay neben der Webseite, weiterhin Ende zu Ende verschlüsselt. Seine Geschwindigkeit hängt vom Pangolin-Server ab. nativecast findet es über die eingetragene Adresse; am besten läuft beides auf demselben Rechner.
+- Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann läuft der Stream über das Relay neben der Webseite, weiterhin Ende zu Ende verschlüsselt. Seine Geschwindigkeit hängt vom Server ab. nativecast findet es über die eingetragene Adresse.
 - Ohne eigenes Relay bleibt nur ein öffentliches von iroh. Das reicht für etwa 0,3 Mbit/s, das Bild ist dann sehr unscharf.
 - Das Relay ist nicht auf nativecast beschränkt: Wer die Adresse kennt, könnte auch andere iroh-Verbindungen darüber leiten.
+
+### Webseite selbst hosten
+
+Zur Webseite gehört ein kleines Relay. Es hilft Browsern, die den Streamer nicht direkt erreichen, und läuft immer unter derselben Adresse wie die Seite. Beides gibt es als fertige Docker-Images für x86 und ARM.
+
+#### Auf einem Server (VPS)
+
+Nötig sind Docker mit Compose ab Version 2.23.1 und eine Domain, die auf den Server zeigt. Die TCP-Ports 80 und 443 müssen offen und frei sein.
+
+```sh
+mkdir nativecast && cd nativecast
+curl -fLO https://raw.githubusercontent.com/gingerthighs/nativecast/main/web/compose.server.yml
+echo "SITE_ADDRESS=cast.example.com" > .env
+docker compose -f compose.server.yml up -d
+```
+
+Das HTTPS-Zertifikat holt sich die Seite selbst. Beim ersten Start dauert das einen Moment, danach läuft alles auch nach einem Neustart des Servers weiter.
+
+- Aktualisieren: `docker compose -f compose.server.yml pull` und danach noch einmal `up -d` wie oben.
+- Eine bestimmte Version statt der neuesten: `VERSION=0.5.0` in der `.env`.
+- Läuft der Stream über das Relay, geht er durch den Server: bei jedem Zuschauer einmal hinein und einmal hinaus. Mit 15 Mbit/s sind das rund 13,5 GB pro Stunde.
+
+#### Hinter einem vorhandenen Reverse Proxy
+
+Laufen auf dem Server schon Caddy, nginx, Traefik oder ein Tunnel wie Pangolin, kümmern die sich um HTTPS. In die `.env` gehört dann:
+
+```sh
+SITE_ADDRESS=:80
+HTTP_PORT=127.0.0.1:8080
+HTTPS_PORT=127.0.0.1:8443
+```
+
+Der Proxy leitet die ganze Domain an `http://127.0.0.1:8080` weiter; `HTTPS_PORT` bleibt dabei ungenutzt. Er muss WebSockets durchlassen, die braucht das Relay unter `/relay`. Bei Caddy genügt das:
+
+```
+cast.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+Läuft der Proxy selbst in einem Container, erreicht er `127.0.0.1` nicht. Dann gehören beide in ein gemeinsames Docker-Netz, und das Ziel ist `http://web:80`.
+
+#### Auf dem eigenen Rechner
+
+`make up` baut Seite und Relay aus dem Quelltext und startet sie unter `http://localhost:8080`. Nötig ist Docker mit buildx (unter Arch das Paket `docker-buildx`). Der Port lässt sich in `web/.env` ändern, siehe `web/.env.example`. Für Zuschauer gehört ein Reverse Proxy oder Tunnel mit HTTPS davor, sonst sperren Browser die Wiedergabe. Eigene Dienste dafür passen in `web/compose.override.yml`; `make up` startet sie mit, Git ignoriert die Datei.
+
+Zieht die Seite später auf einen Server um, muss sie auf dem eigenen Rechner beendet werden (`make down`). nativecast nimmt sonst weiter das Relay dort, und Zuschauer finden es nicht.
+
+#### Ohne Docker
+
+`make web` baut die Dateien nach `web/dist`; nötig sind Node 20 oder neuer, clang und einmalig `make setup-web`. Jeder Webserver geht, wenn er für `/t/…` die `index.html` liefert. Für das Relay leitet er `/relay` und `/ping` an [iroh-relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay) mit `web/relay.toml` weiter, siehe `web/Caddyfile`.
 
 ### Profile
 

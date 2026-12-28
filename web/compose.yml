@@ -1,8 +1,9 @@
-# Serves the page for viewers and publishes it through your Pangolin server:
+# Builds the page for viewers and serves it at http://localhost:8080:
 #   docker compose up --build
-# Without a tunnel, at http://localhost:8080:
-#   docker compose up --build web relay
-# Settings belong into the file .env, see .env.example.
+# Browsers need HTTPS, so a reverse proxy or a tunnel belongs in front of it.
+# Settings belong into the file .env, see .env.example. Services of your own,
+# for example a tunnel, belong into compose.override.yml, which git ignores.
+# For a server there is compose.server.yml, which needs no source code.
 name: nativecast-web
 
 services:
@@ -28,25 +29,3 @@ services:
     restart: unless-stopped
     volumes:
       - ./relay.toml:/relay.toml:ro
-
-  tunnel:
-    build: ${PANGOLIN_ROUTE_SOURCE:-../../pangolin-route}
-    # Without --public, viewers would need an account on your Pangolin server.
-    command: share http://web:80 --name ${ROUTE_NAME:-cast} --public
-    restart: unless-stopped
-    depends_on:
-      web:
-        condition: service_healthy
-    # Leaves time to delete the route again.
-    stop_grace_period: 1m
-    # The file from `pangolin-route setup`. Only its owner may read it.
-    user: ${PANGOLIN_ROUTE_USER:-1000:1000}
-    environment:
-      XDG_CONFIG_HOME: /config
-    volumes:
-      - type: bind
-        source: ${PANGOLIN_ROUTE_CONFIG:-${HOME}/.config/pangolin-route/config.json}
-        target: /config/pangolin-route/config.json
-        read_only: true
-        bind:
-          create_host_path: false

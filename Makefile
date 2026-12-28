@@ -1,10 +1,11 @@
 # `make` alone lists everything there is.
 .DEFAULT_GOAL := help
-COMPOSE := docker compose -f web/compose.yml
+# Without -f, so that web/compose.override.yml counts as well.
+COMPOSE := docker compose --project-directory web
 WEB_CRATE := --manifest-path web/client/Cargo.toml --target wasm32-unknown-unknown
 export CC_wasm32_unknown_unknown := clang
 
-.PHONY: help build run web setup-web up up-local down logs check test e2e fmt
+.PHONY: help build run web setup-web up down logs check test e2e fmt
 
 help: ## Diese Übersicht
 	@awk -F ':.*## ' '/^##@/ { printf "\n%s\n", substr($$0, 5) } /^[a-z0-9-]+:.*## / { printf "  make %-10s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -17,13 +18,10 @@ run: ## App bauen und starten, z. B. make run ARGS="--help"
 	cargo run --release -- $(ARGS)
 
 ##@ Webseite zum Zuschauen
-up: ## Webseite, Relay und Tunnel bauen und starten
+up: ## Webseite und Relay bauen und starten (http://localhost:8080)
 	$(COMPOSE) up --build
 
-up-local: ## Dasselbe ohne Tunnel (http://localhost:8080)
-	$(COMPOSE) up --build web relay
-
-down: ## Webseite, Relay und Tunnel beenden
+down: ## Webseite und Relay beenden
 	$(COMPOSE) down
 
 logs: ## Ausgaben der laufenden Container
