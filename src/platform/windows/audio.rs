@@ -36,7 +36,7 @@ use windows::{
             Variant::VT_BLOB,
         },
     },
-    core::{Interface, Ref, implement},
+    core::{GUID, Interface, Ref, implement},
 };
 
 pub const RATE: u32 = 48_000;
@@ -49,6 +49,25 @@ pub const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
     nBlockAlign: 8,
     wBitsPerSample: 32,
     cbSize: 0,
+};
+
+/// Eight channels: front, centre, bass, back and side. Asked for stereo, Windows
+/// turns everything on a surround device down to 21 %, so that all channels at
+/// full scale would still fit. In this format nothing gets lost, and stereo
+/// devices only fill the first two channels.
+const SURROUND: WAVEFORMATEXTENSIBLE = WAVEFORMATEXTENSIBLE {
+    Format: WAVEFORMATEX {
+        wFormatTag: 0xfffe, // see SubFormat
+        nChannels: 8,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * 32,
+        nBlockAlign: 32,
+        wBitsPerSample: 32,
+        cbSize: (size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()) as u16,
+    },
+    Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+    dwChannelMask: 0x63f,
+    SubFormat: GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71), // IEEE float
 };
 
 fn processes() -> Processes {
@@ -193,17 +212,6 @@ impl Output {
         unsafe { self.control.GetMasterVolumeLevel() }.ok().map(|db| 10f32.powf(db / 20.0))
     }
 
-    pub fn is_surround(&self) -> bool {
-        unsafe {
-            let format = self.device.Activate::<IAudioClient>(CLSCTX_ALL, None).and_then(|c| c.GetMixFormat());
-            format.is_ok_and(|f| {
-                let channels = (*f).nChannels;
-                CoTaskMemFree(Some(f as *const _));
-                channels > 2
-            })
-        }
-    }
-
     pub fn is_muted(&self) -> bool {
         unsafe { self.control.GetMute() }.is_ok_and(|m| m.as_bool())
     }
@@ -270,6 +278,37 @@ impl Gain {
         let step = (target - start) / samples.len().max(1) as f32;
         self.out.clear();
         self.out.extend(samples.iter().enumerate().map(|(i, s)| (s * (start + step * i as f32)).clamp(-1.0, 1.0)));
+        &self.out
+    }
+}
+
+/// Turns eight channels into stereo. Only if they add up to more than full scale
+/// it gets quieter, and slowly returns to full volume afterwards.
+struct Downmix {
+    limit: f32,
+    out: Vec<f32>,
+}
+
+impl Downmix {
+    fn new() -> Self {
+        Self { limit: 1.0, out: Vec::new() }
+    }
+
+    fn stereo(&mut self, samples: &[f32]) -> &[f32] {
+        // The bass channel is left out, as usual: small speakers would only distort.
+        let mix = |front: f32, others: [f32; 3]| front + others.iter().sum::<f32>() * std::f32::consts::FRAC_1_SQRT_2;
+        let frames = samples.as_chunks::<8>().0;
+        self.out.clear();
+        self.out.extend(frames.iter().flat_map(|&[l, r, centre, _, back_l, back_r, side_l, side_r]| {
+            [mix(l, [centre, back_l, side_l]), mix(r, [centre, back_r, side_r])]
+        }));
+        let peak = self.out.iter().fold(1f32, |peak, s| peak.max(s.abs()));
+        let limit = (1.0 / peak).min(self.limit * 1.01);
+        let start = std::mem::replace(&mut self.limit, limit);
+        let step = (limit - start) / self.out.len().max(1) as f32;
+        for (i, s) in self.out.iter_mut().enumerate() {
+            *s = (*s * (start + step * i as f32)).clamp(-1.0, 1.0);
+        }
         &self.out
     }
 }
@@ -420,7 +459,7 @@ pub fn capture_with(
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 200_000,
                 0,
-                &FORMAT,
+                &SURROUND.Format,
                 None,
             )
             .context("Audioformat abgelehnt")?;
@@ -429,19 +468,19 @@ pub fn capture_with(
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let result = (|| {
-            let mut silence = Vec::new();
+            let (mut silence, mut downmix) = (Vec::new(), Downmix::new());
             let mut last_check = Instant::now();
             while !stop.load(Relaxed) {
                 WaitForSingleObject(event, 100);
                 while capture.GetNextPacketSize()? > 0 {
                     let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0u64);
                     capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                    let len = frames as usize * 2;
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                        silence.resize(len, 0.0);
+                        silence.resize(frames as usize * 2, 0.0);
                         sink(&silence, qpc / 10);
                     } else {
-                        let samples = std::slice::from_raw_parts(data as *const f32, len);
+                        let samples = std::slice::from_raw_parts(data as *const f32, frames as usize * 8);
+                        let samples = downmix.stereo(samples);
                         sink(volume.as_mut().map_or(samples, |v| v.undo(samples)), qpc / 10);
                     }
                     capture.ReleaseBuffer(frames)?;
@@ -560,8 +599,7 @@ mod tests {
             let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("{mode:?} {entries:?}: {levels:.3?}");
             for (level, expected) in levels.into_iter().zip(expected) {
-                // Surround devices record stereo louder, see `volume_probe`.
-                assert!(if expected { (0.7..2.4).contains(&level) } else { level < 0.05 });
+                assert!(if expected { (0.8..1.2).contains(&level) } else { level < 0.05 });
             }
         }
     }
@@ -590,9 +628,27 @@ mod tests {
             let levels = [1250, 1950, 2650].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("{mode:?} {entries:?} {own}: {levels:.3?}");
             for (level, expected) in levels.into_iter().zip(expected) {
-                assert!(if expected { (0.7..2.4).contains(&level) } else { level < 0.05 });
+                assert!(if expected { (0.8..1.2).contains(&level) } else { level < 0.05 });
             }
         }
+    }
+
+    #[test]
+    fn surround_becomes_stereo_without_getting_quieter() {
+        let mut downmix = Downmix::new();
+        let near = |a: &[f32], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+        assert!(near(downmix.stereo(&[0.9, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), [0.9, -0.5]));
+        assert!(near(downmix.stereo(&[0.0, 0.0, 0.5, 0.9, 0.2, 0.0, 0.0, 0.4]), [0.495, 0.636]));
+
+        // All channels at once would be three times too loud.
+        let loud: Vec<f32> = (0..480).flat_map(|i| [if i % 2 == 0 { 1.0 } else { 0.5 }; 8]).collect();
+        downmix.stereo(&loud);
+        let out = downmix.stereo(&loud);
+        assert!(out.as_chunks::<4>().0.iter().all(|f| near(&f[..2], [1.0; 2]) && near(&f[2..], [0.5; 2])));
+        let quiet = [0.1; 8 * 480].map(|s| s / 3.1213);
+        assert!(downmix.stereo(&quiet)[959] < 0.04);
+        (0..150).for_each(|_| _ = downmix.stereo(&quiet));
+        assert!(near(&downmix.stereo(&quiet)[958..], [0.1; 2]));
     }
 
     #[test]

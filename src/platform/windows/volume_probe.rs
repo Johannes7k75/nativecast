@@ -1,9 +1,8 @@
 //! Finds out whether Windows records sound before or after the master volume.
 //!
 //! That is up to the driver and not documented. A volume control in the hardware
-//! does not settle it either: devices that report one exist with both results.
-//! So a tone too high and too quiet to be heard is played and recorded, once for
-//! each output device.
+//! only allows a guess. So a tone too high and too quiet to be heard is played and
+//! recorded, once for each output device.
 
 use super::{
     audio::{Output, RATE, capture_with},
@@ -30,9 +29,6 @@ const TONE: Duration = Duration::from_millis(1500);
 /// Samples per channel that are left out at the start and then measured.
 const SKIP: usize = RATE as usize * 3 / 20;
 const PART: usize = RATE as usize / 10;
-/// Windows spreads stereo over all speakers of a surround device, which makes the
-/// recording louder by a factor that depends on their number.
-const SURROUND: f32 = 2.0;
 /// Tolerated error of the measured level, 1.5 dB.
 const TOLERANCE: f32 = 1.19;
 const RETRY: Duration = Duration::from_secs(10);
@@ -104,14 +100,13 @@ fn measure(device: &str) -> Result<Option<Recorded>> {
     ensure!(left.len() >= SKIP + 2 * PART, "zu wenig aufgenommen");
     let parts = [&left[SKIP..][..PART], &left[SKIP + PART..][..PART]].map(|p| tone_level(p) / LEVEL);
     // Somebody may have moved the volume control in the meantime.
-    Ok(volume.filter(|_| output.volume() == volume).and_then(|v| judge(parts, v, output.is_surround())))
+    Ok(volume.filter(|_| output.volume() == volume).and_then(|v| judge(parts, v)))
 }
 
 /// Compares the recorded level with the played one. Unclear if both results are
 /// possible, or if other sounds or the end of the tone got in the way.
-fn judge(parts: [f32; 2], volume: f32, surround: bool) -> Option<Recorded> {
-    let most = if surround { SURROUND } else { 1.0 };
-    let fits = |full: f32| parts.iter().all(|&p| p > full / TOLERANCE && p < full * most * TOLERANCE);
+fn judge(parts: [f32; 2], volume: f32) -> Option<Recorded> {
+    let fits = |full: f32| parts.iter().all(|&p| p > full / TOLERANCE && p < full * TOLERANCE);
     let steady = parts[0] < parts[1] * TOLERANCE && parts[1] < parts[0] * TOLERANCE;
     match (fits(1.0), fits(volume)) {
         (true, false) if steady => Some(Recorded::BeforeVolume),
@@ -180,7 +175,7 @@ mod tests {
         let level = |played: f32| tone_level(&tone(played * LEVEL)) / LEVEL;
         assert!((level(1.0) - 1.0).abs() < 0.01 && (level(0.115) - 0.115).abs() < 0.001);
 
-        let judge = |a, b, volume| judge([level(a), level(b)], volume, false);
+        let judge = |a, b, volume| judge([level(a), level(b)], volume);
         assert_eq!(judge(1.0, 1.0, 0.115), Some(BeforeVolume));
         assert_eq!(judge(0.115, 0.115, 0.115), Some(AfterVolume));
         // Turned down by half, which is close to the limit.
@@ -192,14 +187,14 @@ mod tests {
         assert_eq!(judge(0.4, 0.4, 0.115), None);
     }
 
+    /// Only the volume of the default device is read, never changed.
     #[test]
-    fn surround_devices_record_stereo_louder() {
-        use Recorded::*;
-        let judge = |level, volume| judge([level; 2], volume, true);
-        // Measured with a headset of eight channels.
-        assert_eq!(judge(0.212, 0.115), Some(AfterVolume));
-        assert_eq!(judge(1.84, 0.115), Some(BeforeVolume));
-        // Could be either.
-        assert_eq!(judge(0.92, 0.5), None);
+    #[ignore = "needs a sound device"]
+    fn the_default_device_can_be_measured() {
+        init_thread().unwrap();
+        let output = Output::current().unwrap();
+        let (volume, result) = (output.volume().unwrap(), measure(&output.id).unwrap());
+        println!("{volume:.3}: {result:?}");
+        assert_eq!(result.is_some(), MEASURABLE.contains(&volume) && !output.is_muted());
     }
 }
