@@ -1363,6 +1363,7 @@ dependencies = [
  "raw-window-handle",
  "smithay-clipboard",
  "web-time",
+ "webbrowser",
  "windows-sys 0.61.2",
  "winit",
 ]
@@ -3336,7 +3337,9 @@ dependencies = [
  "opus",
  "pipewire",
  "raw-window-handle",
+ "reqwest",
  "rustix 1.1.7",
+ "sha2",
  "str0m",
  "tokio",
  "wayland-client",
@@ -3345,6 +3348,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "windows 0.101.0",
  "windows-core 0.101.0",
+ "windows-registry",
  "winresource",
  "xkbcommon-dl",
 ]
@@ -6347,6 +6351,22 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webbrowser"
+version = "1.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c39686b80869b46f4aae7bbd53eaf12c035e30dbc4b4f0840eb94241655f26e"
+dependencies = [
+ "jni 0.22.5",
+ "log",
+ "ndk-context",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "url",
+ "web-sys",
 ]
 
 [[package]]

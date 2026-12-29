@@ -142,6 +142,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes dist/nativecast-windows/nativecast.exe dist/nativecast-linux/nativecast dist/licenses/THIRD-PARTY-LICENSES.txt
+      # The program reads this list to find updates, see src/update.rs.
+      - run: |
+          {
+            echo "version ${GITHUB_REF_NAME#v}"
+            (cd dist/nativecast-windows && sha256sum nativecast.exe)
+            (cd dist/nativecast-linux && sha256sum nativecast)
+          } | tee dist/latest.txt
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes dist/nativecast-windows/nativecast.exe dist/nativecast-linux/nativecast dist/licenses/THIRD-PARTY-LICENSES.txt dist/latest.txt
         env:
           GH_TOKEN: ${{ github.token }}

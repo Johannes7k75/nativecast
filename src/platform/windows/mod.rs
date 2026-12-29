@@ -5,6 +5,7 @@ mod capture;
 mod control;
 mod decode;
 mod encode;
+mod install;
 mod instance;
 mod volume_probe;
 
@@ -12,6 +13,7 @@ pub use audio::{list_audio_sources, run_audio};
 pub use capture::{Capture, list_sources, open_source, run_video};
 pub use control::{Target, open_clipboard, open_device};
 pub use decode::Decoder;
+pub use install::{Installed, install, installed, renew_registration, uninstall};
 pub use instance::{Listener, connect, listen, window_raiser};
 
 use anyhow::{Context, Result};

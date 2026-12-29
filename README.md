@@ -188,7 +188,9 @@ Fertige Programme gibt es unter [Releases](https://github.com/gingerthighs/nativ
 
 ### Windows 10 (2004) oder neuer
 
-`nativecast.exe` starten, mehr ist nicht nötig. Das Programm ist nicht signiert, deshalb kann Windows beim ersten Start warnen.
+`nativecast.exe` herunterladen und starten. Das Programm ist nicht signiert, deshalb kann Windows beim ersten Start warnen.
+
+Oben im Fenster bietet es an, sich zu **installieren**. Danach findest du es im Startmenü, über die Windows-Suche und in den Einstellungen unter „Installierte Apps“, wo es sich auch wieder entfernen lässt. Administratorrechte sind nicht nötig, das Programm liegt dann in `%LOCALAPPDATA%\Programs\nativecast`. Die heruntergeladene Datei kannst du löschen. Wer nichts installieren möchte, startet weiter einfach die Datei.
 
 ### Arch Linux und CachyOS
 
@@ -199,6 +201,14 @@ chmod +x nativecast
 ```
 
 Dazu gehört das Portal des Desktops, unter KDE zum Beispiel `xdg-desktop-portal-kde`. Andere Distributionen brauchen PipeWire und GStreamer 1.20 oder neuer; dort am besten selbst bauen.
+
+### Aktualisieren
+
+Oben im Fenster steht die Version. Gibt es eine neuere, erscheint daneben **Auf … aktualisieren**: Ein Klick lädt sie von GitHub, ersetzt das Programm und startet es neu. Freunde, Codes und Einstellungen bleiben. Läuft gerade ein Stream, fragt nativecast vorher.
+
+- Die neue Datei wird erst verwendet, wenn ihre Prüfsumme stimmt und sie auf deinem System läuft. Sonst bleibt alles beim Alten.
+- Unter Linux ersetzt das Update die Datei, die du gestartet hast. Darfst du sie nicht ändern, zum Beispiel in `/usr/bin`, sagt die App das. Selbst gebaute Programme aktualisierst du am besten selbst.
+- Bis Version 0.4.1 gibt es den Knopf noch nicht. Einmal musst du also noch selbst herunterladen.
 
 ### Getestet
 
@@ -215,6 +225,7 @@ Findet die App keinen Encoder auf der Grafikkarte, rechnet der Prozessor. Das ko
 - Die Verbindung läuft über [iroh](https://iroh.computer) (QUIC). Klappt der direkte Weg nicht, geht der Stream über öffentliche Relays des iroh-Projekts. Die App zeigt dann „über Relay“ an.
 - Relays können nicht mitlesen. Sie sind aber gedrosselt und werden mit vielen anderen geteilt, der Stream kann dort also langsamer sein.
 - Wie bei jeder direkten Verbindung sehen Host und Zuschauer gegenseitig ihre IP-Adresse.
+- Beim Start und alle 12 Stunden fragt die App bei GitHub nach, ob es eine neue Version gibt. GitHub sieht dabei deine IP-Adresse. Unter **Programm** lässt sich das ausschalten.
 - **Ein Code ist der Schlüssel zu deinem Stream.** Wer ihn hat, darf alles, was du diesem Freund erlaubt hast. Ist er in falsche Hände geraten, gib dem Freund einen neuen. Mit dem alten lässt sich dann höchstens noch feststellen, ob nativecast bei dir läuft und welche IP-Adresse du hast.
 - Freunde, Codes, Einstellungen und „Zuletzt“ stehen in dieser Datei. Löschst du sie, während nativecast geschlossen ist, fängst du ganz von vorne an:
   - Windows: `%APPDATA%\nativecast\config`
@@ -250,9 +261,10 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | `src/profile.rs`, `src/config.rs` | Profile und Einstellungen |
 | `src/sync.rs` | Wiedergabeuhr, hält Bild und Ton zusammen |
 | `src/instance.rs` | Findet ein schon offenes Fenster |
+| `src/update.rs` | Sucht nach neuen Versionen und tauscht das Programm aus |
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
 | `src/web.rs`, `web/` | Zuschauer im Browser: WebRTC im Host, Webseite aus TypeScript, WebAssembly und WebCodecs |
-| `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI, SendInput |
+| `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI, SendInput, Installation |
 | `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire, virtuelle Eingabegeräte |
 | `src/ui.rs`, `src/render.rs` | Fenster (egui) und Videoausgabe (OpenGL) |
 

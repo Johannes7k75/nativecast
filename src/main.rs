@@ -18,6 +18,7 @@ mod render;
 mod share;
 mod sync;
 mod ui;
+mod update;
 mod watch;
 mod web;
 
@@ -51,6 +52,10 @@ nativecast – Desktop-Streaming in nativer Auflösung
       --max-height N  höchste Auflösung, die gebraucht wird, z. B. 1080
   Beide:
       --seconds N   nach N Sekunden beenden
+
+Nur unter Windows:
+  nativecast install               in Startmenü und Liste der installierten Apps aufnehmen
+  nativecast uninstall [--quiet]   wieder entfernen, Einstellungen bleiben erhalten
 ";
 
 pub fn runtime() -> tokio::runtime::Runtime {
@@ -145,6 +150,18 @@ fn run() -> Result<()> {
         }
         "share" => cli_share(args),
         "watch" => cli_watch(args),
+        #[cfg(windows)]
+        "install" => {
+            args.finish()?;
+            println!("Installiert: {}", platform::install()?.display());
+            Ok(())
+        }
+        #[cfg(windows)]
+        "uninstall" => {
+            let quiet = args.flag("--quiet");
+            args.finish()?;
+            platform::uninstall(quiet)
+        }
         "--version" => {
             println!("nativecast {}", env!("CARGO_PKG_VERSION"));
             Ok(())

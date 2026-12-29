@@ -14,6 +14,7 @@ use crate::{
     remote::{Phase, Policy},
     render::VideoRenderer,
     share::{FPS, HEIGHTS, MAX_PICTURES, MBIT, Settings, Share, ShareConfig, check_height},
+    update::{self, State, Updater, Version},
     watch::{Picture, Watch, WatchStatus},
     web,
 };
@@ -25,6 +26,7 @@ use eframe::{
     egui_glow, glow,
 };
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -171,7 +173,19 @@ pub struct App {
     awake: bool,
     position: Option<egui::Pos2>,
     requests: Arc<Mutex<Requests>>,
+    update: Updater,
+    /// Asks before an update ends the streams.
+    ask_update: bool,
+    next: Next,
+    #[cfg(windows)]
+    installed: platform::Installed,
+    /// What came out of installing.
+    #[cfg(windows)]
+    install_result: Option<Result<(), String>>,
 }
+
+/// The program that takes over once this window is closed.
+type Next = Arc<Mutex<Option<PathBuf>>>;
 
 /// What this and later starts of the program have asked for.
 struct Requests {
@@ -187,6 +201,7 @@ struct Start {
     secret: iroh::SecretKey,
     listener: Option<platform::Listener>,
     code: Option<ShareCode>,
+    next: Next,
 }
 
 pub fn run(code: Option<ShareCode>) -> eframe::Result {
@@ -213,9 +228,17 @@ pub fn run(code: Option<ShareCode>) -> eframe::Result {
     if let Some(pos) = cfg.get("pos").and_then(parse_pos).filter(|p| platform::is_on_screen(p.x as i32, p.y as i32)) {
         viewport = viewport.with_position(pos);
     }
-    let start = Start { rt, cfg, secret, listener, code };
+    let next = Next::default();
+    let start = Start { rt, cfg, secret, listener, code, next: next.clone() };
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("nativecast", options, Box::new(|cc| Ok(Box::new(App::new(cc, start)))))
+    let result = eframe::run_native("nativecast", options, Box::new(|cc| Ok(Box::new(App::new(cc, start)))));
+    // Not before, since only one window can be open.
+    if let Some(program) = next.lock().unwrap().take()
+        && let Err(e) = update::start(&program)
+    {
+        eprintln!("{}: {e}", program.display());
+    }
+    result
 }
 
 fn icon() -> egui::IconData {
@@ -236,6 +259,15 @@ impl App {
             s.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
         });
         let mut app = Self::offline(start.rt, start.cfg, start.code);
+        app.next = start.next;
+        update::clean_up();
+        #[cfg(windows)]
+        {
+            platform::renew_registration();
+            app.installed = platform::installed();
+        }
+        let ctx = cc.egui_ctx.clone();
+        app.update.watch(app.rt.handle(), move || ctx.request_repaint());
         if let Some(listener) = start.listener {
             let take = app.later_starts(cc.egui_ctx.clone(), platform::window_raiser(cc));
             app.rt.spawn(instance::serve(listener, take));
@@ -288,6 +320,13 @@ impl App {
             height: check_height(cfg.get_num("height").unwrap_or(0)),
             watch_height: cfg.get_num("watch_height").map(check_height),
             screen: Limit::NONE,
+            update: Updater::new(cfg.get("update_check") != Some("false")),
+            ask_update: false,
+            next: Next::default(),
+            #[cfg(windows)]
+            installed: platform::Installed::This,
+            #[cfg(windows)]
+            install_result: None,
             cfg,
             share: None,
             share_error: None,
@@ -453,6 +492,11 @@ impl App {
     fn home(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
+            self.version_rows(ui);
+            #[cfg(windows)]
+            if self.cfg.get("install") != Some("no") && self.can_install().is_some() {
+                card(ui, "Als App installieren", |ui| self.install_rows(ui));
+            }
             match self.node.lock().unwrap().as_ref() {
                 None => {
                     ui.horizontal(|ui| {
@@ -493,7 +537,148 @@ impl App {
                     }
                 }
             });
+            card(ui, "Programm", |ui| {
+                let mut auto = self.update.is_auto();
+                let checkbox = ui.checkbox(&mut auto, "Automatisch nach Updates suchen");
+                if checkbox.on_hover_text("Fragt beim Start und alle 12 Stunden bei GitHub nach").changed() {
+                    self.update.set_auto(auto);
+                    self.cfg.set("update_check", auto);
+                }
+                #[cfg(windows)]
+                self.program_rows(ui);
+            });
         });
+    }
+
+    /// Whether a restart would end a stream.
+    fn is_busy(&self) -> bool {
+        self.share.is_some() || !self.tiles.is_empty()
+    }
+
+    fn version_rows(&mut self, ui: &mut egui::Ui) {
+        let state = self.update.state();
+        let (mut check, mut install) = (false, false);
+        ui.horizontal(|ui| {
+            let current = if state == State::Current { ", aktuell" } else { "" };
+            ui.weak(format!("Version {}{current}", Version::current()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &state {
+                State::Unknown | State::Current | State::Failed(_) => {
+                    check = ui.small_button("Nach Updates suchen").clicked();
+                }
+                State::Checking => {
+                    ui.weak("Suche nach Updates…");
+                    ui.spinner();
+                }
+                State::Available(new) => {
+                    let text = RichText::new(format!("Auf {} aktualisieren", new.version)).color(Color32::WHITE);
+                    install = ui.add(egui::Button::new(text).fill(ACCENT)).clicked();
+                    ui.hyperlink_to("Was ist neu?", new.page());
+                }
+                State::Loading(new, part) => {
+                    ui.weak(format!("Version {} wird geladen, {:.0} %", new.version, part * 100.0));
+                    ui.spinner();
+                }
+                State::Ready(_) => {
+                    ui.weak("Startet neu…");
+                }
+            });
+        });
+        if let State::Failed(e) = &state {
+            ui.colored_label(BAD, e);
+            ui.hyperlink_to("Von Hand herunterladen", update::PAGE);
+        }
+        if self.ask_update && matches!(state, State::Available(_)) {
+            ui.label(
+                "Dein Stream und alles, was du gerade anschaust, endet dabei. Danach öffnet sich nativecast wieder.",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Trotzdem aktualisieren").clicked() {
+                    self.ask_update = false;
+                    self.start_update(ui.ctx());
+                }
+                if ui.button("Später").clicked() {
+                    self.ask_update = false;
+                }
+            });
+        }
+        if check {
+            let ctx = ui.ctx().clone();
+            self.update.check(self.rt.handle(), move || ctx.request_repaint());
+        }
+        if install && self.is_busy() {
+            self.ask_update = true;
+        } else if install {
+            self.start_update(ui.ctx());
+        }
+    }
+
+    fn start_update(&self, ctx: &egui::Context) {
+        let repaint = ctx.clone();
+        self.update.install(self.rt.handle(), move || repaint.request_repaint());
+    }
+
+    /// Closes this window and opens the one of another copy.
+    fn hand_over(&self, ctx: &egui::Context, program: PathBuf) {
+        *self.next.lock().unwrap() = Some(program);
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Why it makes sense to install this copy, if it does.
+    #[cfg(windows)]
+    fn can_install(&self) -> Option<String> {
+        match self.installed {
+            platform::Installed::No => Some(
+                "Dann findest du nativecast im Startmenü und über die Windows-Suche. Administratorrechte sind nicht nötig."
+                    .into(),
+            ),
+            platform::Installed::Other(version) if version < Version::current() => {
+                Some(format!("Installiert ist noch Version {version}. Diese hier ist neuer."))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn install_rows(&mut self, ui: &mut egui::Ui) {
+        let Some(reason) = self.can_install() else { return };
+        ui.label(reason);
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(RichText::new("Installieren").color(Color32::WHITE)).fill(ACCENT);
+            if ui.add(button).clicked() {
+                self.install(ui.ctx());
+            }
+            if self.cfg.get("install") != Some("no") && ui.button("Nein danke").clicked() {
+                self.cfg.set("install", "no");
+            }
+        });
+        if let Some(Err(e)) = &self.install_result {
+            ui.colored_label(BAD, e);
+        }
+    }
+
+    #[cfg(windows)]
+    fn install(&mut self, ctx: &egui::Context) {
+        match platform::install() {
+            Ok(program) => {
+                self.installed = platform::installed();
+                self.install_result = Some(Ok(()));
+                if !self.is_busy() {
+                    self.hand_over(ctx, program);
+                }
+            }
+            Err(e) => self.install_result = Some(Err(format!("Installieren: {e:#}"))),
+        }
+    }
+
+    #[cfg(windows)]
+    fn program_rows(&mut self, ui: &mut egui::Ui) {
+        if self.install_result == Some(Ok(())) {
+            ui.colored_label(GOOD, "Installiert. Ab dem nächsten Mal startest du nativecast über das Startmenü.");
+        } else if matches!(self.installed, platform::Installed::This) {
+            ui.weak("Entfernen lässt sich nativecast in den Windows-Einstellungen unter „Installierte Apps“.");
+        } else if self.cfg.get("install") == Some("no") {
+            self.install_rows(ui);
+        }
     }
 
     /// Everybody who has a code, and what they may do with it.
@@ -1594,6 +1779,9 @@ impl eframe::App for App {
             let codes = std::mem::take(&mut self.requests.lock().unwrap().codes);
             codes.into_iter().for_each(|code| self.start_watch(&ctx, code));
         }
+        if let State::Ready(program) = self.update.state() {
+            self.hand_over(&ctx, program);
+        }
         let mut remember = Vec::new();
         for t in &mut self.tiles {
             if !t.remembered && t.watch.status() == WatchStatus::Playing {
@@ -1612,7 +1800,7 @@ impl eframe::App for App {
         self.screen = screen_size(&ctx).unwrap_or(self.screen);
         let limit = self.watch_limit();
         self.tiles.iter().for_each(|t| t.watch.set_limit(limit));
-        let busy = !self.tiles.is_empty() || self.share.is_some();
+        let busy = self.is_busy();
         if busy != self.awake {
             self.awake = busy;
             platform::keep_awake(self.rt.handle(), busy);
@@ -1850,6 +2038,16 @@ mod tests {
             self.frame(vec![]);
         }
 
+        /// To the end of the start page.
+        fn scroll_down(&mut self) {
+            let (unit, delta) = (egui::MouseWheelUnit::Point, Vec2::new(0.0, -5000.0));
+            let (phase, source, modifiers) =
+                (egui::TouchPhase::Move, egui::MouseWheelSource::Wheel, Default::default());
+            self.frame(vec![Event::PointerMoved(pos2(200.0, 300.0))]);
+            self.frame(vec![Event::MouseWheel { unit, delta, phase, source, modifiers }]);
+            (0..40).for_each(|_| self.frame(vec![]));
+        }
+
         fn click(&mut self, pos: Pos2) {
             self.frame(vec![Event::PointerMoved(pos)]);
             for pressed in [true, false] {
@@ -1858,6 +2056,71 @@ mod tests {
             }
             self.frame(vec![]);
         }
+    }
+
+    #[test]
+    fn an_update_is_offered_and_asks_before_it_ends_a_stream() {
+        let mut h = Harness::new(0);
+        assert!(h.shows(&format!("Version {}", Version::current())) && h.shows("Nach Updates suchen"));
+        h.app.update.pretend(State::Current);
+        h.frame(vec![]);
+        assert!(h.shows(&format!("Version {}, aktuell", Version::current())));
+        h.app.update.pretend(State::Failed("kein Netz".into()));
+        h.frame(vec![]);
+        assert!(h.shows("kein Netz") && h.shows("Von Hand herunterladen") && h.shows("Nach Updates suchen"));
+
+        let mut h = Harness::new(1);
+        h.app.menu = true;
+        let new = State::Available(update::Release::example("99.0.0"));
+        h.app.update.pretend(new.clone());
+        h.frame(vec![]);
+        assert!(h.shows("Was ist neu?") && !h.shows("Trotzdem aktualisieren"));
+        h.click_text("Auf 99.0.0 aktualisieren");
+        assert!(h.shows("Trotzdem aktualisieren") && h.app.update.state() == new);
+        h.click_text("Später");
+        assert!(!h.shows("Trotzdem aktualisieren") && h.app.update.state() == new);
+
+        // The new program starts once this window is closed.
+        assert!(h.app.next.lock().unwrap().is_none());
+        h.app.update.pretend(State::Ready("new".into()));
+        h.frame(vec![]);
+        assert_eq!(*h.app.next.lock().unwrap(), Some("new".into()));
+    }
+
+    #[test]
+    fn looking_for_updates_can_be_turned_off() {
+        let mut h = Harness::new(0);
+        assert!(h.app.update.is_auto());
+        h.scroll_down();
+        h.click_text("Automatisch nach Updates suchen");
+        assert!(!h.app.update.is_auto());
+        assert_eq!(h.app.cfg.get("update_check"), Some("false"));
+        let mut cfg = Config::in_memory();
+        cfg.set("update_check", false);
+        assert!(!Harness::with(cfg, 0).app.update.is_auto());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installing_is_offered_until_the_user_declines() {
+        let mut h = Harness::new(0);
+        assert!(!h.shows("Nein danke"));
+        for (installed, offered) in [
+            (platform::Installed::No, true),
+            (platform::Installed::Other("0.0.1".parse().unwrap()), true),
+            (platform::Installed::Other("99.0.0".parse().unwrap()), false),
+        ] {
+            h.app.installed = installed;
+            h.frame(vec![]);
+            assert_eq!(h.shows("Nein danke"), offered);
+        }
+        h.app.installed = platform::Installed::No;
+        h.frame(vec![]);
+        h.click_text("Nein danke");
+        assert!(!h.shows("Installieren"));
+        // It is still possible further down.
+        h.scroll_down();
+        assert!(h.shows("Installieren") && !h.shows("Nein danke"));
     }
 
     #[test]
