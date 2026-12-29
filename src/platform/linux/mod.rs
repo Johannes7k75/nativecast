@@ -5,6 +5,7 @@ mod capture;
 mod clipboard;
 mod control;
 mod decode;
+mod desktop_entry;
 mod instance;
 
 pub use audio::{list_audio_sources, run_audio};
@@ -12,6 +13,7 @@ pub use capture::{Capture, list_sources, open_source, run_video};
 pub use clipboard::open_clipboard;
 pub use control::{Target, open_device};
 pub use decode::Decoder;
+pub use desktop_entry::{install_desktop_entry, uninstall_desktop_entry};
 pub use instance::{Listener, connect, listen, window_raiser};
 
 use ashpd::{

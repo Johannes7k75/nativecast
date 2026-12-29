@@ -200,6 +200,18 @@ chmod +x nativecast
 
 Dazu gehört das Portal des Desktops, unter KDE zum Beispiel `xdg-desktop-portal-kde`. Andere Distributionen brauchen PipeWire und GStreamer 1.20 oder neuer; dort am besten selbst bauen.
 
+### Startmenü und Icon unter Linux
+
+```sh
+./nativecast install-desktop-entry
+```
+
+Das legt für dich einen Eintrag im Startmenü an, ohne Root-Rechte. Unter Wayland bekommt auch das Fenster erst damit sein Icon. Der Befehl ist freiwillig und klappt genauso nach `cargo install`; von selbst legt nativecast nichts an.
+
+- Der Eintrag startet das Programm dort, wo es gerade liegt. Nach dem Verschieben den Befehl noch einmal ausführen.
+- `nativecast uninstall-desktop-entry` entfernt beides wieder.
+- Einen selbst angelegten Eintrag `nativecast.desktop` lassen beide Befehle unverändert.
+
 ### Getestet
 
 | System | Grafik | Stand |
@@ -253,7 +265,7 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | `src/net.rs`, `src/proto.rs` | Verbindung, Code, Paketformat |
 | `src/web.rs`, `web/` | Zuschauer im Browser: WebRTC im Host, Webseite aus TypeScript, WebAssembly und WebCodecs |
 | `src/platform/windows` | Windows.Graphics.Capture, Media Foundation, WASAPI, SendInput |
-| `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire, virtuelle Eingabegeräte |
+| `src/platform/linux` | Desktop-Portal, GStreamer, PipeWire, virtuelle Eingabegeräte, Eintrag im Startmenü |
 | `src/ui.rs`, `src/render.rs` | Fenster (egui) und Videoausgabe (OpenGL) |
 
 Encoder unter Linux, in dieser Reihenfolge: VA-API (AMD, Intel), NVENC (NVIDIA), x264 und OpenH264 (Prozessor).
