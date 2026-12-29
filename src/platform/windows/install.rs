@@ -244,10 +244,12 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    /// Whether the entry in the start menu starts this program.
+    /// Whether the entry in the start menu starts this program. Leaves out the
+    /// folder for temporary files, which may have a short name like `RUNNER~1`.
+    /// The entry always has the long one.
     fn leads_to(menu: &Path, program: &Path) -> bool {
-        let (link, path) = (fs::read(menu).unwrap(), program.to_str().unwrap().as_bytes());
-        link.windows(path.len()).any(|part| part.eq_ignore_ascii_case(path))
+        let path = program.strip_prefix(std::env::temp_dir()).unwrap().to_str().unwrap().as_bytes();
+        fs::read(menu).unwrap().windows(path.len()).any(|part| part.eq_ignore_ascii_case(path))
     }
 
     #[test]
