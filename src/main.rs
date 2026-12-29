@@ -56,6 +56,10 @@ nativecast – Desktop-Streaming in nativer Auflösung
 Nur unter Windows:
   nativecast install               in Startmenü und Liste der installierten Apps aufnehmen
   nativecast uninstall [--quiet]   wieder entfernen, Einstellungen bleiben erhalten
+
+Nur unter Linux:
+  nativecast install-desktop-entry    Eintrag im Startmenü und Icon für dich anlegen
+  nativecast uninstall-desktop-entry  beides wieder entfernen
 ";
 
 pub fn runtime() -> tokio::runtime::Runtime {
@@ -147,6 +151,16 @@ fn run() -> Result<()> {
                 println!("{} ({watch}, Steuerung {}): {code}", f.name, f.control.label());
             }
             Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        "install-desktop-entry" => {
+            args.finish()?;
+            platform::install_desktop_entry()
+        }
+        #[cfg(target_os = "linux")]
+        "uninstall-desktop-entry" => {
+            args.finish()?;
+            platform::uninstall_desktop_entry()
         }
         "share" => cli_share(args),
         "watch" => cli_watch(args),
