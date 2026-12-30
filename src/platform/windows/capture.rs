@@ -3,6 +3,7 @@
 
 use super::{create_device, encode::Encoder, init_thread};
 use crate::{
+    audio_select::{PictureSound, Program},
     clock::now_us,
     platform::{Limit, Source, SourceId, VideoConfig, VideoCtl, VideoSink},
 };
@@ -55,6 +56,14 @@ impl Capture {
 
     pub fn target(&self) -> super::Target {
         self.0
+    }
+
+    pub fn sound(&self) -> PictureSound {
+        let SourceId::Window(h) = self.0 else { return PictureSound::System };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(HWND(h as _), Some(&mut pid)) };
+        let program = |name| Program { names: vec![name], processes: vec![pid], others: Vec::new() };
+        PictureSound::Program(super::audio::process_name(pid).map(program))
     }
 
     /// What viewers read.

@@ -46,10 +46,11 @@ pub fn tree_root(map: &Processes, mut pid: u32) -> u32 {
 /// the processes that own an audio session. `playing` tells whether our own process
 /// `own` can be heard.
 pub fn plan(selection: &AudioSelection, map: &Processes, sessions: &[u32], own: u32, playing: bool) -> Vec<Part> {
-    let is_excluded =
-        |p: &Process| selection.mode == Mode::System && covers(&selection.exclude, &[&p.name], is_chat(&p.name));
+    let is_excluded = |p: &Process| {
+        matches!(selection.mode, Mode::System | Mode::Auto) && covers(&selection.exclude, &[&p.name], is_chat(&p.name))
+    };
 
-    if selection.mode == Mode::System {
+    if matches!(selection.mode, Mode::System | Mode::Auto) {
         let mut roots: Vec<_> =
             map.iter().filter(|(_, p)| is_excluded(p)).map(|(&pid, _)| tree_root(map, pid)).collect();
         roots.sort_unstable();
@@ -180,7 +181,7 @@ mod tests {
 
     fn check_own(playing: bool, own: bool, mode: Mode, entries: &[&str]) -> Vec<Part> {
         let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
-        let s = AudioSelection { mode, include: list.clone(), exclude: list, own };
+        let s = AudioSelection { mode, include: list.clone(), exclude: list, own, ..Default::default() };
         plan(&s, &processes(), &[1, 11, 21, 30, 40, 41, OWN], OWN, playing)
     }
 
@@ -231,7 +232,7 @@ mod tests {
     fn circular_parents_do_not_hang() {
         let map: Processes =
             [(1, 2), (2, 1)].into_iter().map(|(pid, parent)| (pid, Process { parent, name: "a".into() })).collect();
-        let s = AudioSelection { mode: Mode::Only, include: vec!["a".into()], exclude: vec![], own: false };
+        let s = AudioSelection { mode: Mode::Only, include: vec!["a".into()], exclude: vec![], ..Default::default() };
         plan(&s, &map, &[1, 2], OWN, false);
         tree_root(&map, 1);
     }

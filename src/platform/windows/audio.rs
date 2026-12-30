@@ -594,7 +594,7 @@ mod tests {
         ];
         for (mode, entries, expected) in cases {
             let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
-            let selection = AudioSelection { mode, include: list.clone(), exclude: list, own: false };
+            let selection = AudioSelection { mode, include: list.clone(), exclude: list, ..Default::default() };
             let sound = record(|stop, sink| run_audio(&selection, stop, sink));
             let levels = [1000, 1700, 2300].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("{mode:?} {entries:?}: {levels:.3?}");
@@ -623,7 +623,7 @@ mod tests {
         ];
         for (mode, entries, own, expected) in cases {
             let list: Vec<_> = entries.iter().map(|s| s.to_string()).collect();
-            let selection = AudioSelection { mode, include: list.clone(), exclude: list, own };
+            let selection = AudioSelection { mode, include: list.clone(), exclude: list, own, ..Default::default() };
             let sound = record(|stop, sink| run_audio(&selection, stop, sink));
             let levels = [1250, 1950, 2650].map(|hz| tone_level(hz, &sound) / LEVEL);
             println!("{mode:?} {entries:?} {own}: {levels:.3?}");
