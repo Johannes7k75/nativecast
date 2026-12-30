@@ -7,6 +7,7 @@ mod control;
 mod decode;
 mod desktop_entry;
 mod instance;
+mod names;
 
 pub use audio::{list_audio_sources, run_audio};
 pub use capture::{Capture, list_sources, open_source, run_video};

@@ -4,8 +4,9 @@ use crate::{
     audio_select::{AudioSelection, Mode},
     clock::now_us,
     friends::Guest,
-    media::{AudioPacket, NAL_SPS, VideoPacket, annexb_has_nal},
+    media::{AudioPacket, Frame, NAL_SPS, VideoPacket, annexb_has_nal},
     platform::{self, Capture, Limit, SourceId, VideoConfig, VideoCtl, VideoSink},
+    preview::{self, Preview},
     proto::{self, Wish},
     remote::{self, Asker},
 };
@@ -88,8 +89,12 @@ pub struct ShareStatus {
 
 #[derive(Clone, Default, Debug)]
 pub struct PictureStatus {
+    /// For [`Share::preview`].
+    pub number: u8,
     /// What viewers read.
     pub name: String,
+    /// Whether a viewer sees it at the moment.
+    pub watched: bool,
     /// Resolution and encoder name while encoding.
     pub format: Option<(u32, u32, String)>,
     pub error: Option<String>,
@@ -111,6 +116,7 @@ struct Picture {
     source: SourceId,
     capture: Capture,
     ctl: VideoCtl,
+    preview: Preview,
     status: Mutex<PictureStatus>,
     frames: AtomicU32,
     bytes: AtomicU64,
@@ -123,7 +129,8 @@ impl Picture {
             source,
             capture,
             ctl: Default::default(),
-            status: Mutex::new(PictureStatus { name, ..Default::default() }),
+            preview: Default::default(),
+            status: Mutex::new(PictureStatus { number, name, ..Default::default() }),
             frames: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
         }
@@ -442,8 +449,22 @@ impl Share {
     }
 
     pub fn status(&self) -> ShareStatus {
-        let pictures = self.pictures.lock().unwrap().iter().map(|p| p.status.lock().unwrap().clone()).collect();
+        let status = |p: &Arc<Picture>| {
+            let watched = self.demand(p.number).is_some();
+            PictureStatus { watched, ..p.status.lock().unwrap().clone() }
+        };
+        let pictures = self.pictures.lock().unwrap().iter().map(status).collect();
         ShareStatus { pictures, ..self.status.lock().unwrap().clone() }
+    }
+
+    /// What viewers get to see of a picture. It is encoded for that even if there
+    /// are none, but only as long as this is called again and again.
+    pub fn preview(&self, picture: u8) -> Option<Arc<Frame>> {
+        self.pictures.lock().unwrap().iter().find(|p| p.number == picture)?.preview.look()
+    }
+
+    pub fn close_previews(&self) {
+        self.pictures.lock().unwrap().iter().for_each(|p| p.preview.close());
     }
 
     pub fn viewers(&self) -> Vec<ViewerInfo> {
@@ -571,15 +592,21 @@ impl Share {
         self.pictures.lock().unwrap().iter().find(|p| p.number == lane.picture).cloned()
     }
 
-    /// There is one encoder for everybody, so the most demanding viewer decides,
-    /// up to what the host allows. The others scale the picture down themselves.
-    /// Nothing if nobody needs the picture.
-    fn limit(&self, picture: u8) -> Option<Limit> {
-        let host = self.settings.lock().unwrap().limit;
+    /// The size that viewers need, or nothing if none of them sees the picture.
+    fn demand(&self, picture: u8) -> Option<Limit> {
         let viewers = self.viewers.lock().unwrap();
         let sees = |v: &&Arc<Viewer>| v.lane(picture).is_some();
-        let wanted = viewers.iter().filter(sees).filter_map(|v| v.size(picture)).reduce(Limit::or);
-        Some(host.and(wanted?))
+        viewers.iter().filter(sees).filter_map(|v| v.size(picture)).reduce(Limit::or)
+    }
+
+    /// There is one encoder for everybody, so the most demanding viewer decides,
+    /// up to what the host allows. The others scale the picture down themselves.
+    /// Nothing if nobody needs the picture, not even the host.
+    fn limit(&self, picture: &Picture) -> Option<Limit> {
+        let host = self.settings.lock().unwrap().limit;
+        let preview = picture.preview.is_open().then_some(preview::SIZE);
+        // The host makes do with what viewers get.
+        Some(host.and(self.demand(picture.number).or(preview)?))
     }
 
     /// Viewers in the browser may change their name at any time.
@@ -666,7 +693,13 @@ impl VideoSink for Sink {
         picture.bytes.fetch_add(packet.data.len() as u64, Relaxed);
         // Decoders can only join at keyframes that carry their parameter sets.
         let joinable = packet.key && annexb_has_nal(&packet.data[..packet.data.len().min(256)], NAL_SPS);
-        let mut need_key = false;
+        let host = Arc::downgrade(share);
+        let repaint = move || {
+            if let Some(share) = host.upgrade() {
+                (share.repaint)();
+            }
+        };
+        let mut need_key = picture.preview.push(&packet, joinable, repaint);
         let limit = queue_limit(share.settings.lock().unwrap().fps);
         for v in share.viewers.lock().unwrap().iter() {
             let Some(lane) = v.lane(picture.number) else { continue };
@@ -833,7 +866,7 @@ impl Encoder {
         picture.ctl.stop.store(false, Relaxed);
         picture.ctl.want_key.store(true, Relaxed);
         picture.ctl.bitrate.store(share.bitrate(), Relaxed);
-        *picture.ctl.limit.lock().unwrap() = share.limit(picture.number).unwrap_or(share.settings().limit);
+        *picture.ctl.limit.lock().unwrap() = share.limit(&picture).unwrap_or(share.settings().limit);
         let sink = Arc::new(Sink { share: share.clone(), picture: picture.clone() });
         let run = move || platform::run_video(&picture.capture, &VideoConfig { fps }, &picture.ctl, sink);
         self.thread = Some(std::thread::Builder::new().name("encode".into()).spawn(run).expect("spawn encoder thread"));
@@ -853,7 +886,8 @@ impl Encoder {
     /// Has to be called often. With `restart` viewers stay connected and go on
     /// with the first picture of a new encoder.
     async fn update(&mut self, share: &Arc<Share>, fps: u32, restart: bool) {
-        let limit = share.limit(self.picture.number);
+        self.picture.preview.tidy();
+        let limit = share.limit(&self.picture);
         if limit.is_some() {
             self.needed = Instant::now();
         }
@@ -977,6 +1011,8 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
     let mut encoders: Vec<Encoder> = Vec::new();
     let mut audio: Option<AudioTask> = None;
     let mut last_viewer = Instant::now();
+    // Whether there are viewers, or were a moment ago.
+    let mut serving = false;
     let mut last_rate = Instant::now();
     let mut opening: Option<Opening> = None;
     let mut active = share.settings();
@@ -990,6 +1026,8 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
         if watched {
             last_viewer = Instant::now();
         }
+        let first = watched && !serving;
+        serving = watched || (serving && last_viewer.elapsed() <= LINGER);
 
         let request = share.request.lock().unwrap().take();
         match request {
@@ -1047,7 +1085,8 @@ async fn supervise(share: Arc<Share>, remember: Option<String>) {
             }
         }
 
-        if !encoders.iter().any(Encoder::is_running) {
+        // Encoders may already run for a preview.
+        if first || !serving || !encoders.iter().any(Encoder::is_running) {
             if share.only(Path::OwnRelay) {
                 rate.current = rate.current.min(OWN_RELAY_START / encoders.len().max(1) as u32);
             } else if !watched {
@@ -1376,6 +1415,55 @@ mod tests {
         let widths: Vec<_> = sizes.lock().unwrap().iter().map(|s| s.unwrap().0).collect();
         assert_eq!(widths, [1920, 2560, 1280, 2560, 1920, 1080]);
         a.stop();
+        host.set_share(None);
+        share.wait_for_end();
+    }
+
+    /// Run by ci/e2e-linux.sh.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs an encoder"]
+    fn the_host_sees_a_preview_without_viewers() {
+        use crate::{net::Node, watch::*};
+        let rt = crate::runtime();
+        let audio = AudioSelection { mode: Mode::System, ..Default::default() };
+        let settings = Settings { fps: 10, bitrate: 3_000_000, limit: Limit::NONE, audio };
+        let sources = vec![SourceId::TestPattern(720)];
+        let share = Share::start(rt.handle(), ShareConfig { sources, settings, remember: None }, || {});
+        let host = Node::for_test(&rt, "host");
+        host.set_share(Some(share.clone()));
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(15), "{what}: {:?}", share.status());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!("{what}: {} ms", start.elapsed().as_millis());
+        };
+        let picture = || share.status().pictures[0].clone();
+        let encoded = || picture().format.map(|(w, h, _)| (w, h));
+        let seen = || share.preview(1).map(|f| (f.width, f.height));
+        wait("ready", &|| share.status().ready);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(encoded(), None, "nobody needs it");
+
+        wait("preview", &|| seen() == Some((640, 360)));
+        assert!(encoded() == Some((640, 360)) && !picture().watched);
+        let first = share.preview(1).unwrap();
+        wait("it moves on", &|| !Arc::ptr_eq(&first, &share.preview(1).unwrap()));
+
+        // The preview follows what viewers get, and does not end with them.
+        let watch = Watch::start(rt.handle(), Node::for_test(&rt, "viewer"), host.first_code(), || {});
+        watch.set_volume(0.0);
+        wait("with a viewer", &|| size(&watch, 0) == (1280, 720) && seen() == Some((1280, 720)));
+        assert!(picture().watched);
+        watch.stop();
+        wait("alone again", &|| seen() == Some((640, 360)) && !picture().watched);
+
+        // It ends by itself when nobody looks at it any more.
+        wait("end", &|| encoded().is_none());
+        assert!(!share.pictures.lock().unwrap()[0].preview.is_open());
+        assert!(share.preview(1).is_none(), "an old picture is still there");
         host.set_share(None);
         share.wait_for_end();
     }
