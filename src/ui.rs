@@ -798,7 +798,7 @@ impl App {
                 }
             }
             if self.ask_friend != Some(AskFriend::RenewAll)
-                && before.iter().filter(|f| f.name != friends::SHARED).count() > 1
+                && before.len() > 1
                 && ui.button("Alle Codes erneuern…").clicked()
             {
                 self.ask_friend = Some(AskFriend::RenewAll);
@@ -822,7 +822,6 @@ impl App {
 
     fn friend_rows(&mut self, ui: &mut egui::Ui, f: &mut Friend, watching: bool, pictures: &[String]) {
         let code = ShareCode { id: self.id, token: f.token };
-        let shared = f.name == friends::SHARED;
         let unsent = self.unsent.contains(&f.token);
         let mut copy = None;
         ui.horizontal(|ui| {
@@ -843,13 +842,12 @@ impl App {
                     if button.on_hover_text("Öffnet nativecast, wenn es installiert ist").clicked() {
                         copy = Some(web::app_link(&code));
                     }
-                    // Nobody could tell whose code the new one is.
-                    if !shared && ui.button("Neuer Code…").clicked() {
+                    if ui.button("Neuer Code…").clicked() {
                         self.ask_friend = Some(AskFriend::Renew(f.token));
                     }
                     if ui.button("Umbenennen…").clicked() {
                         self.ask_friend = Some(AskFriend::Rename(f.token));
-                        self.friend_name = if shared { String::new() } else { f.name.clone() };
+                        self.friend_name = f.name.clone();
                     }
                     if ui.button("Entfernen…").clicked() {
                         self.ask_friend = Some(AskFriend::Remove(f.token));
@@ -920,9 +918,6 @@ impl App {
         if f.temporary {
             ui.weak("Für alle, denen du ihn schickst. Er gilt, bis du nativecast beendest.");
         }
-        if shared {
-            ui.weak("Diesen Code hatten bisher alle. Leg für jeden einen eigenen an und entferne ihn dann.");
-        }
     }
 
     /// Asks before something changes that is hard to take back.
@@ -975,11 +970,8 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button(button).clicked() {
                 self.ask_friend = None;
-                match ask {
-                    AskFriend::Remove(token) => list.retain(|f| f.token != token),
-                    // Nobody needs the common one any more once everybody gets a new one.
-                    AskFriend::RenewAll => list.retain(|f| f.name != friends::SHARED),
-                    _ => {}
+                if let AskFriend::Remove(token) = ask {
+                    list.retain(|f| f.token != token);
                 }
                 for f in list.iter_mut().filter(|f| [AskFriend::RenewAll, AskFriend::Renew(f.token)].contains(&ask)) {
                     f.renew();
@@ -2498,7 +2490,7 @@ mod tests {
         h.app.friends.set(vec![Friend::new("Anna".into())]);
         h.frame(vec![]);
         h.click_text("Bei neuen Geräten fragen");
-        let friend = friends::load(&h.app.cfg).unwrap().remove(0);
+        let friend = friends::load(&h.app.cfg).remove(0);
         assert!(friend.ask);
         h.app.share = Some(share.clone());
 
@@ -2519,13 +2511,13 @@ mod tests {
         h.frame(vec![]);
         h.click_text("Immer");
         assert_eq!(answer.try_recv(), Ok(true));
-        assert_eq!(friends::load(&h.app.cfg).unwrap()[0].devices, [known.id]);
+        assert_eq!(friends::load(&h.app.cfg)[0].devices, [known.id]);
         h.frame(vec![]);
         assert!(!h.shows("Anna möchte zuschauen"));
         h.app.share = None;
         h.frame(vec![]);
         h.click_text("1 Gerät vergessen");
-        assert!(friends::load(&h.app.cfg).unwrap()[0].devices.is_empty());
+        assert!(friends::load(&h.app.cfg)[0].devices.is_empty());
 
         h.app.share = Some(share.clone());
         // The key of a browser is gone after the visit.
@@ -2551,9 +2543,9 @@ mod tests {
         assert!(h.app.copied.is_some_and(|(token, _)| token == list[1].token));
         // Only one, and it can be taken back like any other.
         assert!(h.shows("Gäste") && !h.shows("Code bis zum Neustart kopieren"));
-        assert_eq!(friends::load(&h.app.cfg).unwrap(), list[..1]);
+        assert_eq!(friends::load(&h.app.cfg), list[..1]);
         h.click_text("Bei neuen Geräten fragen");
-        assert!(h.app.friends.list()[1].ask && friends::load(&h.app.cfg).unwrap() == list[..1]);
+        assert!(h.app.friends.list()[1].ask && friends::load(&h.app.cfg) == list[..1]);
     }
 
     #[test]
@@ -2565,7 +2557,7 @@ mod tests {
             h.click_text("Name des Freundes");
             h.enter(name);
         }
-        let saved = |h: &Harness| friends::load(&h.app.cfg).unwrap();
+        let saved = |h: &Harness| friends::load(&h.app.cfg);
         let first = saved(&h);
         assert_eq!(first.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Anna", "Ben"]);
         assert_eq!(h.app.friends.list(), first);
@@ -2614,22 +2606,6 @@ mod tests {
         h.click_text("Entfernen");
         assert_eq!(h.app.friends.list().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Anna"]);
         assert_eq!(saved(&h), h.app.friends.list());
-    }
-
-    #[test]
-    fn the_old_common_code_can_be_given_to_somebody_or_removed() {
-        let mut cfg = Config::in_memory();
-        cfg.set("identity", crate::config::to_hex(&[7; 48]));
-        let mut h = Harness::with(cfg, 0);
-        h.frame(vec![]);
-        assert!(h.shows(friends::SHARED));
-        h.click_text("Mehr");
-        assert!(!h.shows("Neuer Code…"));
-        h.click_text("Umbenennen…");
-        h.click_text("Neuer Name");
-        h.enter("Anna");
-        let list = h.app.friends.list();
-        assert_eq!((list.len(), list[0].name.as_str(), list[0].token), (1, "Anna", [7; 16]));
     }
 
     #[test]
@@ -2770,7 +2746,7 @@ mod tests {
         h.frame(vec![]);
         h.click_text("alle Bilder");
         h.click_text("nur Monitor 1");
-        assert!(h.app.friends.list()[0].first_only && friends::load(&h.app.cfg).unwrap()[0].first_only);
+        assert!(h.app.friends.list()[0].first_only && friends::load(&h.app.cfg)[0].first_only);
         // Stays visible, so that it can be taken back.
         h.app.selected = ids[..1].to_vec();
         h.frame(vec![]);

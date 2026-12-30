@@ -11,8 +11,9 @@ use crate::{
 use iroh::{EndpointId, SecretKey, endpoint::VarInt};
 use std::sync::{Arc, Mutex};
 
-/// The code that everybody had in common up to version 0.3.
-pub const SHARED: &str = "Alter gemeinsamer Code";
+/// How versions 0.4 and 0.5 listed the code that everybody had in common before.
+/// It is not valid any more.
+const SHARED: &str = "Alter gemeinsamer Code";
 const GUESTS: &str = "Gäste";
 
 #[derive(Clone, PartialEq, Debug)]
@@ -69,8 +70,7 @@ const PREFIX: &str = "friend";
 /// Shares the prefix, so that both are always replaced together.
 const COUNT: &str = "friends";
 
-/// Returns nothing if there has never been a list.
-pub fn load(cfg: &Config) -> Option<Vec<Friend>> {
+pub fn load(cfg: &Config) -> Vec<Friend> {
     let read = |i: u32| {
         let get = |field: &str| cfg.get(&format!("{PREFIX}{i}.{field}"));
         Some(Friend {
@@ -88,7 +88,8 @@ pub fn load(cfg: &Config) -> Option<Vec<Friend>> {
             temporary: false,
         })
     };
-    Some((0..cfg.get_num(COUNT)?.min(1000)).filter_map(read).collect())
+    let count = cfg.get_num(COUNT).unwrap_or(0).min(1000);
+    (0..count).filter_map(read).filter(|f| f.name != SHARED).collect()
 }
 
 pub fn save(cfg: &mut Config, friends: &[Friend]) {
@@ -192,8 +193,6 @@ impl Asker for Guest {
     fn name(&self) -> String {
         let own = self.name.lock().unwrap().trim().to_owned();
         match self.friends.find(&self.token) {
-            Some(f) if f.name == SHARED && own.is_empty() => "Gast (alter Code)".into(),
-            Some(f) if f.name == SHARED => format!("{own} (alter Code)"),
             Some(f) if f.temporary && own.is_empty() => "Gast".into(),
             Some(f) if f.temporary => format!("{own} (Gast)"),
             Some(f) if own.is_empty() || own.to_lowercase() == f.name.to_lowercase() => f.name,
@@ -214,26 +213,26 @@ mod tests {
     #[test]
     fn the_list_survives_saving() {
         let mut cfg = Config::in_memory();
-        assert_eq!(load(&cfg), None);
+        assert_eq!(load(&cfg), []);
         save(&mut cfg, &[]);
-        assert_eq!(load(&cfg), Some(vec![]));
+        assert_eq!(load(&cfg), []);
 
         let mut all = vec![Friend::new("Anna".into()), Friend::new("Ben = 2".into())];
         (all[1].watch, all[1].control) = (false, Policy::Accept);
         (all[1].ask, all[1].devices) = (true, vec![SecretKey::generate().public(), SecretKey::generate().public()]);
         save(&mut cfg, &all);
-        assert_eq!(load(&cfg).unwrap(), all);
+        assert_eq!(load(&cfg), all);
         assert_ne!(all[0].token, all[1].token);
         let removed = all.remove(0);
         all[0].control = Policy::Refuse;
         save(&mut cfg, &all);
-        assert_eq!(load(&cfg).unwrap(), all);
+        assert_eq!(load(&cfg), all);
         assert!(!cfg.get("friend0.token").unwrap().contains(&to_hex(&removed.token)));
         assert_eq!(cfg.get("friend1.name"), None);
 
         // Somebody has edited the file.
         cfg.set("friend0.token", "abc");
-        assert_eq!(load(&cfg), Some(vec![]));
+        assert_eq!(load(&cfg), []);
     }
 
     #[test]
@@ -256,11 +255,6 @@ mod tests {
         };
         change(&|f| (f.watch, f.control) = (false, Policy::Accept));
         assert_eq!((guest.policy(), guest.refusal()), (Policy::Accept, Some(CLOSE_PAUSED)));
-        change(&|f| (f.name, f.watch) = (SHARED.into(), true));
-        guest.rename("Kim".into());
-        assert_eq!((guest.name().as_str(), guest.refusal()), ("Kim (alter Code)", None));
-        guest.rename(String::new());
-        assert_eq!(guest.name(), "Gast (alter Code)");
         change(&Friend::renew);
         assert_eq!((guest.policy(), guest.refusal()), (Policy::Refuse, Some(CLOSE_DENIED)));
         assert!(friends.guest(token, String::new()).is_none());
@@ -274,7 +268,7 @@ mod tests {
         assert_eq!(all[0].name, "Gäste 2");
         let mut cfg = Config::in_memory();
         save(&mut cfg, &all);
-        assert_eq!(load(&cfg).unwrap(), all[1..]);
+        assert_eq!(load(&cfg), all[1..]);
         let friends = Friends::new(all.clone());
         // Several people have it, so everyone goes by their own name.
         let guest = friends.guest(all[0].token, "Kim".into()).unwrap();
