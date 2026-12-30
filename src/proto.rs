@@ -32,7 +32,7 @@ pub const PICTURES: u8 = b'P';
 pub const OWN_RELAY: u8 = b'Y';
 /// The host's sounds if there is more than one, see [`sounds_text`]. Viewers
 /// answer with the numbers of those they want to hear. Whoever never does that,
-/// like older ones, gets a single sound with the number 0. Up to version 0.6 the
+/// like older ones, gets a single sound with the number 0. Up to version 0.6.0 the
 /// host's only sound has the number 1.
 pub const SOUNDS: u8 = b'S';
 /// Contains the number of the picture.
