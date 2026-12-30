@@ -189,10 +189,8 @@ pub struct App {
     /// Asks before an update ends the streams.
     ask_update: bool,
     next: Next,
-    #[cfg(windows)]
     installed: platform::Installed,
     /// What came out of installing.
-    #[cfg(windows)]
     install_result: Option<Result<(), String>>,
 }
 
@@ -276,11 +274,8 @@ impl App {
         app.next = start.next;
         app.code_error = start.broken_link.then(|| "Der Link ist unvollständig".into());
         update::clean_up();
-        #[cfg(windows)]
-        {
-            platform::renew_registration();
-            app.installed = platform::installed();
-        }
+        platform::renew_registration();
+        app.installed = platform::installed();
         let ctx = cc.egui_ctx.clone();
         app.update.watch(app.rt.handle(), move || ctx.request_repaint());
         if let Some(listener) = start.listener {
@@ -338,9 +333,7 @@ impl App {
             update: Updater::new(cfg.get("update_check") != Some("false")),
             ask_update: false,
             next: Next::default(),
-            #[cfg(windows)]
             installed: platform::Installed::This,
-            #[cfg(windows)]
             install_result: None,
             preview: cfg.get_num("preview") == Some(1),
             previewed: Vec::new(),
@@ -512,7 +505,6 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
             self.version_rows(ui);
-            #[cfg(windows)]
             if self.cfg.get("install") != Some("no") && self.can_install().is_some() {
                 card(ui, "Als App installieren", |ui| self.install_rows(ui));
             }
@@ -574,7 +566,6 @@ impl App {
                     self.update.set_auto(auto);
                     self.cfg.set("update_check", auto);
                 }
-                #[cfg(windows)]
                 self.program_rows(ui);
             });
         });
@@ -654,13 +645,19 @@ impl App {
     }
 
     /// Why it makes sense to install this copy, if it does.
-    #[cfg(windows)]
     fn can_install(&self) -> Option<String> {
         match self.installed {
+            #[cfg(windows)]
             platform::Installed::No => Some(
                 "Dann findest du nativecast im Startmenü und über die Windows-Suche. Administratorrechte sind nicht nötig."
                     .into(),
             ),
+            #[cfg(target_os = "linux")]
+            platform::Installed::No => Some(
+                "Dann findest du nativecast im Startmenü, und Links zu Streams öffnen sich hier. Das Programm bleibt, wo es liegt."
+                    .into(),
+            ),
+            #[cfg(windows)]
             platform::Installed::Other(version) if version < Version::current() => {
                 Some(format!("Installiert ist noch Version {version}. Diese hier ist neuer."))
             }
@@ -668,7 +665,6 @@ impl App {
         }
     }
 
-    #[cfg(windows)]
     fn install_rows(&mut self, ui: &mut egui::Ui) {
         let Some(reason) = self.can_install() else { return };
         ui.label(reason);
@@ -681,17 +677,23 @@ impl App {
                 self.cfg.set("install", "no");
             }
         });
+        self.install_error(ui);
+    }
+
+    fn install_error(&self, ui: &mut egui::Ui) {
         if let Some(Err(e)) = &self.install_result {
             ui.colored_label(BAD, e);
         }
     }
 
-    #[cfg(windows)]
+    #[cfg_attr(not(windows), allow(unused_variables))]
     fn install(&mut self, ctx: &egui::Context) {
         match platform::install() {
             Ok(program) => {
                 self.installed = platform::installed();
                 self.install_result = Some(Ok(()));
+                // On Linux it has not moved.
+                #[cfg(windows)]
                 if !self.is_busy() {
                     self.hand_over(ctx, program);
                 }
@@ -708,6 +710,34 @@ impl App {
             ui.weak("Entfernen lässt sich nativecast in den Windows-Einstellungen unter „Installierte Apps“.");
         } else if self.cfg.get("install") == Some("no") {
             self.install_rows(ui);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn program_rows(&mut self, ui: &mut egui::Ui) {
+        use platform::Installed;
+        match self.installed {
+            Installed::This => {
+                if self.install_result == Some(Ok(())) {
+                    ui.colored_label(GOOD, "Installiert. Du findest nativecast jetzt im Startmenü.");
+                }
+                if ui.button("Aus dem Startmenü entfernen").clicked() {
+                    self.install_result = platform::uninstall(true).err().map(|e| Err(format!("Entfernen: {e:#}")));
+                    self.installed = platform::installed();
+                    // Whoever removes it does not want to be asked again.
+                    self.cfg.set("install", "no");
+                }
+                self.install_error(ui);
+            }
+            Installed::Other => {
+                ui.weak("Das Startmenü startet ein nativecast an einem anderen Ort.");
+                if ui.button("Stattdessen dieses starten").clicked() {
+                    self.install(ui.ctx());
+                }
+                self.install_error(ui);
+            }
+            Installed::No if self.cfg.get("install") == Some("no") => self.install_rows(ui),
+            Installed::No | Installed::Foreign => {}
         }
     }
 
@@ -2194,14 +2224,19 @@ mod tests {
         assert!(!Harness::with(cfg, 0).app.update.is_auto());
     }
 
-    #[cfg(windows)]
     #[test]
     fn installing_is_offered_until_the_user_declines() {
         let mut h = Harness::new(0);
         assert!(!h.shows("Nein danke"));
         for (installed, offered) in [
             (platform::Installed::No, true),
+            #[cfg(target_os = "linux")]
+            (platform::Installed::Other, false),
+            #[cfg(target_os = "linux")]
+            (platform::Installed::Foreign, false),
+            #[cfg(windows)]
             (platform::Installed::Other("0.0.1".parse().unwrap()), true),
+            #[cfg(windows)]
             (platform::Installed::Other("99.0.0".parse().unwrap()), false),
         ] {
             h.app.installed = installed;

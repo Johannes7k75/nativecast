@@ -14,25 +14,90 @@ const ICON: &str = include_str!("../../../assets/icon.svg");
 /// Tells our file from one that somebody wrote.
 const MARK: &str = "X-Nativecast-Generated=true";
 
-pub fn install_desktop_entry() -> Result<()> {
-    let program = std::env::current_exe().context("Eigener Pfad unbekannt")?;
-    let data = data_dir()?;
-    let [entry, icon] = install(&data, &program)?;
-    refresh(&data);
-    println!("Angelegt:\n  {}\n  {}", entry.display(), icon.display());
-    println!(
-        "Gestartet wird {}. Liegt das Programm später woanders, den Befehl dort noch einmal ausführen.",
-        program.display()
-    );
-    println!("Ein offenes Fenster zeigt das Icon erst nach einem Neustart von nativecast.");
-    Ok(())
+/// What the application menu starts.
+#[derive(Debug, PartialEq)]
+pub enum Installed {
+    /// This copy.
+    This,
+    /// Another copy, which may be gone.
+    Other,
+    /// Something that is not from us, for example a package.
+    Foreign,
+    No,
 }
 
-pub fn uninstall_desktop_entry() -> Result<()> {
+pub fn installed() -> Installed {
+    let (Ok(data), Ok(program)) = (data_dir(), std::env::current_exe()) else { return Installed::Foreign };
+    match state(&data, &program) {
+        Installed::No if in_system_menu() => Installed::Foreign,
+        state => state,
+    }
+}
+
+fn in_system_menu() -> bool {
+    let dirs = std::env::var_os("XDG_DATA_DIRS").filter(|d| !d.is_empty());
+    let dirs = dirs.unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::env::split_paths(&dirs).any(|d| paths(&d)[0].exists())
+}
+
+fn state(data: &Path, program: &Path) -> Installed {
+    let [entry, icon] = paths(data);
+    let same = || Some(exec(&fs::read_to_string(&entry).ok()?)? == exec(&entry_text(program, &icon).ok()?)?);
+    match is_ours(&entry) {
+        Ok(true) if same() == Some(true) => Installed::This,
+        Ok(true) => Installed::Other,
+        Ok(false) => Installed::No,
+        Err(_) => Installed::Foreign,
+    }
+}
+
+/// What an entry starts. Version 0.5.0 did not hand over links yet.
+fn exec(text: &str) -> Option<&str> {
+    let line = text.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    Some(line.strip_suffix(" %u").unwrap_or(line))
+}
+
+/// Brings the entry for this copy up to date, for example after an update. Never
+/// adds one.
+pub fn renew_registration() {
+    let (Ok(data), Ok(program)) = (data_dir(), std::env::current_exe()) else { return };
+    match renew(&data, &program) {
+        Ok(true) => refresh(&data),
+        Ok(false) => {}
+        Err(e) => eprintln!("Eintrag im Startmenü: {e:#}"),
+    }
+}
+
+fn renew(data: &Path, program: &Path) -> Result<bool> {
+    let [entry, icon] = paths(data);
+    if state(data, program) != Installed::This {
+        return Ok(false);
+    }
+    let current = |path: &Path, content: &str| fs::read_to_string(path).is_ok_and(|text| text == content);
+    if current(&entry, &entry_text(program, &icon)?) && current(&icon, ICON) {
+        return Ok(false);
+    }
+    add(data, program)?;
+    Ok(true)
+}
+
+/// Adds this copy to the application menu and returns where it is. Unlike on
+/// Windows it stays there, because packages and updates expect it in its place.
+pub fn install() -> Result<PathBuf> {
+    let program = std::env::current_exe().context("Eigener Pfad unbekannt")?;
     let data = data_dir()?;
-    let removed = uninstall(&data)?;
+    add(&data, &program)?;
     refresh(&data);
-    println!("{}", if removed { "Eintrag und Icon entfernt" } else { "Es gibt keinen Eintrag" });
+    Ok(program)
+}
+
+pub fn uninstall(quiet: bool) -> Result<()> {
+    let data = data_dir()?;
+    let removed = remove(&data)?;
+    refresh(&data);
+    if !quiet {
+        println!("{}", if removed { "Eintrag und Icon entfernt" } else { "Es gibt keinen Eintrag" });
+    }
     Ok(())
 }
 
@@ -52,7 +117,7 @@ fn paths(data: &Path) -> [PathBuf; 2] {
     [data.join("applications/nativecast.desktop"), data.join("icons/hicolor/scalable/apps/nativecast.svg")]
 }
 
-fn install(data: &Path, program: &Path) -> Result<[PathBuf; 2]> {
+fn add(data: &Path, program: &Path) -> Result<[PathBuf; 2]> {
     let [entry, icon] = paths(data);
     // Before writing anything.
     is_ours(&entry)?;
@@ -68,7 +133,7 @@ fn install(data: &Path, program: &Path) -> Result<[PathBuf; 2]> {
 }
 
 /// Returns whether there was something to remove.
-fn uninstall(data: &Path) -> Result<bool> {
+fn remove(data: &Path) -> Result<bool> {
     let [entry, icon] = paths(data);
     if !is_ours(&entry)? {
         return Ok(false);
@@ -160,15 +225,34 @@ mod tests {
     #[test]
     fn the_entry_can_be_renewed_and_removed() {
         let dir = Dir::new("entry");
-        assert!(!uninstall(&dir.0).unwrap());
-        install(&dir.0, Path::new("/old/nativecast")).unwrap();
-        let [entry, icon] = install(&dir.0, Path::new("/new/nativecast")).unwrap();
+        assert!(!remove(&dir.0).unwrap());
+        add(&dir.0, Path::new("/old/nativecast")).unwrap();
+        let [entry, icon] = add(&dir.0, Path::new("/new/nativecast")).unwrap();
         let text = fs::read_to_string(&entry).unwrap();
         assert!(text.contains("\nExec=\"/new/nativecast\" %u\n") && !text.contains("/old/"));
         assert!(text.contains(&format!("\nIcon={}\n", icon.display())));
         assert_eq!(fs::read_to_string(&icon).unwrap(), ICON);
-        assert!(uninstall(&dir.0).unwrap());
+        assert!(remove(&dir.0).unwrap());
         assert!(!entry.exists() && !icon.exists());
+    }
+
+    #[test]
+    fn an_old_entry_for_this_program_is_renewed() {
+        let dir = Dir::new("old-entry");
+        let [here, there] = ["/here/nativecast", "/there/nativecast"].map(Path::new);
+        assert!(state(&dir.0, here) == Installed::No && !renew(&dir.0, here).unwrap());
+        let [entry, _] = add(&dir.0, here).unwrap();
+        assert!(state(&dir.0, here) == Installed::This && !renew(&dir.0, here).unwrap());
+        assert!(state(&dir.0, there) == Installed::Other && !renew(&dir.0, there).unwrap());
+        // Like version 0.5.0 wrote it.
+        let new = fs::read_to_string(&entry).unwrap();
+        let old = new.replace(" %u", "").replace("MimeType=x-scheme-handler/nativecast;\n", "");
+        assert_ne!(old, new);
+        fs::write(&entry, old).unwrap();
+        assert!(!renew(&dir.0, there).unwrap() && renew(&dir.0, here).unwrap());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), new);
+        fs::write(&entry, "mine").unwrap();
+        assert!(state(&dir.0, here) == Installed::Foreign && !renew(&dir.0, here).unwrap());
     }
 
     #[test]
@@ -179,8 +263,8 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "mine").unwrap();
         }
-        assert!(install(&dir.0, Path::new("/bin/nativecast")).is_err());
-        assert!(uninstall(&dir.0).is_err());
+        assert!(add(&dir.0, Path::new("/bin/nativecast")).is_err());
+        assert!(remove(&dir.0).is_err());
         assert!([entry, icon].iter().all(|p| fs::read_to_string(p).unwrap() == "mine"));
     }
 

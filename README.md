@@ -64,7 +64,7 @@ Statt den Code einzufügen, reicht auch ein Klick auf einen Link. nativecast öf
 - **Für Discord und andere Chats**: **Mehr → Link für den Browser kopieren**, nötig ist eine [eigene Webseite](#zuschauen-im-browser). Dort führt **In der App öffnen** zu nativecast. Mit dem Haken bei **Links immer in der App öffnen** geschieht das beim nächsten Mal von selbst.
 - **Direkt**: **Mehr → Link für die App kopieren** ergibt `nativecast://watch/nc1…`. Discord macht solche Links nicht anklickbar, die Adresszeile des Browsers und manche anderen Programme schon.
 
-nativecast muss dafür installiert sein: unter Windows [als App](#windows-10-2004-oder-neuer), unter Linux mit [`nativecast install-desktop-entry`](#startmenü-und-icon-unter-linux). Wer den Eintrag unter Linux schon hat, führt den Befehl nach dem Update noch einmal aus.
+nativecast muss dafür installiert sein: unter Windows [als App](#windows-10-2004-oder-neuer), unter Linux mit [`nativecast install`](#startmenü-und-icon-unter-linux).
 
 ### Mehrere Bilder
 
@@ -236,7 +236,7 @@ Fertige Programme gibt es unter [Releases](https://github.com/gingerthighs/nativ
 
 `nativecast.exe` herunterladen und starten. Das Programm ist nicht signiert, deshalb kann Windows beim ersten Start warnen.
 
-Oben im Fenster bietet es an, sich zu **installieren**. Danach findest du es im Startmenü, über die Windows-Suche und in den Einstellungen unter „Installierte Apps“, wo es sich auch wieder entfernen lässt. Administratorrechte sind nicht nötig, das Programm liegt dann in `%LOCALAPPDATA%\Programs\nativecast`. Die heruntergeladene Datei kannst du löschen. Wer nichts installieren möchte, startet weiter einfach die Datei.
+Oben im Fenster bietet es an, sich zu **installieren**. Danach findest du es im Startmenü, über die Windows-Suche und in den Einstellungen unter „Installierte Apps“, wo es sich auch wieder entfernen lässt. Administratorrechte sind nicht nötig, das Programm liegt dann in `%LOCALAPPDATA%\Programs\nativecast`. Die heruntergeladene Datei kannst du löschen. Wer nichts installieren möchte, startet weiter einfach die Datei. In der Eingabeaufforderung geht beides mit `nativecast.exe install` und `nativecast.exe uninstall`.
 
 ### Arch Linux und CachyOS
 
@@ -250,14 +250,17 @@ Dazu gehört das Portal des Desktops, unter KDE zum Beispiel `xdg-desktop-portal
 
 ### Startmenü und Icon unter Linux
 
+Oben im Fenster bietet nativecast an, sich zu **installieren**. Weiter unten unter **Programm** lässt es sich wieder aus dem Startmenü entfernen. Dasselbe geht ohne Fenster:
+
 ```sh
-./nativecast install-desktop-entry
+./nativecast install
 ```
 
-Das legt für dich einen Eintrag im Startmenü an, ohne Root-Rechte. Damit öffnen sich auch [Links zu Streams](#links-die-nativecast-öffnen). Unter Wayland bekommt auch das Fenster erst damit sein Icon. Der Befehl ist freiwillig und klappt genauso nach `cargo install`; von selbst legt nativecast nichts an.
+Das legt für dich einen Eintrag im Startmenü an, ohne Root-Rechte. Damit öffnen sich auch [Links zu Streams](#links-die-nativecast-öffnen). Unter Wayland bekommt auch das Fenster erst damit sein Icon. Das ist freiwillig und klappt genauso nach `cargo install`; von selbst legt nativecast nichts an, es hält nur seinen eigenen Eintrag aktuell.
 
-- Der Eintrag startet das Programm dort, wo es gerade liegt. Nach dem Verschieben den Befehl noch einmal ausführen.
-- `nativecast uninstall-desktop-entry` entfernt beides wieder.
+- Der Eintrag startet das Programm dort, wo es gerade liegt. Nach dem Verschieben noch einmal installieren.
+- `nativecast uninstall` entfernt beides wieder. Das Programm selbst bleibt liegen.
+- In Version 0.5.0 hießen die Befehle `install-desktop-entry` und `uninstall-desktop-entry`. Das geht weiterhin.
 - Einen selbst angelegten Eintrag `nativecast.desktop` lassen beide Befehle unverändert.
 
 ### Aktualisieren
