@@ -11,7 +11,8 @@ const profile = mkdtempSync(join(tmpdir(), "nativecast-browser-"));
 // A group of its own, so that its helpers end as well.
 const browser = spawn(program, [
   "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
-  "--autoplay-policy=no-user-gesture-required", "--window-size=1280,800", "about:blank",
+  "--autoplay-policy=no-user-gesture-required", "--window-size=1280,800",
+  ...(process.env.BROWSER_NO_GPU ? ["--disable-gpu"] : []), "about:blank",
 ], { detached: true });
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 

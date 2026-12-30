@@ -6,6 +6,7 @@
 bash ci/all-linux.sh                     # alles
 bash ci/all-linux.sh --quick             # nur bauen, Clippy und Tests ohne Stream
 bash ci/all-linux.sh --only relay,links  # einzelne, die App muss dafür gebaut sein
+bash ci/all-linux.sh --no-gpu            # ohne Grafikkarte, zum Beispiel neben einem Spiel
 bash ci/all-linux.sh --list              # alle Namen
 ```
 
