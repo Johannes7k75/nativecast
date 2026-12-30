@@ -3,6 +3,7 @@
 use crate::{
     audio_select::{self, AudioSelection, CHAT, Mode},
     config::Config,
+    door::{self, Visitor},
     friends::{self, Friend, Friends},
     grab::Grab,
     instance::{self, Call, Claim},
@@ -167,6 +168,8 @@ pub struct App {
     preview_zoomed: Option<u8>,
     /// The latest request for control and when it was first shown.
     request: Option<(u32, Instant)>,
+    /// Who wants to watch with a new device, and since when the question is shown.
+    knock: Option<(iroh::EndpointId, Instant)>,
     title: String,
     grab: Grab,
     /// Since when we control another computer.
@@ -343,6 +346,7 @@ impl App {
             share: None,
             share_error: None,
             request: None,
+            knock: None,
             title: TITLE.into(),
             grab: Grab::default(),
             control: None,
@@ -788,11 +792,15 @@ impl App {
             self.ask_friend = Some(AskFriend::RenewAll);
         }
         if list != before {
-            friends::save(&mut self.cfg, &list);
             self.friends.set(list);
-            if let Some(node) = self.node() {
-                node.recheck();
-            }
+            self.friends_changed();
+        }
+    }
+
+    fn friends_changed(&mut self) {
+        friends::save(&mut self.cfg, &self.friends.list());
+        if let Some(node) = self.node() {
+            node.recheck();
         }
     }
 
@@ -861,6 +869,21 @@ impl App {
                 });
             });
         });
+        if f.watch {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut f.ask, "Bei neuen Geräten fragen").on_hover_text(
+                    "Wer den Code zum ersten Mal auf einem Gerät benutzt, darf erst nach deiner Zusage zuschauen.",
+                );
+                if !f.devices.is_empty() {
+                    let count = f.devices.len();
+                    let text =
+                        if count == 1 { "1 Gerät vergessen".into() } else { format!("{count} Geräte vergessen") };
+                    if ui.small_button(text).on_hover_text("Beim nächsten Mal wirst du wieder gefragt.").clicked() {
+                        f.devices.clear();
+                    }
+                }
+            });
+        }
         if f.watch && (pictures.len() > 1 || f.first_only) {
             ui.horizontal(|ui| {
                 ui.label("Sieht:");
@@ -1658,6 +1681,7 @@ impl App {
                     rect,
                     &match self.tiles[i].watch.status() {
                         WatchStatus::Connecting => "Verbinde…".to_owned(),
+                        WatchStatus::Asking => "Der Host wird gefragt, ob du zuschauen darfst…".to_owned(),
                         WatchStatus::Playing => "Warte auf Bild…".to_owned(),
                         WatchStatus::Waiting(reason) => format!("{reason}\nVersuche es weiter…"),
                         WatchStatus::Failed(reason) => reason,
@@ -1806,6 +1830,74 @@ impl App {
         self.tiles.iter().position(|t| t.watch.remote.phase() == Phase::Active)
     }
 
+    /// Asks the host about new devices that want to watch.
+    fn visitor_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(share) = self.share.clone() else { return };
+        // One at a time, so that no button moves to where another one was.
+        let asking = share.door.asking();
+        let Some(visitor) = asking.first() else {
+            self.knock = None;
+            return;
+        };
+        let name = visitor.name();
+        let name = if name.is_empty() { "Unbekannt".into() } else { shorten(&name, 40) };
+        if self.knock.is_none_or(|(seen, _)| seen != visitor.id) {
+            self.knock = Some((visitor.id, Instant::now()));
+            self.announce(ui.ctx(), &name);
+        }
+        let left = self.knock.map_or(THINK, |(_, since)| THINK.saturating_sub(since.elapsed()));
+        if !left.is_zero() {
+            // egui may come back a little early, so this asks again each time.
+            ui.ctx().request_repaint_after(left.max(Duration::from_millis(20)));
+        }
+        let frame = egui::Frame::new().fill(Color32::from_rgb(24, 44, 84)).inner_margin(10.0);
+        egui::Panel::top("visitors").frame(frame).show(ui, |ui| {
+            let how = if visitor.browser { " im Browser" } else { "" };
+            ui.label(RichText::new(format!("{name} möchte{how} zuschauen")).strong());
+            ui.label(if visitor.browser {
+                "Browser erkennt nativecast nicht wieder, deshalb wirst du jedes Mal gefragt."
+            } else {
+                "Mit einem Gerät, das hier neu ist."
+            });
+            ui.add_enabled_ui(left.is_zero(), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Einmal").on_hover_text("Bis du den Stream beendest").clicked() {
+                        share.door.answer(visitor, true);
+                    }
+                    if !visitor.browser
+                        && ui.button("Immer").on_hover_text("Dieses Gerät fragt dann nie mehr").clicked()
+                    {
+                        self.always_admit(visitor);
+                        share.door.answer(visitor, true);
+                    }
+                    let refuse = ui.button("Ablehnen");
+                    if refuse.on_hover_text("Fragt in diesem Stream nicht noch einmal").clicked() {
+                        share.door.answer(visitor, false);
+                    }
+                    if asking.len() > 1 {
+                        ui.weak(format!("und {} weitere", asking.len() - 1));
+                    }
+                });
+            });
+        });
+    }
+
+    fn always_admit(&mut self, visitor: &Visitor) {
+        door::remember(&self.friends, visitor);
+        self.friends_changed();
+    }
+
+    /// Tells the host that somebody is waiting, who may be busy with a game.
+    fn announce(&self, ctx: &egui::Context, name: &str) {
+        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
+        // What egui remembers about a hidden window may be out of date.
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        if !cfg!(test) && (hidden || ctx.input(|i| i.viewport().focused) != Some(true)) {
+            let title = format!("{name} möchte zuschauen");
+            platform::notify(self.rt.handle(), title, "Antworte im Fenster von nativecast.");
+        }
+    }
+
     /// Asks the host about viewers who want control, and shows who has it.
     fn control_banner(&mut self, ui: &mut egui::Ui) {
         let share = self.share.clone();
@@ -1931,6 +2023,7 @@ impl eframe::App for App {
         // Those of the last frame, before this one is drawn.
         self.preview_renderers.keep(&std::mem::take(&mut self.previewed), frame.gl());
         self.control_banner(ui);
+        self.visitor_banner(ui);
         if self.tiles.is_empty() {
             egui::CentralPanel::default().show(ui, |ui| self.home(ui));
             return;
@@ -2379,6 +2472,55 @@ mod tests {
     }
 
     #[test]
+    fn the_host_is_asked_about_new_devices() {
+        let mut h = Harness::new(0);
+        let share = Share::for_test(h.app.rt.handle());
+        h.app.friends.set(vec![Friend::new("Anna".into())]);
+        h.frame(vec![]);
+        h.click_text("Bei neuen Geräten fragen");
+        let friend = friends::load(&h.app.cfg).unwrap().remove(0);
+        assert!(friend.ask);
+        h.app.share = Some(share.clone());
+
+        let visitor = |app: &App, browser| Visitor {
+            guest: app.friends.guest(friend.token, String::new()).unwrap(),
+            id: iroh::SecretKey::generate().public(),
+            browser,
+        };
+        let known = visitor(&h.app, false);
+        let mut answer = share.door.pretend(known.clone());
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.shows("Anna möchte zuschauen"));
+        // A click that was on its way when the question appeared does not count.
+        h.click_text("Immer");
+        assert!(answer.try_recv().is_err());
+        h.app.knock.as_mut().unwrap().1 -= THINK;
+        h.frame(vec![]);
+        h.click_text("Immer");
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert_eq!(friends::load(&h.app.cfg).unwrap()[0].devices, [known.id]);
+        h.frame(vec![]);
+        assert!(!h.shows("Anna möchte zuschauen"));
+        h.app.share = None;
+        h.frame(vec![]);
+        h.click_text("1 Gerät vergessen");
+        assert!(friends::load(&h.app.cfg).unwrap()[0].devices.is_empty());
+
+        h.app.share = Some(share.clone());
+        // The key of a browser is gone after the visit.
+        let mut answer = share.door.pretend(visitor(&h.app, true));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.shows("Anna möchte im Browser zuschauen") && !h.shows("Immer"));
+        h.app.knock.as_mut().unwrap().1 -= THINK;
+        h.frame(vec![]);
+        h.click_text("Ablehnen");
+        assert_eq!(answer.try_recv(), Ok(false));
+        h.app.stop_share();
+    }
+
+    #[test]
     fn every_friend_has_a_code_and_rights_of_their_own() {
         let mut h = Harness::new(0);
         h.frame(vec![]);
@@ -2757,7 +2899,8 @@ mod tests {
             time += 0.05;
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, SIZE));
             let input = RawInput { screen_rect, time: Some(time), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| app.previews(ui, &share, &pictures));
+            // Only the graphics card would need them.
+            ctx.run_ui(input, |ui| app.previews(ui, &share, &pictures)).textures_delta.clear();
             app.previewed.clone()
         };
         let mut click = |app: &mut App, pos| {

@@ -4,6 +4,7 @@
 # and the page about the relay, and once without. Needs Docker, web/dist, and the
 # internet, where the first contact is made.
 # Usage: ci/web-linux.sh [key|open], without a word both, in that order: open key
+# Hosts that want to be asked are played by a test, because there is no window.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 bin=$PWD/target/release/nativecast
@@ -17,6 +18,8 @@ chrome=${CHROME:-$(command -v chromium || command -v google-chrome-stable || com
 # Not a shim, those look for their settings in HOME.
 node=$(node -p process.execPath)
 project=nativecast-test-$$
+# Built before HOME changes, because cargo keeps its files there.
+tests=$PWD/$(CARGO_TARGET_DIR=$PWD/target cargo test --release --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))$/\1/p' | sed "s|^$PWD/||")
 image=ghcr.io/gingerthighs/nativecast-web:$project
 tmp=$(mktemp -d)
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
@@ -55,8 +58,18 @@ server() {
 
 # host NAME KEY [OPTIONS]: streams color bars and sound, sets $code.
 host() {
+  code=
   printf 'web_url=%s\nrelay_key=%s\nname=Testhost\n' "$page" "$2" > "$HOME/$1"
   NATIVECAST_CONFIG=$HOME/$1 "$bin" share --test-pattern --mbit 12 --seconds 90 "${@:3}" > "$out/$1.txt" 2>&1 &
+  wait_for_code "$1"
+}
+# door_host NAME: asks before anybody may watch, and answers after 6 seconds.
+door_host() {
+  "$tests" one_visit_is --ignored --nocapture > "$out/$1.txt" 2>&1 &
+  wait_for_code "$1"
+}
+# Has to follow the start of a host.
+wait_for_code() {
   host_pid=$!
   code=
   for _ in $(seq 60); do
@@ -153,6 +166,15 @@ check "Falscher Schlüssel: kein Stream über das eigene Relay (MB)" below "$(si
 check "Falscher Schlüssel: Zuschauen geht trotzdem" at_least "$(fps app-wrong)" 5
 kill $host_pid
 
+door_host door-app
+app app-door 18
+check "Mit Rückfrage: App kommt nach der Zusage herein" at_least "$(fps app-door)" 20
+check "Mit Rückfrage: App wartet sichtbar auf die Zusage" grep -q '^Asking' "$out/app-door.txt"
+check "Mit Rückfrage: eine Frage für die App, auch beim Wechsel zum Relay" wait $host_pid
+door_host door-browser
+result=$(browser browser-door "?relay" 8)
+check "Mit Rückfrage: Browser wechselt nach der Zusage zum eigenen Relay" equal "$(field "$result" path)" own-relay
+check "Mit Rückfrage: eine Frage für den Browser, auch beim Wechsel zum Relay" wait $host_pid
 }
 
 without_key() {
@@ -167,6 +189,11 @@ app app-open 8
 check "App über das offene Relay: 50 fps oder mehr" at_least "$(fps app-open)" 50
 check "App über das offene Relay: Daten gehen hindurch (MB)" at_least "$(since "$before")" 3
 kill $host_pid
+# The answer takes longer than the page looks for its relay.
+door_host door-open
+result=$(browser browser-open "?relay" 8)
+check "Mit Rückfrage: Browser wartet auf dem offenen Relay" equal "$(field "$result" path)" own-relay
+check "Mit Rückfrage: nur eine Frage" wait $host_pid
 }
 
 for part in $parts; do

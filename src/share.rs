@@ -3,6 +3,7 @@
 use crate::{
     audio_select::{AudioSelection, Mode},
     clock::now_us,
+    door::Door,
     friends::Guest,
     media::{AudioPacket, Frame, NAL_SPS, VideoPacket, annexb_has_nal},
     platform::{self, Capture, Limit, SourceId, VideoConfig, VideoCtl, VideoSink},
@@ -319,6 +320,7 @@ pub struct Share {
     closed: AtomicBool,
     stopped: Notify,
     repaint: Box<dyn Fn() + Send + Sync>,
+    pub door: Door,
     pub remote: remote::Host,
 }
 
@@ -340,6 +342,7 @@ impl Share {
             closed: AtomicBool::new(false),
             stopped: Notify::new(),
             repaint: Box::new(repaint),
+            door: Default::default(),
             remote: remote::Host::new(Box::new(|target| Box::pin(platform::open_device(target)))),
         });
         rt.spawn(supervise(share.clone(), cfg.remember));
@@ -349,6 +352,7 @@ impl Share {
     pub fn stop(&self) {
         self.closed.store(true, Relaxed);
         self.stopped.notify_one();
+        self.door.end();
         for p in self.pictures.lock().unwrap().iter() {
             p.ctl.stop.store(true, Relaxed);
         }
@@ -444,6 +448,10 @@ impl Share {
         (self.repaint)();
     }
 
+    pub fn repaint(&self) {
+        (self.repaint)();
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Relaxed)
     }
@@ -488,6 +496,7 @@ impl Share {
             v.check();
         }
         self.update_viewers();
+        self.door.recheck();
         self.remote.recheck();
     }
 

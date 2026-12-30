@@ -5,6 +5,7 @@ mod audio_mix;
 mod audio_select;
 mod clock;
 mod config;
+mod door;
 mod friends;
 mod grab;
 mod instance;
@@ -276,6 +277,8 @@ fn cli_share(mut args: Args) -> Result<()> {
         None => everybody,
     };
     let share = share::Share::start(rt.handle(), cfg, || {});
+    // Nobody is there to answer.
+    share.door.unattended();
     node.set_share(Some(share.clone()));
     println!("Quelle: {}", sources.iter().map(|s| s.label.as_str()).collect::<Vec<_>>().join(", "));
     let page = config::Config::load().get("web_url").unwrap_or_default().to_owned();

@@ -26,8 +26,9 @@ pub const STREAM_VIDEO: u8 = 1;
 pub const STREAM_AUDIO: u8 = 2;
 /// The host's pictures, sent again after every change. See [`pictures_text`].
 pub const PICTURES: u8 = b'P';
-/// The host's own relay, for viewers without a direct way: address and key, each
-/// in a line. Older viewers ignore it.
+/// The host's own relay, for viewers without a direct way: address, key and a pass
+/// in hex, each in a line. The pass is used once instead of the token, because
+/// the viewer looks like a different device there. Older viewers ignore it.
 pub const OWN_RELAY: u8 = b'Y';
 /// Contains the number of the picture.
 const KEYFRAME: u8 = b'K';

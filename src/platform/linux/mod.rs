@@ -87,6 +87,19 @@ pub fn keep_awake(rt: &tokio::runtime::Handle, on: bool) {
     }
 }
 
+/// Shows a message on the desktop. Without a service for that nothing happens.
+pub fn notify(rt: &tokio::runtime::Handle, title: String, text: &'static str) {
+    use ashpd::zbus::{Connection, Variant};
+    use std::collections::HashMap;
+    rt.spawn(async move {
+        let service = "org.freedesktop.Notifications";
+        let hints: HashMap<&str, Variant<'_>> = HashMap::new();
+        let message = ("nativecast", 0u32, "", title.as_str(), text, Vec::<&str>::new(), hints, -1i32);
+        let bus = Connection::session().await?;
+        bus.call_method(Some(service), "/org/freedesktop/Notifications", Some(service), "Notify", &message).await
+    });
+}
+
 /// Wayland places windows itself, so any position is acceptable.
 pub fn is_on_screen(_x: i32, _y: i32) -> bool {
     true

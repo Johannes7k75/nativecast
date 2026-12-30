@@ -50,6 +50,7 @@ Der Host braucht so viel Upload wie Qualität × Bilder × Zuschauer. Wird die L
 Jeder Freund hat seinen eigenen Code und eigene Rechte. Änderungen gelten sofort, auch mitten im Stream.
 
 - **Darf zuschauen**: Ist das aus, wartet sein Programm, bis er wieder darf.
+- **Bei neuen Geräten fragen**: Benutzt jemand den Code zum ersten Mal auf einem Gerät, wirst du gefragt und er sieht so lange nichts. **Einmal** gilt bis zum Ende des Streams, **Immer** merkt sich das Gerät, **Ablehnen** gilt bis zum Ende des Streams. So nützt ein weitergegebener Code niemandem etwas. Browser haben bei jedem Besuch eine neue Kennung, dort wirst du also jedes Mal gefragt. Ohne Fenster (`nativecast share`) kommen nur Geräte herein, die du dir schon gemerkt hast.
 - **Steuern**: **nie**, **mit Rückfrage** oder **ohne Rückfrage**, siehe [Fernsteuern](#fernsteuern).
 - **Sieht**: alle Bilder oder nur das erste. Einstellbar, sobald mehrere Bilder ausgewählt sind.
 
@@ -316,6 +317,7 @@ Das Programm liegt danach in `target/release`. Ohne Fenster lässt es sich auch 
 | --- | --- |
 | `src/share.rs` | Host: ein Encoder je Bild, Verteilung an alle Zuschauer, Bitrate anpassen |
 | `src/friends.rs` | Freunde, ihre Codes und Rechte |
+| `src/door.rs` | Rückfrage bei neuen Geräten |
 | `src/watch.rs` | Zuschauer: empfangen, decodieren, anzeigen, abspielen |
 | `src/remote.rs`, `src/grab.rs` | Fernsteuerung: Regeln und Nachrichten, Eingaben des Zuschauers |
 | `src/audio_select.rs`, `src/audio_mix.rs` | Auswahl der Programme, Mischer für Windows |

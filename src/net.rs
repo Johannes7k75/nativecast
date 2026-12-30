@@ -2,10 +2,11 @@
 
 use crate::{
     config::{Config, from_hex, to_hex},
+    door::Visitor,
     friends::{self, Friend, Friends},
-    proto::{self, ALPN, ALPN_1, ShareCode},
+    proto::{self, ALPN, ALPN_1, ShareCode, Token},
     remote::Policy,
-    share::{Path, Share},
+    share::{CLOSE_ENDED, Path, Share},
     web,
 };
 use anyhow::{Context, Result};
@@ -71,15 +72,17 @@ impl OwnRelay {
         Ok(Self { url: url.parse()?, key: key.trim().to_owned() })
     }
 
-    fn message(&self) -> Vec<u8> {
-        proto::message(proto::OWN_RELAY, format!("{}\n{}", self.url, self.key).as_bytes())
+    /// The pass replaces the code there, see [`Door::issue_pass`](crate::door::Door::issue_pass).
+    fn message(&self, pass: &Token) -> Vec<u8> {
+        proto::message(proto::OWN_RELAY, format!("{}\n{}\n{}", self.url, self.key, to_hex(pass)).as_bytes())
     }
 
     /// Reads what a host says. Nobody gets to call programs in our own network.
-    pub fn parse(content: &[u8]) -> Option<Self> {
-        let (url, key) = std::str::from_utf8(content).ok()?.split_once('\n')?;
-        let relay = Self::new(url, key).ok()?;
-        (relay.url.scheme() == "https" || only_relays()).then_some(relay)
+    pub fn parse(content: &[u8]) -> Option<(Self, Token)> {
+        let mut lines = std::str::from_utf8(content).ok()?.split('\n');
+        let relay = Self::new(lines.next()?, lines.next()?).ok()?;
+        let pass = from_hex(lines.next()?)?.try_into().ok()?;
+        (relay.url.scheme() == "https" || only_relays()).then_some((relay, pass))
     }
 
     fn config(&self) -> RelayConfig {
@@ -106,6 +109,8 @@ pub fn load_identity(cfg: &mut Config) -> (SecretKey, Vec<Friend>) {
             watch: true,
             first_only: false,
             control: if cfg.get("remote_auto") == Some("1") { Policy::Accept } else { Policy::Ask },
+            ask: false,
+            devices: Vec::new(),
         });
         let list = Vec::from_iter(shared);
         friends::save(cfg, &list);
@@ -304,7 +309,9 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -
         anyhow::Ok((send, recv, token, name))
     };
     let (mut send, recv, token, name) = tokio::time::timeout(Duration::from_secs(10), handshake).await??;
-    let Some(guest) = node.friends.guest(token, name) else {
+    let id = conn.remote_id();
+    let pass = node.share().and_then(|share| share.door.redeem(&token, id));
+    let Some(guest) = node.friends.guest(pass.unwrap_or(token), name) else {
         conn.close(CLOSE_DENIED, b"denied");
         return Ok(());
     };
@@ -316,6 +323,23 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -
         conn.close(code, b"");
         return Ok(());
     }
+    // The welcome only follows once the host agrees. Until then nothing of the
+    // stream is sent, and older viewers show that they are connecting.
+    let browser = [web::ALPN, web::ALPN_1].contains(&conn.alpn());
+    let visitor = Visitor { guest: guest.clone(), id, browser };
+    let admitted = tokio::select! {
+        admitted = share.door.enter(visitor, || share.repaint()) => admitted,
+        _ = conn.closed() => return Ok(()),
+    };
+    // That may have taken a while.
+    if share.is_closed() {
+        conn.close(CLOSE_ENDED, b"ended");
+        return Ok(());
+    }
+    if let Some(code) = guest.refusal().or((!admitted).then_some(CLOSE_PAUSED)) {
+        conn.close(code, b"");
+        return Ok(());
+    }
     let own_name = node.name.lock().unwrap().clone();
     proto::write_welcome(&mut send, &own_name).await?;
     let offer = node.offer.lock().unwrap().clone();
@@ -323,9 +347,9 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -
         && !own_relay
         && [ALPN, web::ALPN].contains(&conn.alpn())
     {
-        send.write_all(&relay.message()).await?;
+        send.write_all(&relay.message(&share.door.issue_pass(guest.token))).await?;
     }
-    if [web::ALPN, web::ALPN_1].contains(&conn.alpn()) {
+    if browser {
         let fallback = if own_relay { Path::OwnRelay } else { Path::WebRelay };
         web::serve(share, conn, guest, send, recv, fallback).await;
     } else {
@@ -381,6 +405,8 @@ mod tests {
             watch: true,
             first_only: false,
             control: Policy::Accept,
+            ask: false,
+            devices: vec![],
         };
         assert_eq!(friends, [shared]);
         // Once it is removed, it does not come back.
@@ -392,10 +418,14 @@ mod tests {
     fn hosts_tell_viewers_about_their_relay() {
         let relay = OwnRelay::new("https://cast.example.com", " key ").unwrap();
         // One byte for the kind and two for the length come first.
-        assert_eq!(OwnRelay::parse(&relay.message()[3..]), Some(relay));
-        let open = OwnRelay::parse(b"https://cast.example.com/\n").unwrap();
-        assert!(open.key.is_empty());
-        for bad in [&b"http://192.168.0.1/\nkey"[..], b"https://cast.example.com", b"nonsense\nkey", b"\xff\n", b""] {
+        assert_eq!(OwnRelay::parse(&relay.message(&[7; 16])[3..]), Some((relay, [7; 16])));
+        let pass = "07".repeat(16);
+        let parse = |start: &str| OwnRelay::parse(format!("{start}\n{pass}").as_bytes());
+        assert!(parse("https://cast.example.com/\n").unwrap().0.key.is_empty());
+        for bad in ["http://192.168.0.1/\nkey", "https://cast.example.com", "nonsense\nkey", ""] {
+            assert_eq!(parse(bad), None);
+        }
+        for bad in [&b"https://cast.example.com/\nkey"[..], b"https://cast.example.com/\nkey\n07", b"\xff\n\n"] {
             assert_eq!(OwnRelay::parse(bad), None);
         }
     }
@@ -450,6 +480,118 @@ mod tests {
         });
         host.set_share(None);
         share.wait_for_end();
+    }
+
+    #[test]
+    fn new_devices_wait_for_the_host() {
+        let rt = crate::runtime();
+        let host = Node::for_test(&rt, "host");
+        let friend = Friend { ask: true, ..Friend::new("Anna".into()) };
+        host.friends.set(vec![friend.clone()]);
+        let start = || {
+            let share = Share::for_test(rt.handle());
+            host.set_share(Some(share.clone()));
+            share
+        };
+        let share = start();
+        rt.block_on(async {
+            // Everyone is a different device.
+            let join = async |token: Token| {
+                let ep = Endpoint::bind(presets::Minimal).await.unwrap();
+                let conn = ep.connect(host.ep.addr(), ALPN).await.unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                proto::write_hello(&mut send, &token, "").await.unwrap();
+                let welcome = tokio::spawn(async move { proto::read_name(&mut recv).await.is_ok() });
+                (welcome, conn, (send, ep))
+            };
+            let asked = async |share: &Share| {
+                let question = async {
+                    loop {
+                        if let Some(v) = share.door.asking().pop() {
+                            break v;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), question).await.expect("no question")
+            };
+            let code = async |conn: &Connection| match conn.closed().await {
+                ConnectionError::ApplicationClosed(c) => c.error_code,
+                other => panic!("{other:?}"),
+            };
+
+            let (welcome, conn, _keep1) = join(friend.token).await;
+            let visitor = asked(&share).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!welcome.is_finished() && share.viewers().is_empty() && !visitor.browser);
+            share.door.answer(&visitor, true);
+            assert!(welcome.await.unwrap() && conn.close_reason().is_none());
+
+            let (welcome, conn, _keep2) = join(friend.token).await;
+            share.door.answer(&asked(&share).await, false);
+            assert!(!welcome.await.unwrap() && code(&conn).await == CLOSE_PAUSED);
+
+            // Whoever is in may come back through the relay of the host.
+            let (welcome, _conn, _keep) = join(share.door.issue_pass(friend.token)).await;
+            assert!(welcome.await.unwrap() && share.door.asking().is_empty());
+
+            // Without a window the answer is no, and the end of a stream is one, too.
+            let old = share.door.issue_pass(friend.token);
+            let (welcome, conn, _keep3) = join(friend.token).await;
+            asked(&share).await;
+            let next = start();
+            assert!(!welcome.await.unwrap() && code(&conn).await == CLOSE_ENDED);
+            let (welcome, conn, _keep4) = join(old).await;
+            assert!(!welcome.await.unwrap() && code(&conn).await == CLOSE_DENIED);
+            next.door.unattended();
+            let (welcome, conn, _keep5) = join(friend.token).await;
+            assert!(!welcome.await.unwrap() && code(&conn).await == CLOSE_PAUSED);
+            host.set_share(None);
+            next.wait_for_end();
+        });
+        share.wait_for_end();
+    }
+
+    /// The host for `ci/web-linux.sh`. Takes longer to answer than viewers wait for
+    /// a relay, and they change the way in between.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a relay and a viewer"]
+    fn one_visit_is_one_question() {
+        let rt = crate::runtime();
+        let host = Node::for_test(&rt, "Testhost");
+        let friend = Friend { ask: true, ..Friend::new("Anna".into()) };
+        host.friends.set(vec![friend.clone()]);
+        let env = |name| std::env::var(name).unwrap_or_default();
+        host.set_page(Page { url: env("NATIVECAST_LOCAL_PAGE"), key: env("RELAY_KEY") });
+        let share = Share::for_test(rt.handle());
+        host.set_share(Some(share.clone()));
+        println!("Code: {}", host.code(&friend));
+        let mut questions = Vec::new();
+        let (start, mut seen) = (std::time::Instant::now(), None);
+        // Changing the way takes a moment.
+        while seen.is_none_or(|at: std::time::Instant| at.elapsed() < Duration::from_secs(4)) {
+            assert!(start.elapsed() < Duration::from_secs(55), "nobody came, questions: {}", questions.len());
+            for visitor in share.door.asking() {
+                if !questions.contains(&visitor.id) {
+                    questions.push(visitor.id);
+                    let share = share.clone();
+                    rt.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        assert!(share.viewers().is_empty(), "somebody came in without an answer");
+                        share.door.answer(&visitor, true);
+                    });
+                }
+            }
+            if !share.viewers().is_empty() {
+                seen = Some(std::time::Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("Fragen: {}", questions.len());
+        host.set_share(None);
+        share.wait_for_end();
+        assert_eq!(questions.len(), 1);
     }
 
     #[test]
