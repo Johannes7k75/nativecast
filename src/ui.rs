@@ -13,7 +13,7 @@ use crate::{
     proto::{ShareCode, Token},
     remote::{Phase, Policy},
     render::VideoRenderer,
-    share::{FPS, HEIGHTS, MAX_PICTURES, MBIT, Settings, Share, ShareConfig, check_height},
+    share::{FPS, HEIGHTS, MAX_PICTURES, MBIT, PictureStatus, Settings, Share, ShareConfig, check_height},
     update::{self, State, Updater, Version},
     watch::{Picture, Watch, WatchStatus},
     web,
@@ -47,37 +47,42 @@ const THINK: Duration = Duration::from_millis(700);
 /// The shape of a picture that has not arrived yet.
 const WIDE: Vec2 = Vec2::new(16.0, 9.0);
 
-/// One host and all of its pictures.
-struct Tile {
-    watch: Arc<Watch>,
-    /// For each picture, by its number.
-    renderers: Vec<(u8, Arc<Mutex<VideoRenderer>>)>,
-    remembered: bool,
-}
+/// One for each picture, by its number.
+#[derive(Default)]
+struct Renderers(Vec<(u8, Arc<Mutex<VideoRenderer>>)>);
 
-impl Tile {
-    fn new(watch: Arc<Watch>) -> Self {
-        Self { watch, renderers: Vec::new(), remembered: false }
-    }
-
-    fn renderer(&mut self, picture: u8) -> Arc<Mutex<VideoRenderer>> {
-        if let Some((_, known)) = self.renderers.iter().find(|(number, _)| *number == picture) {
+impl Renderers {
+    fn get(&mut self, picture: u8) -> Arc<Mutex<VideoRenderer>> {
+        if let Some((_, known)) = self.0.iter().find(|(number, _)| *number == picture) {
             return known.clone();
         }
         let new = Arc::<Mutex<VideoRenderer>>::default();
-        self.renderers.push((picture, new.clone()));
+        self.0.push((picture, new.clone()));
         new
     }
 
     /// Frees the memory of all pictures but these.
-    fn keep(&mut self, pictures: &[Arc<Picture>], gl: Option<&Arc<glow::Context>>) {
-        self.renderers.retain(|(number, renderer)| {
-            let stays = pictures.iter().any(|p| p.number == *number);
+    fn keep(&mut self, pictures: &[u8], gl: Option<&Arc<glow::Context>>) {
+        self.0.retain(|(number, renderer)| {
+            let stays = pictures.contains(number);
             if let Some(gl) = gl.filter(|_| !stays) {
                 renderer.lock().unwrap().destroy(gl);
             }
             stays
         });
+    }
+}
+
+/// One host and all of its pictures.
+struct Tile {
+    watch: Arc<Watch>,
+    renderers: Renderers,
+    remembered: bool,
+}
+
+impl Tile {
+    fn new(watch: Arc<Watch>) -> Self {
+        Self { watch, renderers: Default::default(), remembered: false }
     }
 }
 
@@ -153,6 +158,13 @@ pub struct App {
     screen: Limit,
     share: Option<Arc<Share>>,
     share_error: Option<String>,
+    /// Whether we want to see what our viewers see.
+    preview: bool,
+    /// Pictures that are part of the current frame, and what draws them.
+    previewed: Vec<u8>,
+    preview_renderers: Renderers,
+    /// The only picture that the preview shows, if there is one with that number.
+    preview_zoomed: Option<u8>,
     /// The latest request for control and when it was first shown.
     request: Option<(u32, Instant)>,
     title: String,
@@ -327,6 +339,10 @@ impl App {
             installed: platform::Installed::This,
             #[cfg(windows)]
             install_result: None,
+            preview: cfg.get_num("preview") == Some(1),
+            previewed: Vec::new(),
+            preview_renderers: Default::default(),
+            preview_zoomed: None,
             cfg,
             share: None,
             share_error: None,
@@ -1355,23 +1371,36 @@ impl App {
             }
             return;
         }
-        if ui.button("Stream beenden").clicked() {
-            self.stop_share();
-        }
-        self.nobody_hint(ui);
-        if status.pictures.iter().all(|p| p.format.is_none() && p.error.is_none()) {
-            ui.weak("Bereit. Encoder läuft erst, wenn jemand zuschaut.");
-        } else {
-            for p in &status.pictures {
-                let name = if status.pictures.len() > 1 { shorten(&p.name, 24) } else { "Live".into() };
-                match (&p.error, &p.format) {
-                    (Some(e), _) => ui.colored_label(BAD, format!("{name}: {e}")),
-                    (None, Some((w, h, _))) => {
-                        ui.colored_label(GOOD, format!("{name}: {w}×{h}, {:.0} fps, {:.1} Mbit/s", p.fps, p.mbps))
-                    }
-                    (None, None) => ui.weak(format!("{name}: sieht gerade niemand")),
-                };
+        ui.horizontal(|ui| {
+            if ui.button("Stream beenden").clicked() {
+                self.stop_share();
             }
+            let text = if self.preview { "Vorschau ausblenden" } else { "Vorschau zeigen" };
+            if ui.button(text).on_hover_text("Zeigt dir, was deine Freunde sehen").clicked() {
+                self.preview = !self.preview;
+                self.cfg.set("preview", self.preview as u8);
+                if !self.preview {
+                    share.close_previews();
+                }
+            }
+        });
+        self.nobody_hint(ui);
+        ui.label("Du überträgst:");
+        for p in &status.pictures {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(shorten(&p.name, 40)).strong());
+                match (&p.error, &p.format) {
+                    (Some(e), _) => ui.colored_label(BAD, e),
+                    (None, Some((w, h, _))) if p.watched => {
+                        ui.colored_label(GOOD, format!("live, {w}×{h}, {:.0} fps, {:.1} Mbit/s", p.fps, p.mbps))
+                    }
+                    _ if p.watched => ui.weak("startet…"),
+                    _ => ui.weak("sieht gerade niemand"),
+                };
+            });
+        }
+        if self.preview && self.share.is_some() {
+            self.previews(ui, share, &status.pictures);
         }
         // It is the same for all of them.
         if let Some((_, _, encoder)) = status.pictures.iter().find_map(|p| p.format.as_ref()) {
@@ -1403,6 +1432,51 @@ impl App {
         if !sources.is_empty() && sources != share.sources() {
             share.change_sources(sources, None);
         }
+    }
+
+    /// The pictures of our own stream, side by side.
+    fn previews(&mut self, ui: &mut egui::Ui, share: &Share, pictures: &[PictureStatus]) {
+        let several = pictures.len() > 1;
+        let zoomed = self.preview_zoomed.filter(|z| pictures.iter().any(|p| p.number == *z));
+        let pictures: Vec<_> = pictures.iter().filter(|p| zoomed.is_none_or(|z| z == p.number)).collect();
+        // The place stays the same, whatever shape the pictures have.
+        let (columns, rows) = if pictures.len() > 1 { (2, pictures.len().div_ceil(2)) } else { (1, 1) };
+        let width = ui.available_width();
+        let height = width / columns as f32 * WIDE.y / WIDE.x * rows as f32;
+        let (area, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        // Whoever scrolls away does not need them.
+        if !ui.is_rect_visible(area) {
+            return;
+        }
+        let frames: Vec<_> = pictures.iter().map(|p| share.preview(p.number)).collect();
+        let size = |f: &Option<Arc<Frame>>| f.as_ref().map_or(WIDE, |f| Vec2::new(f.width as f32, f.height as f32));
+        let sizes: Vec<_> = frames.iter().map(size).collect();
+        ui.painter().rect_filled(area, 4.0, Color32::BLACK);
+        for (((cell, p), frame), size) in arrange(area, &sizes).into_iter().zip(&pictures).zip(&frames).zip(&sizes) {
+            let place = match frame {
+                Some(frame) => {
+                    let scale = (cell.width() / size.x).min(cell.height() / size.y);
+                    let place = Rect::from_center_size(cell.center(), *size * scale);
+                    paint_picture(ui, place, frame, self.preview_renderers.get(p.number));
+                    place
+                }
+                None => {
+                    paint_text(ui, cell, if p.error.is_some() { "Kein Bild" } else { "Warte auf Bild…" });
+                    cell
+                }
+            };
+            if several {
+                paint_name(ui, place, &p.name);
+                let response = ui.interact(cell, ui.scope_id().with(("preview", p.number)), Sense::click());
+                let hint = if zoomed.is_some() { "Klicken zeigt wieder alle" } else { "Klicken vergrößert" };
+                if response.on_hover_text(hint).clicked() {
+                    self.preview_zoomed = if zoomed.is_some() { None } else { Some(p.number) };
+                }
+            }
+            self.previewed.push(p.number);
+        }
+        // It ends if nobody looks at it, and this window is only drawn when needed.
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
     fn join(&mut self, ui: &mut egui::Ui) {
@@ -1466,7 +1540,7 @@ impl App {
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
         let pictures: Vec<_> = self.tiles.iter().map(|t| t.watch.pictures()).collect();
         for (tile, pictures) in self.tiles.iter_mut().zip(&pictures) {
-            tile.keep(pictures, frame.gl());
+            tile.renderers.keep(&pictures.iter().map(|p| p.number).collect::<Vec<_>>(), frame.gl());
         }
         // Without a connection the picture may still come back.
         if let ([only], Some((_, number))) = (&pictures[..], self.zoomed)
@@ -1523,7 +1597,7 @@ impl App {
                 };
                 let scale = (cell.width() / size.x).min(cell.height() / size.y);
                 let place = Rect::from_center_size(cell.center(), *size * scale);
-                paint_picture(ui, place, frame, self.tiles[i].renderer(picture.number));
+                paint_picture(ui, place, frame, self.tiles[i].renderers.get(picture.number));
                 if controls && all.len() > 1 {
                     paint_name(ui, place, &picture.name());
                 }
@@ -1670,7 +1744,7 @@ impl App {
     fn close_tile(&mut self, ctx: &egui::Context, frame: &eframe::Frame, index: usize) {
         let mut tile = self.tiles.remove(index);
         tile.watch.stop();
-        tile.keep(&[], frame.gl());
+        tile.renderers.keep(&[], frame.gl());
         self.zoomed = None;
         if self.tiles.is_empty() {
             self.menu = false;
@@ -1806,6 +1880,8 @@ impl eframe::App for App {
             platform::keep_awake(self.rt.handle(), busy);
         }
 
+        // Those of the last frame, before this one is drawn.
+        self.preview_renderers.keep(&std::mem::take(&mut self.previewed), frame.gl());
         self.control_banner(ui);
         if self.tiles.is_empty() {
             egui::CentralPanel::default().show(ui, |ui| self.home(ui));
@@ -2570,6 +2646,8 @@ mod tests {
         wait(1);
         h.frame(vec![]);
         h.frame(vec![]);
+        // What is shared can be read even if nobody watches.
+        assert!(h.shows("Bild 1") && h.shows("sieht gerade niemand"));
         // The test picture has no token, which is saved without asking after a start.
         assert!(profile::load(&h.app.cfg)[0].sources.is_empty());
         assert!(!h.shows("Profil speichern"));
@@ -2599,8 +2677,52 @@ mod tests {
         h.click_text("Streamen");
         assert!(!h.shows("Nur Auswahl"));
 
+        h.click_text("Vorschau zeigen");
+        assert!(h.app.preview && h.app.cfg.get("preview") == Some("1"));
+        assert!(h.shows("Warte auf Bild…") || !h.app.previewed.is_empty());
+        assert!(h.shows("sieht gerade niemand"), "a preview is not a viewer");
+        h.click_text("Vorschau ausblenden");
+        assert!(h.app.previewed.is_empty() && !h.shows("Warte auf Bild…"));
+
         h.click_text("Stream beenden");
         assert!(share.is_closed() && h.app.share.is_none());
+    }
+
+    #[test]
+    fn a_click_enlarges_one_of_several_previews() {
+        let mut h = Harness::new(0);
+        let share = Share::for_test(h.app.rt.handle());
+        while !share.status().ready {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let picture = |number| PictureStatus { number, name: format!("Monitor {number}"), ..Default::default() };
+        let pictures = [picture(1), picture(2)];
+        let ctx = h.ctx.clone();
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events| {
+            app.previewed.clear();
+            time += 0.05;
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, SIZE));
+            let input = RawInput { screen_rect, time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| app.previews(ui, &share, &pictures));
+            app.previewed.clone()
+        };
+        let mut click = |app: &mut App, pos| {
+            frame(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let modifiers = Default::default();
+                frame(app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }]);
+            }
+            frame(app, vec![])
+        };
+        // On the free space below.
+        assert_eq!(click(&mut h.app, pos2(750.0, 590.0)), [1, 2]);
+        assert_eq!(click(&mut h.app, pos2(750.0, 100.0)), [2]);
+        assert_eq!(click(&mut h.app, pos2(100.0, 100.0)), [1, 2]);
+        // The enlarged one is gone.
+        h.app.preview_zoomed = Some(7);
+        assert_eq!(click(&mut h.app, pos2(750.0, 590.0)), [1, 2]);
+        share.wait_for_end();
     }
 
     #[test]

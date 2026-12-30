@@ -17,7 +17,7 @@ run() {
 }
 show() {
   gst-launch-1.0 -q videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width=$2,height=$3,framerate=20/1 \
-    ! pipewiresink mode=provide stream-properties="p,node.name=$1,media.class=Video/Source" &
+    ! pipewiresink mode=provide stream-properties="p,node.name=$1,media.name=kwin-screencast-test.$1,media.class=Video/Source" &
 }
 id_of() { pw-cli info "$1" | sed -n 's/^\s*id: //p'; }
 picture() {

@@ -104,6 +104,8 @@ run() {
   echo "exit $?" >> "$out/size.txt"
   timeout 80 "$tests" several_pictures_come --ignored --nocapture > "$out/several.txt" 2>&1
   echo "exit $?" >> "$out/several.txt"
+  timeout 80 "$tests" the_host_sees_a_preview --ignored --nocapture > "$out/preview.txt" 2>&1
+  echo "exit $?" >> "$out/preview.txt"
 }
 export -f run tone host fail peaks
 export bin out tests
@@ -132,4 +134,5 @@ between watch-rest.txt 0 0.01 || fail "Ein ausgelassener Kanal ist im Stream zu 
 grep -q "1 passed" "$out/live.txt" && grep -q "^exit 0" "$out/live.txt" || fail "Änderungen im laufenden Stream"
 grep -q "1 passed" "$out/size.txt" && grep -q "^exit 0" "$out/size.txt" || fail "Auflösung bei mehreren Zuschauern"
 grep -q "1 passed" "$out/several.txt" && grep -q "^exit 0" "$out/several.txt" || fail "Mehrere Bilder gleichzeitig"
+grep -q "1 passed" "$out/preview.txt" && grep -q "^exit 0" "$out/preview.txt" || fail "Vorschau"
 echo "OK: ${fps} fps, Musik übertragen, Discord und gewählte Programme ausgelassen"

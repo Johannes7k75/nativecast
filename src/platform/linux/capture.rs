@@ -4,7 +4,7 @@
 //! NVENC (NVIDIA), then software encoders. With VA-API and NVENC the frames
 //! are imported as DMA-BUFs and never touch system memory.
 
-use super::{Target, has_elements, pipeline_error, set_property};
+use super::{Target, has_elements, names, pipeline_error, set_property};
 use crate::{
     media::VideoPacket,
     platform::{Limit, Source, SourceId, VideoConfig, VideoCtl, VideoSink},
@@ -37,6 +37,7 @@ pub enum Capture {
         portal: Arc<Portal>,
         node: u32,
         target: Target,
+        name: Option<String>,
         restore_token: Option<String>,
     },
     TestPattern(u32),
@@ -58,9 +59,12 @@ impl Capture {
         }
     }
 
-    /// The portal does not tell what was chosen.
+    /// What viewers read.
     pub fn name(&self) -> Option<String> {
-        None
+        match self {
+            Self::Portal { name, .. } => name.clone(),
+            Self::TestPattern(_) => None,
+        }
     }
 }
 
@@ -145,13 +149,31 @@ pub async fn open_source(id: SourceId, remember: Option<&str>) -> Result<Vec<Cap
         .response()
         .map_err(|_| anyhow!("Auswahl abgebrochen"))?;
     ensure!(!streams.streams().is_empty(), "Keine Quelle ausgewählt");
-    let capture = |stream: &Stream| Capture::Portal {
+    let names = timed("names", names_of(streams.streams())).await;
+    let capture = |(stream, name): (&Stream, Option<String>)| Capture::Portal {
         portal: portal.clone(),
         node: stream.pipe_wire_node_id(),
         target: Target { position: stream.position(), window: stream.source_type() == Some(SourceType::WINDOW) },
+        name,
         restore_token: streams.restore_token().map(str::to_owned),
     };
-    Ok(streams.streams().iter().map(capture).collect())
+    Ok(streams.streams().iter().zip(names).map(capture).collect())
+}
+
+/// Sharing works without them, so nothing here may stop it.
+async fn names_of(streams: &[Stream]) -> Vec<Option<String>> {
+    let hint = |stream: &Stream| names::Hint {
+        node: stream.pipe_wire_node_id(),
+        window: stream.source_type().map(|t| t == SourceType::WINDOW),
+        position: stream.position(),
+        mapping_id: stream.mapping_id().map(str::to_owned),
+    };
+    let hints: Vec<_> = streams.iter().map(hint).collect();
+    let find = tokio::task::spawn_blocking(move || names::find(&hints));
+    match timeout(Duration::from_secs(1), find).await {
+        Ok(Ok(names)) => names,
+        _ => vec![None; streams.len()],
+    }
 }
 
 struct Candidate {
@@ -527,7 +549,8 @@ mod tests {
     fn one_session_has_two_pictures() {
         let rt = crate::runtime();
         let captures = rt.block_on(open_source(SourceId::Portal, None)).unwrap();
-        assert_eq!(captures.len(), 2);
+        let names: Vec<_> = captures.iter().map(Capture::name).collect();
+        assert_eq!(names, ["test.first", "test.second"].map(|n| Some(n.to_owned())));
         let logs = [0, 1].map(|_| Arc::new(Log::default()));
         let ctls = [0, 1].map(|_| VideoCtl::default());
         std::thread::scope(|s| {

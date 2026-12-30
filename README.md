@@ -14,7 +14,7 @@
 - **Direkt von PC zu PC**: Ende-zu-Ende verschlüsselt, ohne Account, Port-Forwarding oder eigenen Server.
 - **Mehrere Bildschirme gleichzeitig**: bis zu vier Monitore und Fenster, zum Beispiel das Spiel auf dem einen und die Serie auf dem anderen.
 - **Eigener Code für jeden Freund**: Du legst einzeln fest, wer zuschauen und steuern darf, und kannst jeden Code jederzeit erneuern.
-- **Sparsam**: Aufnahme und H.264-Encoding laufen auf der Grafikkarte, und nur solange jemand zuschaut. Beim Testen brauchte der Host für 1080p60 rund 12 % eines CPU-Kerns und 85 MB RAM (Windows, AMD-Grafikkarte).
+- **Sparsam**: Aufnahme und H.264-Encoding laufen auf der Grafikkarte, und nur solange jemand zuschaut oder die Vorschau offen ist. Beim Testen brauchte der Host für 1080p60 rund 12 % eines CPU-Kerns und 85 MB RAM (Windows, AMD-Grafikkarte).
 - **Ton nach Wahl**: alles außer Discord, nur bestimmte Programme oder alles außer bestimmten Programmen, unter Linux auch einzelne Kanäle virtueller Mischpulte.
 - **Profile**: Bild, Ton, Bildrate und Qualität unter einem eigenen Namen speichern.
 - **Beides gleichzeitig**: selbst streamen und einen oder mehrere Streams anschauen.
@@ -64,9 +64,15 @@ Unter **Bild** lassen sich bis zu vier Monitore und Fenster anhaken, auch währe
 Zuschauer sehen die Bilder neben- oder untereinander, je nachdem, wie sie größer werden. Ein Klick vergrößert eines davon, ein weiterer zeigt wieder alle. In der Leiste unten lässt sich auch gezielt eines auswählen.
 
 - Die Qualität gilt für jedes Bild. Zwei Bilder mit 15 Mbit/s brauchen also 30 Mbit/s Upload je Zuschauer.
-- Ein Bild, das gerade niemand ansieht, wird weder encodiert noch übertragen.
+- Ein Bild, das gerade niemand ansieht, wird nicht übertragen und ohne Vorschau auch nicht encodiert.
 - Den Ton gibt es nur einmal, für alle Bilder zusammen.
 - Zuschauer mit Version 0.3 oder älter sehen nur das erste Bild.
+
+### Sehen, was übertragen wird
+
+Läuft der Stream, stehen unter **Du überträgst** alle Bilder mit Namen, und ob sie gerade jemand sieht. **Vorschau zeigen** blendet sie so ein, wie sie bei deinen Freunden ankommen, auch wenn noch niemand zuschaut. Bei mehreren Bildern vergrößert ein Klick eines davon. Solange die Vorschau zu sehen ist, arbeitet dafür auch der Encoder.
+
+Unter Linux heißt ein Monitor nach Modell und Anschluss, zum Beispiel „AOC Q32G1WG4 (DP-1)“. Bei Fenstern verrät nur KDE, zu welchem Programm sie gehören, und auch das nicht immer; sonst steht dort „Fenster“. Zuschauer sehen diese Namen, wenn mehrere Bilder übertragen werden.
 
 ### Während des Streams ändern
 

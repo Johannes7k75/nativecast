@@ -11,6 +11,7 @@ mod instance;
 mod media;
 mod net;
 mod platform;
+mod preview;
 mod profile;
 mod proto;
 mod remote;
