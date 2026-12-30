@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use iroh::{
-    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{Connection, Incoming, QuicTransportConfig, QuicTransportConfigBuilder, VarInt, presets},
 };
 use noq_proto::congestion::Bbr3Config;
@@ -31,7 +31,66 @@ pub struct Node {
     pub friends: Arc<Friends>,
     pub name: Mutex<String>,
     share: Mutex<Option<Arc<Share>>>,
-    web_url: watch::Sender<String>,
+    page: watch::Sender<Page>,
+    /// What to tell viewers about our own relay, while we can be reached there.
+    offer: Mutex<Option<OwnRelay>>,
+    /// For streams that come through the relay of their host.
+    through_relay: tokio::sync::Mutex<Option<(OwnRelay, Endpoint)>>,
+}
+
+/// The user's page for viewers in the browser. Its relay has the same address.
+#[derive(Clone, Default, PartialEq)]
+pub struct Page {
+    /// As typed, or empty.
+    pub url: String,
+    /// What the relay wants to see, or empty.
+    pub key: String,
+}
+
+impl Page {
+    pub fn load(cfg: &Config) -> Self {
+        let get = |key| cfg.get(key).unwrap_or_default().to_owned();
+        Self { url: get("web_url"), key: get("relay_key") }
+    }
+
+    pub fn save(&self, cfg: &mut Config) {
+        cfg.set("web_url", &self.url);
+        cfg.set("relay_key", &self.key);
+    }
+}
+
+/// A relay that belongs to a host, and the key for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnRelay {
+    url: RelayUrl,
+    key: String,
+}
+
+impl OwnRelay {
+    fn new(url: &str, key: &str) -> Result<Self> {
+        Ok(Self { url: url.parse()?, key: key.trim().to_owned() })
+    }
+
+    fn message(&self) -> Vec<u8> {
+        proto::message(proto::OWN_RELAY, format!("{}\n{}", self.url, self.key).as_bytes())
+    }
+
+    /// Reads what a host says. Nobody gets to call programs in our own network.
+    pub fn parse(content: &[u8]) -> Option<Self> {
+        let (url, key) = std::str::from_utf8(content).ok()?.split_once('\n')?;
+        let relay = Self::new(url, key).ok()?;
+        (relay.url.scheme() == "https" || only_relays()).then_some(relay)
+    }
+
+    fn config(&self) -> RelayConfig {
+        let config = RelayConfig::new(self.url.clone(), None);
+        if self.key.is_empty() { config } else { config.with_auth_token(&self.key) }
+    }
+}
+
+/// For tests: behaves as if there was no direct way to any host.
+pub fn only_relays() -> bool {
+    std::env::var_os("NATIVECAST_ONLY_RELAYS").is_some()
 }
 
 /// Loads the persistent identity, so that the codes stay the same, and
@@ -68,8 +127,7 @@ fn new_identity() -> [u8; 48] {
 }
 
 impl Node {
-    /// `web_url` is the address of the page for viewers in the browser, or empty.
-    pub async fn start(secret: SecretKey, friends: Arc<Friends>, name: String, web_url: String) -> Result<Arc<Self>> {
+    pub async fn start(secret: SecretKey, friends: Arc<Friends>, name: String, page: Page) -> Result<Arc<Self>> {
         let ep = Endpoint::builder(presets::N0)
             .secret_key(secret)
             // The first one that the viewer knows as well is used.
@@ -83,7 +141,9 @@ impl Node {
             friends,
             name: Mutex::new(name),
             share: Mutex::new(None),
-            web_url: watch::Sender::new(web_url),
+            page: watch::Sender::new(page),
+            offer: Default::default(),
+            through_relay: Default::default(),
         });
         tokio::spawn(accept_loop(node.clone(), node.ep.clone(), false));
         tokio::spawn(own_relay_loop(node.clone()));
@@ -101,13 +161,37 @@ impl Node {
         }
     }
 
-    pub fn set_web_url(&self, url: &str) {
-        self.web_url.send_if_modified(|old| {
-            old != url && {
-                *old = url.to_owned();
-                true
-            }
+    pub fn set_page(&self, page: Page) {
+        self.page.send_if_modified(|old| {
+            let changed = *old != page;
+            *old = page;
+            changed
         });
+    }
+
+    /// Calls a host through its own relay.
+    pub async fn call_through(&self, relay: &OwnRelay, host: EndpointId) -> Result<Connection> {
+        let ep = {
+            // A separate one, because the main one already knows other ways to the
+            // host, and those lead to a different endpoint there.
+            let mut used = self.through_relay.lock().await;
+            match &*used {
+                Some((known, ep)) if known == relay => ep.clone(),
+                _ => {
+                    let map = RelayMap::from_iter([relay.config()]);
+                    let mut builder = Endpoint::builder(presets::Minimal)
+                        .transport_config(transport(1_500_000)?.build())
+                        .relay_mode(RelayMode::Custom(map));
+                    if only_relays() {
+                        builder = builder.clear_ip_transports();
+                    }
+                    let ep = builder.bind().await?;
+                    *used = Some((relay.clone(), ep.clone()));
+                    ep
+                }
+            }
+        };
+        Ok(ep.connect(EndpointAddr::new(host).with_relay_url(relay.url.clone()), ALPN).await?)
     }
 
     /// Replaces the active share; the previous one is stopped.
@@ -127,7 +211,7 @@ impl Node {
     /// A new one with a single friend called Kim.
     pub fn for_test(rt: &tokio::runtime::Runtime, name: &str) -> Arc<Self> {
         let friends = Friends::new(vec![Friend::new("Kim".into())]);
-        rt.block_on(Self::start(SecretKey::generate(), friends, name.into(), String::new())).unwrap()
+        rt.block_on(Self::start(SecretKey::generate(), friends, name.into(), Page::default())).unwrap()
     }
 
     #[cfg_attr(windows, allow(dead_code))]
@@ -148,40 +232,54 @@ fn transport(window: u64) -> Result<QuicTransportConfigBuilder> {
 /// The environment variable `NATIVECAST_LOCAL_PAGE` replaces it.
 const LOCAL_PAGE: &str = "http://localhost:8080";
 
-/// Listens on the relay that belongs to the user's page, for browsers without a
-/// direct path. It has an endpoint of its own, because the main one only stays
+/// Listens on the relay that belongs to the user's page, for viewers without a
+/// direct way. It has an endpoint of its own, because the main one only stays
 /// connected to a single relay, and other viewers do not know this one.
 async fn own_relay_loop(node: Arc<Node>) {
-    let mut urls = node.web_url.subscribe();
+    let mut pages = node.page.subscribe();
     loop {
-        let page = web::page_url(&urls.borrow_and_update());
+        let page = pages.borrow_and_update().clone();
         let listen = async {
-            let Some(page) = page else { return std::future::pending().await };
-            match own_relay_endpoint(&node, &page).await {
-                Ok(ep) => accept_loop(node.clone(), ep, true).await,
-                Err(e) => eprintln!("Eigenes Relay: {e:#}"),
+            let Some(url) = web::page_url(&page.url) else { return std::future::pending().await };
+            let result = async {
+                let relay = OwnRelay::new(&url, &page.key)?;
+                let ep = own_relay_endpoint(&node, &relay).await?;
+                let offer = async {
+                    ep.online().await;
+                    *node.offer.lock().unwrap() = Some(relay);
+                    std::future::pending::<()>().await
+                };
+                tokio::select! {
+                    () = offer => {}
+                    () = accept_loop(node.clone(), ep.clone(), true) => {}
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = result.await {
+                eprintln!("Eigenes Relay: {e:#}");
             }
             std::future::pending().await
         };
         tokio::select! {
             () = listen => {}
-            r = urls.changed() => if r.is_err() { return },
+            r = pages.changed() => if r.is_err() { return },
         }
+        *node.offer.lock().unwrap() = None;
     }
 }
 
-async fn own_relay_endpoint(node: &Node, page: &str) -> Result<Endpoint> {
+async fn own_relay_endpoint(node: &Node, relay: &OwnRelay) -> Result<Endpoint> {
     // The nearest one wins. The way through the internet and back would take the
     // stream through our own line twice.
     let local = std::env::var("NATIVECAST_LOCAL_PAGE").unwrap_or_else(|_| LOCAL_PAGE.to_owned());
-    let relays = [local.as_str(), page].into_iter().map(|url| Ok(RelayConfig::new(url.parse::<RelayUrl>()?, None)));
-    let relays: RelayMap = relays.collect::<Result<Vec<_>>>()?.into_iter().collect();
+    let relays = [OwnRelay::new(&local, &relay.key)?, relay.clone()];
+    let relays = RelayMap::from_iter(relays.iter().map(OwnRelay::config));
     // Relays never lose anything, they let it pile up. So the delay has to tell
     // how much fits through, not the losses.
     let transport = transport(400_000)?.congestion_controller_factory(Arc::new(Bbr3Config::default())).build();
     Endpoint::builder(presets::Minimal)
         .secret_key(node.ep.secret_key().clone())
-        .alpns([web::ALPN, web::ALPN_1].map(<[u8]>::to_vec).into())
+        .alpns([ALPN, web::ALPN, web::ALPN_1].map(<[u8]>::to_vec).into())
         .transport_config(transport)
         .relay_mode(RelayMode::Custom(relays))
         .bind()
@@ -220,11 +318,19 @@ async fn handle_incoming(node: Arc<Node>, incoming: Incoming, own_relay: bool) -
     }
     let own_name = node.name.lock().unwrap().clone();
     proto::write_welcome(&mut send, &own_name).await?;
+    let offer = node.offer.lock().unwrap().clone();
+    if let Some(relay) = offer
+        && !own_relay
+        && [ALPN, web::ALPN].contains(&conn.alpn())
+    {
+        send.write_all(&relay.message()).await?;
+    }
     if [web::ALPN, web::ALPN_1].contains(&conn.alpn()) {
         let fallback = if own_relay { Path::OwnRelay } else { Path::WebRelay };
         web::serve(share, conn, guest, send, recv, fallback).await;
     } else {
-        share.serve(conn, guest, send, recv).await;
+        let path = if own_relay { Path::OwnRelay } else { Path::Iroh };
+        share.serve(conn, guest, send, recv, path).await;
     }
     Ok(())
 }
@@ -239,7 +345,15 @@ pub fn path_info(conn: &Connection) -> (bool, u32) {
 /// Says goodbye to all peers so they notice right away.
 pub fn close(rt: &tokio::runtime::Runtime, node: &Node) {
     node.set_share(None);
-    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), node.ep.close()).await });
+    let _ = rt.block_on(async {
+        let through_relay = async {
+            if let Some((_, ep)) = node.through_relay.lock().await.take() {
+                ep.close().await;
+            }
+        };
+        let all = async { tokio::join!(node.ep.close(), through_relay) };
+        tokio::time::timeout(Duration::from_secs(1), all).await
+    });
 }
 
 #[cfg(test)]
@@ -272,6 +386,18 @@ mod tests {
         // Once it is removed, it does not come back.
         friends::save(&mut cfg, &[]);
         assert!(load_identity(&mut cfg).1.is_empty());
+    }
+
+    #[test]
+    fn hosts_tell_viewers_about_their_relay() {
+        let relay = OwnRelay::new("https://cast.example.com", " key ").unwrap();
+        // One byte for the kind and two for the length come first.
+        assert_eq!(OwnRelay::parse(&relay.message()[3..]), Some(relay));
+        let open = OwnRelay::parse(b"https://cast.example.com/\n").unwrap();
+        assert!(open.key.is_empty());
+        for bad in [&b"http://192.168.0.1/\nkey"[..], b"https://cast.example.com", b"nonsense\nkey", b"\xff\n", b""] {
+            assert_eq!(OwnRelay::parse(bad), None);
+        }
     }
 
     #[test]

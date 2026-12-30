@@ -13,6 +13,7 @@ services:
       # that takes care of HTTPS it is ":80".
       SITE_ADDRESS: ${SITE_ADDRESS:?Bitte in .env eintragen, zum Beispiel cast.example.com}
       RELAY: relay:3340
+      RELAY_LOCKED: ${RELAY_KEY:+yes}
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
@@ -30,11 +31,13 @@ services:
         target: /relay.toml
 
 configs:
-  # The same as relay.toml.
+  # The same as relay.toml, and a key that viewers and streamers need if there is
+  # one in .env. Without it, anybody could use the relay for anything.
   relay:
     content: |
       http_bind_addr = "[::]:3340"
       enable_metrics = false
+      ${RELAY_KEY:+access.shared_token = ["$RELAY_KEY"]}
 
 volumes:
   caddy:

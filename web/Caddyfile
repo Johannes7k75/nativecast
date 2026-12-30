@@ -8,6 +8,8 @@
 	rewrite @stream /index.html
 	@relay path /relay /ping
 	reverse_proxy @relay {$RELAY:127.0.0.1:3340}
+	# Tells the page not to try the relay before it knows the key.
+	header /ping X-Relay-Locked {$RELAY_LOCKED:no}
 	header {
 		Cache-Control no-cache
 		Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src data:; connect-src 'self' https: wss:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"

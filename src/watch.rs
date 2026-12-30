@@ -3,7 +3,7 @@
 use crate::{
     clock::now_us,
     media::{AudioPacket, Frame, VideoPacket},
-    net::{self, CLOSE_DENIED, CLOSE_OFFLINE, CLOSE_PAUSED, Node},
+    net::{self, CLOSE_DENIED, CLOSE_OFFLINE, CLOSE_PAUSED, Node, OwnRelay},
     platform::{self, Decoder, Limit},
     proto::{self, ALPN, ALPN_1, ShareCode, Wish},
     remote::Controller,
@@ -34,6 +34,10 @@ const DECODE_LEAD_US: u64 = 40_000;
 const MIN_DELAY_US: i64 = 150_000;
 /// Remote control has to react quickly, that is worth an occasional hiccup.
 const CONTROL_DELAY_US: i64 = 70_000;
+/// How long to look for a direct way before the relay of the host is used.
+const FIND_DIRECT: Duration = Duration::from_secs(4);
+const CALL_RELAY: Duration = Duration::from_secs(8);
+const RETRY_RELAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum WatchStatus {
@@ -252,7 +256,6 @@ pub async fn run(watch: Arc<Watch>, node: Arc<Node>) {
                 return;
             }
             Err(e) => WatchStatus::Waiting(format!("{e:#}")),
-            Ok(()) => WatchStatus::Waiting("Verbindung getrennt".into()),
         };
         watch.pictures.lock().unwrap().clear();
         watch.set_status(status);
@@ -290,7 +293,7 @@ fn explain(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-async fn session(watch: &Arc<Watch>, node: &Node) -> Result<()> {
+async fn session(watch: &Arc<Watch>, node: &Node) -> Result<std::convert::Infallible> {
     let connect = async {
         let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_1.to_vec()]);
         anyhow::Ok(node.ep.connect_with_opts(watch.code.id, ALPN, options).await?.await?)
@@ -299,9 +302,31 @@ async fn session(watch: &Arc<Watch>, node: &Node) -> Result<()> {
         .await
         .context("Host nicht erreichbar")?
         .map_err(|_| anyhow!("Host nicht erreichbar"))?;
-    // Closes the connection on every exit path, including cancellation.
-    let _guard = CloseGuard(conn.clone());
-    play(watch, node, &conn).await.map_err(|e| explain(&conn, e))
+    let mut conn = conn;
+    loop {
+        // Closes the connection on every exit path, including cancellation.
+        let _guard = CloseGuard(conn.clone());
+        conn = play(watch, node, &conn).await.map_err(|e| explain(&conn, e))?;
+    }
+}
+
+/// Finishes with a better connection to the same host, if there is no direct
+/// way and it has a relay of its own.
+async fn change_way(watch: &Watch, node: &Node, conn: &Connection, relay: oneshot::Receiver<OwnRelay>) -> Connection {
+    let Ok(relay) = relay.await else { return std::future::pending().await };
+    let mut pause = FIND_DIRECT;
+    loop {
+        sleep(pause).await;
+        if !net::path_info(conn).0 && !net::only_relays() {
+            continue;
+        }
+        match timeout(CALL_RELAY, node.call_through(&relay, watch.code.id)).await {
+            Ok(Ok(better)) => return better,
+            Ok(Err(e)) => eprintln!("Relay des Hosts: {e:#}"),
+            Err(_) => eprintln!("Relay des Hosts: keine Antwort"),
+        }
+        pause = RETRY_RELAY;
+    }
 }
 
 struct CloseGuard(Connection);
@@ -312,7 +337,8 @@ impl Drop for CloseGuard {
     }
 }
 
-async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> {
+/// Returns a better connection once there is one.
+async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<Connection> {
     let numbered = conn.alpn() == ALPN;
     let (mut control, mut recv) = conn.open_bi().await?;
     let own_name = node.name.lock().unwrap().clone();
@@ -338,7 +364,9 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
         spawn_thread("audio", move || audio_loop(audio_rx, &watch, &clock));
     }
 
+    let (offer, offered) = oneshot::channel();
     let messages = async {
+        let mut offer = Some(offer);
         if !numbered {
             // Older hosts never send any.
             std::future::pending::<()>().await;
@@ -347,6 +375,11 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
             let (kind, content) = proto::read_message(&mut recv).await?;
             if kind == proto::PICTURES {
                 feeds.update(proto::parse_pictures(&content));
+            }
+            if kind == proto::OWN_RELAY
+                && let (Some(relay), Some(offer)) = (OwnRelay::parse(&content), offer.take())
+            {
+                let _ = offer.send(relay);
             }
         }
     };
@@ -423,8 +456,9 @@ async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<()> 
         r = receive => r,
         r = messages => r,
         r = requests => r,
-        r = remote_control => r,
-        _ = measure => Ok(()),
+        r = remote_control => Err(r.err().unwrap_or_else(|| anyhow!("Verbindung getrennt"))),
+        better = change_way(watch, node, conn, offered) => Ok(better),
+        () = measure => unreachable!(),
         e = conn.closed() => Err(e.into()),
     }
 }

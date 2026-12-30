@@ -9,6 +9,7 @@ const DIRECT_TIMEOUT = 8000;
 const DIRECT_TIMEOUT_OWN_RELAY = 4000;
 /** If the host is ready just then, it has to hear about the relay before its end closes. */
 const CLOSE_DELAY = 5000;
+const OFFER_TIMEOUT = 1000;
 const MEDIA_HEADER = 13;
 
 /** An encoded picture or piece of sound. `pts` is in µs. */
@@ -23,6 +24,12 @@ export interface Picture {
   /** 0 if the host only knows one, which has no name then. */
   number: number;
   name: string;
+}
+
+/** Address and key of the host's own relay. */
+export interface Offer {
+  url: string;
+  key: string;
 }
 
 export type Path = "direct" | "own-relay" | "relay";
@@ -41,6 +48,9 @@ export class Connection {
   /** Resolves with a keyword that tells why the connection ended. */
   readonly ended: Promise<string>;
   end!: (reason: string) => void;
+  /** Nothing if the host has none. */
+  private offer: Promise<Offer | null>;
+  private onOffer!: (offer: Offer | null) => void;
   private over = false;
   private pc: RTCPeerConnection | null = null;
   private own: string[] = [];
@@ -54,8 +64,11 @@ export class Connection {
     private readonly ownRelay: boolean,
     private readonly onPacket: (picture: number | null, packet: Packet) => void,
     private readonly onPictures: (pictures: Picture[]) => void,
+    /** Whether to rather call again through this relay than to use a public one. */
+    private readonly canChange: (offer: Offer) => boolean,
   ) {
     this.ended = new Promise((resolve) => (this.end = resolve));
+    this.offer = new Promise((resolve) => (this.onOffer = resolve));
     this.ended.then(() => (this.over = true));
     session.closed().then(this.end);
   }
@@ -82,12 +95,25 @@ export class Connection {
   async open(allowDirect = true): Promise<Path | null> {
     this.session.listen((kind: string, body: string) => {
       if (kind === "P") this.onPictures(parsePictures(body));
+      else if (kind === "Y") {
+        const [url = "", key = ""] = body.split("\n");
+        this.onOffer({ url, key });
+      }
       else this.onAnswer(kind, body);
     });
     if (!this.session.numbered) this.onPictures([{ number: 0, name: "" }]);
     const ended = this.ended.then(() => false);
     const direct = allowDirect && (await Promise.race([this.openDirect(), ended]).catch((e) => console.warn("WebRTC:", e?.message ?? e)));
     if (this.over) return null;
+    // Comes right after the start, but it may be over before that.
+    if (!direct) setTimeout(() => this.onOffer(null), OFFER_TIMEOUT);
+    const offer = direct ? null : await Promise.race([this.offer, this.ended.then(() => null)]);
+    if (this.over) return null;
+    if (offer && this.canChange(offer)) {
+      this.pc?.close();
+      this.end("change");
+      return null;
+    }
     if (!direct) {
       setTimeout(() => this.pc?.close(), CLOSE_DELAY);
       this.session.receive((picture: number | null, pts: number, key: boolean, data: Uint8Array<ArrayBuffer>) => this.onPacket(picture, { pts, key, data }));
