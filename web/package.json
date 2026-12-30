@@ -6,7 +6,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "check": "tsc",
-    "bundle": "esbuild src/app.ts --bundle --format=esm --target=es2022 --minify --sourcemap --outdir=dist"
+    "bundle": "esbuild src/app.ts src/stats.ts --bundle --format=esm --target=es2022 --minify --sourcemap --outdir=dist"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

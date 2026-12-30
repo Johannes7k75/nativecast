@@ -14,4 +14,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 
 FROM caddy:2-alpine
 COPY web/Caddyfile /etc/caddy/Caddyfile
+COPY web/server /usr/local/bin/
 COPY --from=build /src/web/dist /srv
+ENTRYPOINT ["start.sh"]
+# The same as in the image below, a new entry point clears it.
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

@@ -14,11 +14,15 @@ services:
       SITE_ADDRESS: ${SITE_ADDRESS:?Bitte in .env eintragen, zum Beispiel cast.example.com}
       RELAY: relay:3340
       RELAY_LOCKED: ${RELAY_KEY:+yes}
+      # With a password there is a page about the use of the relay at /stats.
+      STATS_PASSWORD: ${STATS_PASSWORD:-}
+      RELAY_METRICS: relay:9090
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
     volumes:
-      # The certificates. Without them, every update would ask for new ones.
+      # The certificates, every update would ask for new ones without them, and
+      # the history of the relay.
       - caddy:/data
 
   # Carries the stream for browsers that cannot reach the streamer directly.
@@ -31,12 +35,14 @@ services:
         target: /relay.toml
 
 configs:
-  # The same as relay.toml, and a key that viewers and streamers need if there is
+  # Like relay.toml, with counters for /stats, and a key that viewers and streamers need if there is
   # one in .env. Without it, anybody could use the relay for anything.
   relay:
     content: |
       http_bind_addr = "[::]:3340"
-      enable_metrics = false
+      # Only the web server gets there, the port is not open to the outside.
+      enable_metrics = true
+      metrics_bind_addr = "[::]:9090"
       ${RELAY_KEY:+access.shared_token = ["$RELAY_KEY"]}
 
 volumes:
