@@ -193,8 +193,7 @@ fn start_node(rt: &tokio::runtime::Runtime) -> Result<std::sync::Arc<net::Node>>
     let mut cfg = config::Config::load();
     let (secret, friends) = net::load_identity(&mut cfg);
     let name = cfg.get("name").map(str::to_owned).unwrap_or_else(default_name);
-    let web_url = cfg.get("web_url").unwrap_or_default().to_owned();
-    rt.block_on(net::Node::start(secret, Friends::new(friends), name, web_url))
+    rt.block_on(net::Node::start(secret, Friends::new(friends), name, net::Page::load(&cfg)))
 }
 
 /// Finds a friend, or adds somebody new.

@@ -68,8 +68,8 @@ pub struct Client {
 
 #[wasm_bindgen]
 impl Client {
-    /// Uses the relay with the given address, or the public ones.
-    pub async fn start(relay: Option<String>) -> Result<Client, JsError> {
+    /// Uses the relay with the given address, or the public ones. Some want a key.
+    pub async fn start(relay: Option<String>, key: Option<String>) -> Result<Client, JsError> {
         let relay = relay.map(|url| url.parse::<RelayUrl>()).transpose()?;
         let window = if relay.is_some() { OWN_WINDOW } else { PUBLIC_WINDOW };
         let transport = QuicTransportConfig::builder()
@@ -78,8 +78,11 @@ impl Client {
             .keep_alive_interval(Duration::from_secs(2))
             .build();
         let builder = match &relay {
-            Some(url) => Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Custom(RelayMap::from_iter([RelayConfig::new(url.clone(), None)]))),
+            Some(url) => {
+                let config = RelayConfig::new(url.clone(), None);
+                let config = key.into_iter().fold(config, |c, key| c.with_auth_token(key));
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(RelayMap::from_iter([config])))
+            }
             None => Endpoint::builder(presets::N0),
         };
         let ep = builder.transport_config(transport).bind().await.map_err(|e| JsError::new(&format!("{e:#}")))?;

@@ -239,12 +239,19 @@ let playing = false;
 let dismissed = false;
 
 const clients: { own?: Client; public?: Client } = {};
+/** What the relay next to this page wants to see. Hosts tell it to their viewers. */
+let relayKey: string | undefined;
+/** There is no direct way, so do not look for it once more. */
+let skipDirect = false;
 
 /** Reaches the host over the relay next to this page (true), or else over a public one. */
 async function connect(code: string): Promise<[Session, ownRelay: boolean]> {
-  const own = await fetch("/ping", { cache: "no-store", signal: AbortSignal.timeout(PING_TIMEOUT) }).then((r) => r.ok, () => false);
+  const own = await fetch("/ping", { cache: "no-store", signal: AbortSignal.timeout(PING_TIMEOUT) }).then(
+    (r) => r.ok && (relayKey !== undefined || r.headers.get("X-Relay-Locked") !== "yes"),
+    () => false,
+  );
   if (own && !new URLSearchParams(location.search).has("public")) {
-    clients.own ??= await Client.start(location.origin);
+    clients.own ??= await Client.start(location.origin, relayKey);
     const attempt = clients.own.connect(code, viewer);
     const late = new Promise<never>((_, reject) => setTimeout(reject, OWN_RELAY_TIMEOUT, "unreachable"));
     try {
@@ -253,6 +260,7 @@ async function connect(code: string): Promise<[Session, ownRelay: boolean]> {
       attempt.then((session) => session.close(), () => {});
       // Hosts without the address of this page in their settings are not there.
       if (e !== "unreachable") throw e;
+      skipDirect = false;
     }
   }
   clients.public ??= await Client.start();
@@ -286,6 +294,13 @@ async function play(code: string, speaker: Speaker): Promise<string> {
       else view.push(picture, packet);
     },
     (pictures) => view.update(pictures),
+    (offer) => {
+      // Only once, because it may not work.
+      if (ownRelay || !offer.key || offer.key === relayKey || new URL(offer.url).origin !== location.origin) return false;
+      relayKey = offer.key;
+      clients.own = undefined;
+      return (skipDirect = true);
+    },
   );
   rename = (name) => connection.send("M", name);
   pause = () => connection.end("app");
@@ -351,7 +366,8 @@ async function play(code: string, speaker: Speaker): Promise<string> {
   }, 50);
 
   try {
-    const opened = connection.open(!new URLSearchParams(location.search).has("relay"));
+    const opened = connection.open(!skipDirect && !new URLSearchParams(location.search).has("relay"));
+    skipDirect = false;
     opened.then((path) => {
       if (over || !path) return;
       view.setSingle(path === "relay");
@@ -410,7 +426,9 @@ async function watch(code: string | null): Promise<void> {
     if (away) await stay();
     let reason: Reason;
     try {
-      reason = known(await play(code, speaker));
+      const end = await play(code, speaker);
+      if (end === "change") continue;
+      reason = known(end);
     } catch (e) {
       if (typeof e !== "string") console.error(e);
       reason = typeof e === "string" ? known(e) : "network";

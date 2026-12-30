@@ -160,7 +160,7 @@ pub struct App {
     /// Since when we control another computer.
     control: Option<(Arc<Watch>, Instant)>,
     /// Address of the page for viewers without the app.
-    web_url: String,
+    page: net::Page,
     code_input: String,
     code_error: Option<String>,
     tiles: Vec<Tile>,
@@ -281,9 +281,9 @@ impl App {
         app.select_profile(app.cfg.get("last_profile").and_then(|name| profile::find(&app.profiles, name)));
         app.audio_sources = platform::list_audio_sources();
         let (node, ctx, name) = (app.node.clone(), cc.egui_ctx.clone(), app.name.clone());
-        let (friends, web_url) = (app.friends.clone(), app.web_url.clone());
+        let (friends, page) = (app.friends.clone(), app.page.clone());
         app.rt.spawn(async move {
-            let result = Node::start(start.secret, friends, name, web_url).await.map_err(|e| format!("{e:#}"));
+            let result = Node::start(start.secret, friends, name, page).await.map_err(|e| format!("{e:#}"));
             *node.lock().unwrap() = Some(result);
             ctx.request_repaint();
         });
@@ -315,7 +315,7 @@ impl App {
             ask: None,
             name_input: String::new(),
             renew: None,
-            web_url: cfg.get("web_url").unwrap_or_default().to_owned(),
+            page: net::Page::load(&cfg),
             new_source: None,
             seen_opened: 0,
             fps: cfg.get_num("fps").unwrap_or(60).clamp(*FPS.start(), *FPS.end()),
@@ -527,16 +527,27 @@ impl App {
                     }
                 }
             });
-            card(ui, "Zuschauen im Browser", |ui| {
-                ui.weak("Adresse deiner nativecast-Webseite. Damit gibt es für jeden Freund auch einen Link.");
-                let edit = egui::TextEdit::singleline(&mut self.web_url)
+            card(ui, "Eigene Webseite und Relay", |ui| {
+                ui.weak(
+                    "Damit gibt es für jeden Freund auch einen Link für den Browser. Finden Zuschauer keinen \
+                     direkten Weg zu dir, läuft der Stream über dein Relay statt über ein langsames öffentliches.",
+                );
+                let edit = egui::TextEdit::singleline(&mut self.page.url)
                     .hint_text("https://cast.example.com")
                     .char_limit(200)
                     .desired_width(f32::INFINITY);
-                if ui.add(edit).lost_focus() {
-                    self.cfg.set("web_url", self.web_url.trim());
+                let mut done = ui.add(edit).lost_focus();
+                let edit = egui::TextEdit::singleline(&mut self.page.key)
+                    .hint_text("Schlüssel des Relays, falls es einen hat")
+                    .password(true)
+                    .char_limit(200)
+                    .desired_width(f32::INFINITY);
+                done |= ui.add(edit).lost_focus();
+                if done {
+                    self.page = net::Page { url: self.page.url.trim().into(), key: self.page.key.trim().into() };
+                    self.page.save(&mut self.cfg);
                     if let Some(Ok(n)) = &*self.node.lock().unwrap() {
-                        n.set_web_url(self.web_url.trim());
+                        n.set_page(self.page.clone());
                     }
                 }
             });
@@ -753,7 +764,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("Mehr", |ui| {
-                    if let Some(link) = web::link(&self.web_url, &code)
+                    if let Some(link) = web::link(&self.page.url, &code)
                         && ui.button("Link für den Browser kopieren").clicked()
                     {
                         copy = Some(link);

@@ -106,7 +106,7 @@ Unter Linux stehen darunter auch **Kanäle und Ausgabegeräte**, zum Beispiel di
 Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://cast.example.com/t/nc1…`. Die Seite besteht nur aus Dateien. Der Stream läuft wenn möglich nicht über ihren Server, sondern vom Browser direkt zum Streamer (WebRTC, verschlüsselt).
 
 1. Die Seite auf einen Server bringen, siehe [Webseite selbst hosten](#webseite-selbst-hosten).
-2. In der App unter **Zuschauen im Browser** ihre Adresse eintragen. Danach gibt es bei jedem Freund auch **Mehr → Link für den Browser kopieren**.
+2. In der App unter **Eigene Webseite und Relay** ihre Adresse eintragen. Danach gibt es bei jedem Freund auch **Mehr → Link für den Browser kopieren**.
 
 - Browser: aktuelle Versionen von Chrome, Edge und Firefox. Safari ist nicht getestet.
 - Niemand muss sich anmelden oder einen Namen eingeben. Zuschauer heißen zuerst zum Beispiel „Gast 123“ und können ihren Namen unten links ändern, auch während des Streams.
@@ -117,7 +117,8 @@ Mit einer eigenen kleinen Webseite reicht zum Zuschauen ein Link wie `https://ca
 - Gehen unterwegs Pakete verloren, etwa im WLAN, sinkt die Qualität. Im Test blieben bei 0,1 % Verlust noch etwa 5 bis 10 Mbit/s. Das gilt dann für alle, denn es gibt nur eine Bitrate für alle Zuschauer.
 - Manche Netze lassen keine direkte Verbindung zu, zum Beispiel in Firmen oder im Mobilfunk. Dann läuft der Stream über das Relay neben der Webseite, weiterhin Ende zu Ende verschlüsselt. Seine Geschwindigkeit hängt vom Server ab. nativecast findet es über die eingetragene Adresse.
 - Ohne eigenes Relay bleibt nur ein öffentliches von iroh. Das reicht für etwa 0,3 Mbit/s, das Bild ist dann sehr unscharf.
-- Das Relay ist nicht auf nativecast beschränkt: Wer die Adresse kennt, könnte auch andere iroh-Verbindungen darüber leiten.
+- Auch Zuschauer in der App nutzen dieses Relay, wenn sie nach ein paar Sekunden keinen direkten Weg gefunden haben. Die Adresse erfahren sie beim Verbinden von nativecast; Codes und Links bleiben gleich.
+- Ohne Schlüssel kann jeder, der die Adresse kennt, auch andere iroh-Verbindungen über das Relay leiten. Dagegen hilft ein [Schlüssel](#relay-mit-schlüssel).
 
 ### Webseite selbst hosten
 
@@ -139,6 +140,21 @@ Das HTTPS-Zertifikat holt sich die Seite selbst. Beim ersten Start dauert das ei
 - Aktualisieren: `docker compose -f compose.server.yml pull` und danach noch einmal `up -d` wie oben.
 - Eine bestimmte Version statt der neuesten: `VERSION=0.5.0` in der `.env`.
 - Läuft der Stream über das Relay, geht er durch den Server: bei jedem Zuschauer einmal hinein und einmal hinaus. Mit 15 Mbit/s sind das rund 13,5 GB pro Stunde.
+
+#### Relay mit Schlüssel
+
+Mit einem Schlüssel nimmt das Relay nur noch Streamer an, die ihn kennen, und deren Zuschauer. Er kommt auf dem Server in die `.env`:
+
+```sh
+echo "RELAY_KEY=$(openssl rand -hex 32)" >> .env
+docker compose -f compose.server.yml up -d
+```
+
+Jeder, der über dieses Relay streamt, trägt ihn in nativecast unter „Eigene Webseite und Relay“ ein. Zuschauer brauchen nichts einzustellen: nativecast gibt ihnen den Schlüssel verschlüsselt weiter, aber nur, wenn ihr Code gilt.
+
+- Streamer und Zuschauer in der App brauchen dafür eine Version, die Schlüssel kennt. Ältere nehmen weiter den direkten Weg oder ein öffentliches Relay. Auch die `compose.server.yml` und das Image auf dem Server müssen aktuell sein.
+- Wer einmal zuschauen durfte, könnte den Schlüssel auslesen. Ein neuer in der `.env` und bei den Streamern sperrt den alten aus.
+- Browser können ihn nur in der Adresse `/relay?token=…` mitschicken. Ein Proxy davor sollte diese Aufrufe nicht protokollieren.
 
 #### Hinter einem vorhandenen Reverse Proxy
 
@@ -243,8 +259,8 @@ Findet die App keinen Encoder auf der Grafikkarte, rechnet der Prozessor. Das ko
 
 ## Verbindung und Privatsphäre
 
-- Die Verbindung läuft über [iroh](https://iroh.computer) (QUIC). Klappt der direkte Weg nicht, geht der Stream über öffentliche Relays des iroh-Projekts. Die App zeigt dann „über Relay“ an.
-- Relays können nicht mitlesen. Sie sind aber gedrosselt und werden mit vielen anderen geteilt, der Stream kann dort also langsamer sein.
+- Die Verbindung läuft über [iroh](https://iroh.computer) (QUIC). Klappt der direkte Weg nicht, geht der Stream über das eigene Relay des Streamers oder, wenn er keines hat, über öffentliche des iroh-Projekts. Die App zeigt dann „über Relay“ an.
+- Relays können nicht mitlesen. Die öffentlichen sind aber gedrosselt und werden mit vielen anderen geteilt, der Stream kann dort also langsamer sein.
 - Wie bei jeder direkten Verbindung sehen Host und Zuschauer gegenseitig ihre IP-Adresse.
 - Beim Start und alle 12 Stunden fragt die App bei GitHub nach, ob es eine neue Version gibt. GitHub sieht dabei deine IP-Adresse. Unter **Programm** lässt sich das ausschalten.
 - **Ein Code ist der Schlüssel zu deinem Stream.** Wer ihn hat, darf alles, was du diesem Freund erlaubt hast. Ist er in falsche Hände geraten, gib dem Freund einen neuen. Mit dem alten lässt sich dann höchstens noch feststellen, ob nativecast bei dir läuft und welche IP-Adresse du hast.

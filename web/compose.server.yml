@@ -13,6 +13,7 @@ services:
       # that takes care of HTTPS it is ":80".
       SITE_ADDRESS: ${SITE_ADDRESS:?Bitte in .env eintragen, zum Beispiel cast.example.com}
       RELAY: relay:3340
+      RELAY_LOCKED: ${RELAY_KEY:+yes}
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
@@ -25,16 +26,22 @@ services:
     image: n0computer/iroh-relay:v1.7.0
     command: --config-path /relay.toml
     restart: unless-stopped
+    labels:
+      # Compose does not notice changes of the file below. This way it starts the
+      # relay again after RELAY_KEY has changed, which would stay open otherwise.
+      nativecast.relay-key: ${RELAY_KEY:-}
     configs:
       - source: relay
         target: /relay.toml
 
 configs:
-  # The same as relay.toml.
+  # The same as relay.toml, and a key that viewers and streamers need if there is
+  # one in .env. Without it, anybody could use the relay for anything.
   relay:
     content: |
       http_bind_addr = "[::]:3340"
       enable_metrics = false
+      ${RELAY_KEY:+access.shared_token = ["$RELAY_KEY"]}
 
 volumes:
   caddy:

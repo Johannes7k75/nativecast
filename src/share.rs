@@ -145,7 +145,7 @@ impl Picture {
 pub enum Path {
     /// Desktop viewer.
     Iroh,
-    /// Browser on the user's own relay.
+    /// Any viewer on the user's own relay.
     OwnRelay,
     /// Browser that is connected directly, bypassing iroh.
     WebDirect,
@@ -477,9 +477,10 @@ impl Share {
         guest: Guest,
         mut send: SendStream,
         mut control: RecvStream,
+        path: Path,
     ) {
         let numbered = conn.alpn() == proto::ALPN;
-        let (viewer, audio) = self.join(&conn, guest.clone(), Path::Iroh, numbered);
+        let (viewer, audio) = self.join(&conn, guest.clone(), path, numbered);
         let wishes = async {
             while let Ok(wish) = Wish::read(&mut control, numbered).await {
                 self.wish(&viewer, wish);
@@ -518,7 +519,7 @@ impl Share {
         let (audio, audio_rx) = mpsc::channel(100);
         // Pages say what they want as soon as they know the list. Some of them can
         // only take one picture.
-        let sizes = if numbered && path != Path::Iroh { vec![(0, None)] } else { vec![] };
+        let sizes = if conn.alpn() == crate::web::ALPN { vec![(0, None)] } else { vec![] };
         let viewer = Arc::new(Viewer {
             guest,
             conn: conn.clone(),
