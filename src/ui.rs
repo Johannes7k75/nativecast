@@ -784,12 +784,28 @@ impl App {
         {
             ui.colored_label(WARN, e);
         }
+        ui.horizontal(|ui| {
+            // One is enough, everybody can have it.
+            if !list.iter().any(|f| f.temporary) {
+                let hint = "Für mehrere Leute auf einmal, zum Beispiel in einem Call. \
+                            Er gilt, bis du nativecast beendest oder den Eintrag entfernst.";
+                if ui.button("Code bis zum Neustart kopieren").on_hover_text(hint).clicked() {
+                    let new = Friend::temporary(&list);
+                    ui.ctx().copy_text(ShareCode { id: self.id, token: new.token }.to_string());
+                    ui.ctx().request_repaint_after(Duration::from_secs(2));
+                    self.copied = Some((new.token, Instant::now()));
+                    list.push(new);
+                }
+            }
+            if self.ask_friend != Some(AskFriend::RenewAll)
+                && before.iter().filter(|f| f.name != friends::SHARED).count() > 1
+                && ui.button("Alle Codes erneuern…").clicked()
+            {
+                self.ask_friend = Some(AskFriend::RenewAll);
+            }
+        });
         if self.ask_friend == Some(AskFriend::RenewAll) {
             self.friend_question(ui, &mut list);
-        } else if before.iter().filter(|f| f.name != friends::SHARED).count() > 1
-            && ui.button("Alle Codes erneuern…").clicked()
-        {
-            self.ask_friend = Some(AskFriend::RenewAll);
         }
         if list != before {
             self.friends.set(list);
@@ -900,6 +916,9 @@ impl App {
         if f.watch && f.control == Policy::Accept {
             let text = "Kann sofort deinen PC bedienen, ohne dass du zustimmst: Maus, Tastatur und kopierten Text.";
             ui.colored_label(WARN, text);
+        }
+        if f.temporary {
+            ui.weak("Für alle, denen du ihn schickst. Er gilt, bis du nativecast beendest.");
         }
         if shared {
             ui.weak("Diesen Code hatten bisher alle. Leg für jeden einen eigenen an und entferne ihn dann.");
@@ -1865,6 +1884,7 @@ impl App {
                         share.door.answer(visitor, true);
                     }
                     if !visitor.browser
+                        && !visitor.guest.is_temporary()
                         && ui.button("Immer").on_hover_text("Dieses Gerät fragt dann nie mehr").clicked()
                     {
                         self.always_admit(visitor);
@@ -2518,6 +2538,22 @@ mod tests {
         h.click_text("Ablehnen");
         assert_eq!(answer.try_recv(), Ok(false));
         h.app.stop_share();
+    }
+
+    #[test]
+    fn a_code_can_end_with_the_program() {
+        let mut h = Harness::new(0);
+        h.app.friends.set(vec![Friend::new("Anna".into())]);
+        h.frame(vec![]);
+        h.click_text("Code bis zum Neustart kopieren");
+        let list = h.app.friends.list();
+        assert!(list.len() == 2 && list[1].temporary && list[1].name == "Gäste");
+        assert!(h.app.copied.is_some_and(|(token, _)| token == list[1].token));
+        // Only one, and it can be taken back like any other.
+        assert!(h.shows("Gäste") && !h.shows("Code bis zum Neustart kopieren"));
+        assert_eq!(friends::load(&h.app.cfg).unwrap(), list[..1]);
+        h.click_text("Bei neuen Geräten fragen");
+        assert!(h.app.friends.list()[1].ask && friends::load(&h.app.cfg).unwrap() == list[..1]);
     }
 
     #[test]
