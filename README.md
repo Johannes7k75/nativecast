@@ -122,7 +122,7 @@ Zuschauer hören nichts doppelt: Solange der Ton eines Monitors an ist, sind die
 - Mehrere Monitore haben zusammen einen Ton, ebenso mehrere Fenster desselben Programms.
 - Ein Fenster von Discord bleibt stumm, bis du seinen Ton selbst auswählst.
 - Unter Linux verrät nur KDE, zu welchem Programm ein Fenster gehört. Anderswo bleibt es stumm, bis du das Programm auswählst.
-- Zuschauer mit Version 0.6 oder älter bekommen alles in einem Ton.
+- Zuschauer mit Version 0.6.0 oder älter bekommen alles in einem Ton.
 
 ### Zuschauen im Browser
 
