@@ -111,6 +111,7 @@ pub fn load_identity(cfg: &mut Config) -> (SecretKey, Vec<Friend>) {
             control: if cfg.get("remote_auto") == Some("1") { Policy::Accept } else { Policy::Ask },
             ask: false,
             devices: Vec::new(),
+            temporary: false,
         });
         let list = Vec::from_iter(shared);
         friends::save(cfg, &list);
@@ -407,6 +408,7 @@ mod tests {
             control: Policy::Accept,
             ask: false,
             devices: vec![],
+            temporary: false,
         };
         assert_eq!(friends, [shared]);
         // Once it is removed, it does not come back.

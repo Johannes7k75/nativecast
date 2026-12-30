@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 /// The code that everybody had in common up to version 0.3.
 pub const SHARED: &str = "Alter gemeinsamer Code";
+const GUESTS: &str = "Gäste";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Friend {
@@ -29,6 +30,8 @@ pub struct Friend {
     pub ask: bool,
     /// Those that may always watch.
     pub devices: Vec<EndpointId>,
+    /// Never saved, so the code ends with the program. For several people at once.
+    pub temporary: bool,
 }
 
 impl Friend {
@@ -41,7 +44,15 @@ impl Friend {
             control: Policy::Ask,
             ask: false,
             devices: Vec::new(),
+            temporary: false,
         }
+    }
+
+    /// A code for everybody it is sent to, until the program ends.
+    pub fn temporary(friends: &[Friend]) -> Self {
+        let names = (1..).map(|i| if i == 1 { GUESTS.to_owned() } else { format!("{GUESTS} {i}") });
+        let name = names.map(|n| check_name(friends, &n, None)).find_map(Result::ok).unwrap();
+        Self { temporary: true, ..Self::new(name) }
     }
 
     /// Makes the code that is known so far worthless.
@@ -74,12 +85,14 @@ pub fn load(cfg: &Config) -> Option<Vec<Friend>> {
             },
             ask: get("ask") == Some("1"),
             devices: get("devices").unwrap_or_default().split(' ').filter_map(|id| id.parse().ok()).collect(),
+            temporary: false,
         })
     };
     Some((0..cfg.get_num(COUNT)?.min(1000)).filter_map(read).collect())
 }
 
 pub fn save(cfg: &mut Config, friends: &[Friend]) {
+    let friends: Vec<_> = friends.iter().filter(|f| !f.temporary).collect();
     let fields = friends.iter().enumerate().flat_map(|(i, f)| {
         let control = match f.control {
             Policy::Accept => "always",
@@ -163,6 +176,11 @@ impl Guest {
         self.friends.find(&self.token).is_none_or(|f| f.ask && !f.devices.contains(&device))
     }
 
+    /// Whether nothing about this code is remembered.
+    pub fn is_temporary(&self) -> bool {
+        self.friends.find(&self.token).is_none_or(|f| f.temporary)
+    }
+
     /// Whether they get only the first one of several pictures.
     pub fn first_only(&self) -> bool {
         self.friends.find(&self.token).is_none_or(|f| f.first_only)
@@ -176,6 +194,8 @@ impl Asker for Guest {
         match self.friends.find(&self.token) {
             Some(f) if f.name == SHARED && own.is_empty() => "Gast (alter Code)".into(),
             Some(f) if f.name == SHARED => format!("{own} (alter Code)"),
+            Some(f) if f.temporary && own.is_empty() => "Gast".into(),
+            Some(f) if f.temporary => format!("{own} (Gast)"),
             Some(f) if own.is_empty() || own.to_lowercase() == f.name.to_lowercase() => f.name,
             Some(f) => format!("{} („{own}“)", f.name),
             None => own,
@@ -244,6 +264,25 @@ mod tests {
         change(&Friend::renew);
         assert_eq!((guest.policy(), guest.refusal()), (Policy::Refuse, Some(CLOSE_DENIED)));
         assert!(friends.guest(token, String::new()).is_none());
+    }
+
+    #[test]
+    fn temporary_codes_are_never_saved() {
+        let mut all = vec![Friend::new("gäste".into())];
+        all.insert(0, Friend::temporary(&all));
+        all.push(Friend::new("Anna".into()));
+        assert_eq!(all[0].name, "Gäste 2");
+        let mut cfg = Config::in_memory();
+        save(&mut cfg, &all);
+        assert_eq!(load(&cfg).unwrap(), all[1..]);
+        let friends = Friends::new(all.clone());
+        // Several people have it, so everyone goes by their own name.
+        let guest = friends.guest(all[0].token, "Kim".into()).unwrap();
+        assert_eq!((guest.name().as_str(), guest.refusal(), guest.policy()), ("Kim (Gast)", None, Policy::Ask));
+        guest.rename(String::new());
+        assert_eq!(guest.name(), "Gast");
+        friends.set(all[1..].to_vec());
+        assert_eq!(guest.refusal(), Some(CLOSE_DENIED));
     }
 
     #[test]
