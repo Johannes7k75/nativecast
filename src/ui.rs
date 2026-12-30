@@ -1751,12 +1751,18 @@ impl App {
             self.menu = !self.menu;
         }
         let mut volume = watch.volume() * 100.0;
-        bar_ui.label("Ton");
+        let pictures = watch.pictures();
+        let several = pictures.len() > 1;
+        // The bar begins below the first picture, and this would seem to belong to it.
+        bar_ui.label(if several { "Ton aller Bilder" } else { "Ton" });
         bar_ui.spacing_mut().slider_width = 90.0;
-        if bar_ui.add(egui::Slider::new(&mut volume, 0.0..=150.0).show_value(false)).changed() {
+        let slider = bar_ui.add(egui::Slider::new(&mut volume, 0.0..=150.0).show_value(false));
+        if slider.changed() {
             watch.set_volume(volume / 100.0);
         }
-        let pictures = watch.pictures();
+        if several {
+            slider.on_hover_text("Der Host überträgt nur einen Ton, für alle seine Bilder zusammen.");
+        }
         if pictures.len() > 1 {
             let name = |p: &Picture, max| shorten(&p.name(), max);
             let zoomed = self.zoomed.filter(|(tile, _)| *tile == index);
@@ -2394,6 +2400,18 @@ mod tests {
 
     fn key(key: Key, pressed: bool) -> Event {
         Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn the_volume_says_that_it_is_for_all_pictures() {
+        let mut h = Harness::new(1);
+        let watch = h.app.tiles[0].watch.clone();
+        watch.pretend(1, 200, 100);
+        h.frame(vec![Event::PointerMoved(pos2(750.0, 200.0))]);
+        assert!(h.shows("Ton") && !h.shows("Ton aller Bilder"));
+        watch.pretend(2, 200, 100);
+        h.frame(vec![]);
+        assert!(h.shows("Ton aller Bilder") && !h.shows("Ton"));
     }
 
     #[test]
