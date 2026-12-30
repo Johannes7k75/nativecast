@@ -57,6 +57,15 @@ Jeder Freund hat seinen eigenen Code und eigene Rechte. Änderungen gelten sofor
 
 Bis Version 0.3 hatten alle denselben Code. Nach dem Update steht er als „Alter gemeinsamer Code“ in der Liste und gilt weiter, bis du ihn entfernst.
 
+### Links, die nativecast öffnen
+
+Statt den Code einzufügen, reicht auch ein Klick auf einen Link. nativecast öffnet sich dann und zeigt den Stream, auch wenn es schon läuft.
+
+- **Für Discord und andere Chats**: **Mehr → Link für den Browser kopieren**, nötig ist eine [eigene Webseite](#zuschauen-im-browser). Dort führt **In der App öffnen** zu nativecast. Mit dem Haken bei **Links immer in der App öffnen** geschieht das beim nächsten Mal von selbst.
+- **Direkt**: **Mehr → Link für die App kopieren** ergibt `nativecast://watch/nc1…`. Discord macht solche Links nicht anklickbar, die Adresszeile des Browsers und manche anderen Programme schon.
+
+nativecast muss dafür installiert sein: unter Windows [als App](#windows-10-2004-oder-neuer), unter Linux mit [`nativecast install-desktop-entry`](#startmenü-und-icon-unter-linux). Wer den Eintrag unter Linux schon hat, führt den Befehl nach dem Update noch einmal aus.
+
 ### Mehrere Bilder
 
 Unter **Bild** lassen sich bis zu vier Monitore und Fenster anhaken, auch während des Streams. Unter Linux wählt man sie zusammen im Systemdialog, sofern der Desktop das anbietet.
@@ -208,7 +217,7 @@ Dazu gehört das Portal des Desktops, unter KDE zum Beispiel `xdg-desktop-portal
 ./nativecast install-desktop-entry
 ```
 
-Das legt für dich einen Eintrag im Startmenü an, ohne Root-Rechte. Unter Wayland bekommt auch das Fenster erst damit sein Icon. Der Befehl ist freiwillig und klappt genauso nach `cargo install`; von selbst legt nativecast nichts an.
+Das legt für dich einen Eintrag im Startmenü an, ohne Root-Rechte. Damit öffnen sich auch [Links zu Streams](#links-die-nativecast-öffnen). Unter Wayland bekommt auch das Fenster erst damit sein Icon. Der Befehl ist freiwillig und klappt genauso nach `cargo install`; von selbst legt nativecast nichts an.
 
 - Der Eintrag startet das Programm dort, wo es gerade liegt. Nach dem Verschieben den Befehl noch einmal ausführen.
 - `nativecast uninstall-desktop-entry` entfernt beides wieder.

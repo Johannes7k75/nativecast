@@ -77,6 +77,14 @@ pub fn link(page: &str, code: &proto::ShareCode) -> Option<String> {
     page_url(page).map(|page| format!("{page}/t/{code}"))
 }
 
+pub const APP_LINK: &str = "nativecast:";
+
+/// Address that opens a stream in this program, if it is installed. The code is
+/// not the first part, because that is too long for the name of a host.
+pub fn app_link(code: &proto::ShareCode) -> String {
+    format!("{APP_LINK}//watch/{code}")
+}
+
 /// Completes an address as typed by the user.
 pub fn page_url(page: &str) -> Option<String> {
     let page = page.trim().trim_end_matches('/');

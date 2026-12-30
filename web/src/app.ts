@@ -9,6 +9,7 @@ interface Elements {
   code: HTMLInputElement;
   name: HTMLInputElement;
   volume: HTMLInputElement;
+  "app-first": HTMLInputElement;
 }
 
 function $<K extends keyof Elements>(id: K): Elements[K];
@@ -123,6 +124,42 @@ function setUpName(): void {
     if (e.key === "Escape") input.value = viewer;
     if (e.key === "Escape" || e.key === "Enter") input.blur();
   };
+}
+
+/** Whether the program takes over. */
+let away = false;
+/** Ends the stream here for that. */
+let pause: (() => void) | null = null;
+
+function openApp(code: string): void {
+  // The browser asks before it does that.
+  away = true;
+  location.href = "nativecast://watch/" + code;
+}
+
+function setUpApp(code: string): void {
+  // The program only exists for these.
+  $("app").hidden = $("always").hidden = !/Windows NT|X11/.test(navigator.userAgent);
+  $("app").onclick = () => {
+    openApp(code);
+    pause?.();
+  };
+  $("app-first").checked = load("app-first") === "1";
+  $("app-first").onchange = () => save("app-first", $("app-first").checked ? "1" : "0");
+}
+
+/** Waits until somebody wants to watch here after all. */
+function stay(): Promise<void> {
+  say("Der Stream öffnet sich in nativecast", "Passiert nichts? Dann ist die App hier nicht installiert.");
+  $("stay").hidden = false;
+  return new Promise((resolve) => {
+    $("stay").onclick = () => {
+      $("stay").hidden = true;
+      away = false;
+      say("Verbinde…", "", { busy: true });
+      resolve();
+    };
+  });
 }
 
 function showHome(): void {
@@ -251,6 +288,7 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     (pictures) => view.update(pictures),
   );
   rename = (name) => connection.send("M", name);
+  pause = () => connection.end("app");
   if (viewer !== introduced) rename(viewer);
   const visible = () => {
     if (document.hidden) return;
@@ -325,7 +363,7 @@ async function play(code: string, speaker: Speaker): Promise<string> {
     return await connection.ended;
   } finally {
     over = true;
-    rename = null;
+    rename = pause = null;
     clearInterval(measure);
     clearInterval(waiting);
     document.removeEventListener("visibilitychange", visible);
@@ -363,10 +401,13 @@ async function watch(code: string | null): Promise<void> {
     return fail("unloaded", true);
   }
   if (!code || !isValidCode(code)) return fail("invalid");
+  if (load("app-first") === "1") openApp(code);
   const speaker = new Speaker();
   setUpControls(speaker);
+  setUpApp(code);
   say("Verbinde…", "", { busy: true });
   for (;;) {
+    if (away) await stay();
     let reason: Reason;
     try {
       reason = known(await play(code, speaker));
@@ -374,6 +415,7 @@ async function watch(code: string | null): Promise<void> {
       if (typeof e !== "string") console.error(e);
       reason = typeof e === "string" ? known(e) : "network";
     }
+    if (away) continue;
     if (FINAL.includes(reason)) return fail(reason, true);
     say(...REASONS[reason], { busy: true });
     await new Promise((resolve) => setTimeout(resolve, RETRY));

@@ -41,6 +41,8 @@ struct Places {
     menu: PathBuf,
     /// In the registry, below the current user.
     key: String,
+    /// Same, for what opens links to streams.
+    links: String,
 }
 
 impl Places {
@@ -49,6 +51,7 @@ impl Places {
             program: folder(&FOLDERID_UserProgramFiles)?.join("nativecast").join("nativecast.exe"),
             menu: folder(&FOLDERID_Programs)?.join("nativecast.lnk"),
             key: r"Software\Microsoft\Windows\CurrentVersion\Uninstall\nativecast".into(),
+            links: r"Software\Classes\nativecast".into(),
         })
     }
 
@@ -83,6 +86,10 @@ impl Places {
         key.set_u32("EstimatedSize", (fs::metadata(&self.program)?.len() / 1024) as u32)?;
         key.set_u32("NoModify", 1)?;
         key.set_u32("NoRepair", 1)?;
+        let links = CURRENT_USER.create(&self.links)?;
+        links.set_string("", "URL:nativecast")?;
+        links.set_string("URL Protocol", "")?;
+        links.create(r"shell\open\command")?.set_string("", format!("\"{program}\" \"%1\""))?;
         Ok(())
     }
 
@@ -98,8 +105,10 @@ impl Places {
             }
         }
         // Last, so that another attempt is possible if something fails.
-        if CURRENT_USER.open(&self.key).is_ok() {
-            CURRENT_USER.remove_tree(&self.key)?;
+        for key in [&self.links, &self.key] {
+            if CURRENT_USER.open(key).is_ok() {
+                CURRENT_USER.remove_tree(key)?;
+            }
         }
         Ok(())
     }
@@ -263,6 +272,7 @@ mod tests {
             program: dir.join("programs").join("nativecast.exe"),
             menu: dir.join("nativecast.lnk"),
             key: format!(r"Software\{name}"),
+            links: format!(r"Software\{name} links"),
         };
         let source = dir.join("download.exe");
         fs::copy(r"C:\Windows\System32\ping.exe", &source).unwrap();
@@ -275,6 +285,8 @@ mod tests {
         assert!(places.is_source(&places.program) && !places.is_source(&source));
         let key = CURRENT_USER.open(&places.key).unwrap();
         assert_eq!(key.get_string("UninstallString").unwrap(), format!("\"{}\" uninstall", places.program.display()));
+        let command = CURRENT_USER.open(format!(r"{}\shell\open\command", places.links)).unwrap();
+        assert_eq!(command.get_string("").unwrap(), format!("\"{}\" \"%1\"", places.program.display()));
 
         // Again, while it is running.
         let mut child = Command::new(&places.program).args(["-n", "30", "127.0.0.1"]).spawn().unwrap();
@@ -290,6 +302,7 @@ mod tests {
 
         places.unregister().unwrap();
         assert!(places.version().is_none() && !places.menu.exists() && CURRENT_USER.open(&places.key).is_err());
+        assert!(CURRENT_USER.open(&places.links).is_err());
         assert!(!update::beside(&places.program, "old").exists());
         remove_later(&places.program).unwrap();
         let started = Instant::now();

@@ -201,10 +201,12 @@ struct Start {
     secret: iroh::SecretKey,
     listener: Option<platform::Listener>,
     code: Option<ShareCode>,
+    broken_link: bool,
     next: Next,
 }
 
-pub fn run(code: Option<ShareCode>) -> eframe::Result {
+/// `broken_link`: the program was started with a link that contains no code.
+pub fn run(code: Option<ShareCode>, broken_link: bool) -> eframe::Result {
     let mut cfg = Config::load();
     let (secret, _) = net::load_identity(&mut cfg);
     let rt = crate::runtime();
@@ -229,7 +231,7 @@ pub fn run(code: Option<ShareCode>) -> eframe::Result {
         viewport = viewport.with_position(pos);
     }
     let next = Next::default();
-    let start = Start { rt, cfg, secret, listener, code, next: next.clone() };
+    let start = Start { rt, cfg, secret, listener, code, broken_link, next: next.clone() };
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let result = eframe::run_native("nativecast", options, Box::new(|cc| Ok(Box::new(App::new(cc, start)))));
     // Not before, since only one window can be open.
@@ -260,6 +262,7 @@ impl App {
         });
         let mut app = Self::offline(start.rt, start.cfg, start.code);
         app.next = start.next;
+        app.code_error = start.broken_link.then(|| "Der Link ist unvollständig".into());
         update::clean_up();
         #[cfg(windows)]
         {
@@ -754,6 +757,10 @@ impl App {
                         && ui.button("Link für den Browser kopieren").clicked()
                     {
                         copy = Some(link);
+                    }
+                    let button = ui.button("Link für die App kopieren");
+                    if button.on_hover_text("Öffnet nativecast, wenn es installiert ist").clicked() {
+                        copy = Some(web::app_link(&code));
                     }
                     // Nobody could tell whose code the new one is.
                     if !shared && ui.button("Neuer Code…").clicked() {

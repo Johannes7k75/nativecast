@@ -1,4 +1,5 @@
-//! An entry in the application menu, only written when the user asks for it.
+//! An entry in the application menu, only written when the user asks for it. It
+//! also makes links to streams open here.
 //! On Wayland it is also where the window gets its icon from: the desktop looks
 //! for a file with the name of our app ID.
 
@@ -15,7 +16,9 @@ const MARK: &str = "X-Nativecast-Generated=true";
 
 pub fn install_desktop_entry() -> Result<()> {
     let program = std::env::current_exe().context("Eigener Pfad unbekannt")?;
-    let [entry, icon] = install(&data_dir()?, &program)?;
+    let data = data_dir()?;
+    let [entry, icon] = install(&data, &program)?;
+    refresh(&data);
     println!("Angelegt:\n  {}\n  {}", entry.display(), icon.display());
     println!(
         "Gestartet wird {}. Liegt das Programm später woanders, den Befehl dort noch einmal ausführen.",
@@ -26,9 +29,16 @@ pub fn install_desktop_entry() -> Result<()> {
 }
 
 pub fn uninstall_desktop_entry() -> Result<()> {
-    let removed = uninstall(&data_dir()?)?;
+    let data = data_dir()?;
+    let removed = uninstall(&data)?;
+    refresh(&data);
     println!("{}", if removed { "Eintrag und Icon entfernt" } else { "Es gibt keinen Eintrag" });
     Ok(())
+}
+
+/// Many programs look in a cache for what opens a link. KDE does not need this.
+fn refresh(data: &Path) {
+    let _ = std::process::Command::new("update-desktop-database").arg(data.join("applications")).output();
 }
 
 fn data_dir() -> Result<PathBuf> {
@@ -96,9 +106,10 @@ fn entry_text(program: &Path, icon: &Path) -> Result<String> {
 Type=Application
 Name=nativecast
 Comment=Bildschirm mit Freunden teilen
-Exec={program}
+Exec={program} %u
 Icon={icon}
 Categories=Network;
+MimeType=x-scheme-handler/nativecast;
 StartupNotify=true
 StartupWMClass=nativecast
 {MARK}
@@ -153,7 +164,7 @@ mod tests {
         install(&dir.0, Path::new("/old/nativecast")).unwrap();
         let [entry, icon] = install(&dir.0, Path::new("/new/nativecast")).unwrap();
         let text = fs::read_to_string(&entry).unwrap();
-        assert!(text.contains("\nExec=\"/new/nativecast\"\n") && !text.contains("/old/"));
+        assert!(text.contains("\nExec=\"/new/nativecast\" %u\n") && !text.contains("/old/"));
         assert!(text.contains(&format!("\nIcon={}\n", icon.display())));
         assert_eq!(fs::read_to_string(&icon).unwrap(), ICON);
         assert!(uninstall(&dir.0).unwrap());
