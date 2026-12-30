@@ -5,7 +5,7 @@ COMPOSE := docker compose --project-directory web
 WEB_CRATE := --manifest-path web/client/Cargo.toml --target wasm32-unknown-unknown
 export CC_wasm32_unknown_unknown := clang
 
-.PHONY: help build run web setup-web up down logs check test e2e fmt
+.PHONY: help build run web setup-web up down logs check test e2e test-all fmt
 
 help: ## Diese Übersicht
 	@awk -F ':.*## ' '/^##@/ { printf "\n%s\n", substr($$0, 5) } /^[a-z0-9-]+:.*## / { printf "  make %-10s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -47,6 +47,9 @@ test: ## Tests der App
 
 e2e: build ## Stream zwischen zwei Instanzen auf diesem Rechner (Linux)
 	bash ci/e2e-linux.sh
+
+test-all: ## Alles prüfen, was unter Linux geht, z. B. make test-all ARGS="--only relay"
+	bash ci/all-linux.sh $(ARGS)
 
 fmt: ## Rust formatieren
 	cargo fmt
