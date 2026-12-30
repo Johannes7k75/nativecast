@@ -156,6 +156,21 @@ Jeder, der über dieses Relay streamt, trägt ihn in nativecast unter „Eigene 
 - Wer einmal zuschauen durfte, könnte den Schlüssel auslesen. Ein neuer in der `.env` und bei den Streamern sperrt den alten aus.
 - Browser können ihn nur in der Adresse `/relay?token=…` mitschicken. Ein Proxy davor sollte diese Aufrufe nicht protokollieren.
 
+#### Übersicht über das Relay
+
+Auf Wunsch zeigt der Server unter `https://cast.example.com/stats/`, wie viel gerade über das Relay läuft, wie viele verbunden sind, die Bitrate der letzten 24 Stunden und die Datenmenge pro Tag und Monat. Dafür kommt ein Passwort in die `.env`:
+
+```sh
+echo "STATS_PASSWORD=$(openssl rand -hex 16)" >> .env
+docker compose -f compose.server.yml up -d
+```
+
+Der Benutzername ist `admin`. Ohne Passwort gibt es die Seite nicht, und nichts wird aufgezeichnet.
+
+- Zu sehen sind nur Summen. Wer wie viel verbraucht, verrät das Relay nicht.
+- Auch Streamer, die nativecast nur offen haben, zählen als Verbindung.
+- Aufgezeichnet wird, solange das Passwort gesetzt ist. Die Seite selbst muss dafür nicht offen sein. Werte bleiben rund zwei Monate erhalten.
+
 #### Hinter einem vorhandenen Reverse Proxy
 
 Laufen auf dem Server schon Caddy, nginx, Traefik oder ein Tunnel wie Pangolin, kümmern die sich um HTTPS. In die `.env` gehört dann:

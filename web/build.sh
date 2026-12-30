@@ -20,6 +20,6 @@ npm run --silent check
 rm -rf dist
 mkdir dist
 npm run --silent bundle
-cp site/* client/pkg/nativecast_web_bg.wasm dist/
+cp -r site/* client/pkg/nativecast_web_bg.wasm dist/
 # Files that servers can deliver as they are.
 find dist -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.html' \) -exec gzip -9 -k {} +

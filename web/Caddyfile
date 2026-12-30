@@ -1,3 +1,30 @@
+# The page about the relay. server/start.sh switches it on and records the data.
+(stats-on) {
+	handle /stats* {
+		basic_auth {
+			admin {$STATS_HASH}
+		}
+		handle /stats/live {
+			rewrite * /metrics
+			reverse_proxy {$RELAY_METRICS:127.0.0.1:9090}
+		}
+		handle_path /stats/data/* {
+			root * /data/stats
+			file_server
+		}
+		handle {
+			file_server {
+				precompressed gzip
+			}
+		}
+	}
+}
+(stats-off) {
+	handle /stats* {
+		respond 404
+	}
+}
+
 # Delivers the files. /relay leads to the relay next to it, if there is one.
 # SITE_ADDRESS: a domain for automatic HTTPS, or a port behind another proxy.
 {$SITE_ADDRESS::80} {
@@ -10,6 +37,7 @@
 	reverse_proxy @relay {$RELAY:127.0.0.1:3340}
 	# Tells the page not to try the relay before it knows the key.
 	header /ping X-Relay-Locked {$RELAY_LOCKED:no}
+	import stats-{$STATS:off}
 	header {
 		Cache-Control no-cache
 		Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src data:; connect-src 'self' https: wss:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"

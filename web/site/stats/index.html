@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Relay-Übersicht</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/stats/style.css">
+<script type="module" src="/stats.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Relay-Übersicht</h1>
+    <p id="state" role="status">Lädt…</p>
+  </header>
+  <section id="figures" aria-label="Aktuelle Werte">
+    <div class="now"><h2>Gerade an Zuschauer</h2><p id="rate">–</p><small id="incoming"></small></div>
+    <div><h2>Verbindungen</h2><p id="connections">–</p><small>Zuschauer und Streamer</small></div>
+    <div><h2>Heute</h2><p id="today">–</p><small>rein und raus zusammen</small></div>
+    <div><h2 id="month-name">Dieser Monat</h2><p id="month">–</p><small>rein und raus zusammen</small></div>
+  </section>
+  <section>
+    <h2>Bitrate an Zuschauer, letzte 24 Stunden</h2>
+    <div class="chart" id="rates" tabindex="0" role="img"></div>
+  </section>
+  <section>
+    <h2>Datenmenge pro Tag, rein und raus zusammen</h2>
+    <div class="chart" id="days" tabindex="0" role="img"></div>
+    <details>
+      <summary>Als Tabelle</summary>
+      <table>
+        <thead><tr><th>Tag</th><th>Rein</th><th>Raus</th><th>Zusammen</th></tr></thead>
+        <tbody id="table"></tbody>
+      </table>
+    </details>
+  </section>
+  <p id="about">Gezählt wird nur, was über das Relay läuft. Direkte Verbindungen belasten den Server nicht und fehlen hier. Der Anbieter des Servers misst etwas mehr, weil er auch die Verpackung der Daten mitzählt.</p>
+</main>
+<div id="tip" hidden></div>
+<noscript>Für die Übersicht wird JavaScript benötigt.</noscript>
+</body>
+</html>
