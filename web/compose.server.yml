@@ -30,6 +30,10 @@ services:
     image: n0computer/iroh-relay:v1.7.0
     command: --config-path /relay.toml
     restart: unless-stopped
+    labels:
+      # Compose does not notice changes of the file below. This way it starts the
+      # relay again after RELAY_KEY has changed, which would stay open otherwise.
+      nativecast.relay-key: ${RELAY_KEY:-}
     configs:
       - source: relay
         target: /relay.toml
