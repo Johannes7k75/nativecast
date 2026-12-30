@@ -120,6 +120,7 @@ pub fn together(sounds: &[Sound]) -> Option<AudioSelection> {
 pub struct Program {
     /// What its sound may be called.
     pub names: Vec<String>,
+    /// Only on Linux, like the next one. `audio_mix` finds out on Windows.
     pub processes: Vec<u32>,
     /// Processes of all other windows. Whatever they started is theirs.
     pub others: Vec<u32>,

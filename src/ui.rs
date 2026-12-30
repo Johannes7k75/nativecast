@@ -1266,6 +1266,30 @@ impl App {
         self.audio = audio;
     }
 
+    fn transmitted(&mut self, ui: &mut egui::Ui, pictures: &[PictureStatus]) {
+        for p in pictures {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(shorten(&p.name, 40)).strong());
+                match (&p.error, &p.format) {
+                    (Some(e), _) => ui.colored_label(BAD, e),
+                    (None, Some((w, h, _))) if p.watched => {
+                        ui.colored_label(GOOD, format!("live, {w}×{h}, {:.0} fps, {:.1} Mbit/s", p.fps, p.mbps))
+                    }
+                    _ if p.watched => ui.weak("startet…"),
+                    _ => ui.weak("sieht gerade niemand"),
+                };
+            });
+            // Otherwise it is the same for all of them.
+            if self.audio.mode == Mode::Auto {
+                // In a line of its own, because the one above has no space left for it.
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    self.picture_sound(ui, p);
+                });
+            }
+        }
+    }
+
     /// The sound of one of the pictures that are shared, and a menu to change it.
     fn picture_sound(&mut self, ui: &mut egui::Ui, picture: &PictureStatus) {
         let Some(natural) = &picture.natural else { return };
@@ -1529,23 +1553,7 @@ impl App {
         });
         self.nobody_hint(ui);
         ui.label("Du überträgst:");
-        for p in &status.pictures {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(shorten(&p.name, 40)).strong());
-                match (&p.error, &p.format) {
-                    (Some(e), _) => ui.colored_label(BAD, e),
-                    (None, Some((w, h, _))) if p.watched => {
-                        ui.colored_label(GOOD, format!("live, {w}×{h}, {:.0} fps, {:.1} Mbit/s", p.fps, p.mbps))
-                    }
-                    _ if p.watched => ui.weak("startet…"),
-                    _ => ui.weak("sieht gerade niemand"),
-                };
-                // Otherwise it is the same for all of them.
-                if self.audio.mode == Mode::Auto {
-                    self.picture_sound(ui, p);
-                }
-            });
-        }
+        self.transmitted(ui, &status.pictures);
         if self.preview && self.share.is_some() {
             self.previews(ui, share, &status.pictures);
         }
@@ -3036,6 +3044,33 @@ mod tests {
 
         h.click_text("Stream beenden");
         assert!(share.is_closed() && h.app.share.is_none());
+    }
+
+    #[test]
+    fn transmitted_pictures_do_not_widen_the_window() {
+        let mut h = Harness::new(0);
+        let picture = |number| PictureStatus {
+            number,
+            name: "Ein Fenster mit einem ziemlich langen Titel".into(),
+            watched: number > 1,
+            natural: Some(PictureSound::System),
+            format: Some((3840, 2160, "H.264".into())),
+            fps: 144.0,
+            mbps: 100.0,
+            ..Default::default()
+        };
+        let pictures = [1, 2].map(picture);
+        for width in [300.0, 400.0, 900.0] {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)), ..Default::default() };
+            let mut used = 0.0;
+            let draw = |ui: &mut egui::Ui| {
+                ui.set_max_width(width);
+                h.app.transmitted(ui, &pictures);
+                used = ui.min_rect().width();
+            };
+            h.ctx.run_ui(input, draw).textures_delta.clear();
+            assert!(used > 200.0 && used <= width, "{used} of {width}");
+        }
     }
 
     #[test]
