@@ -5,7 +5,6 @@ use crate::{
     door::Visitor,
     friends::{self, Friend, Friends},
     proto::{self, ALPN, ALPN_1, ShareCode, Token},
-    remote::Policy,
     share::{CLOSE_ENDED, Path, Share},
     web,
 };
@@ -100,23 +99,7 @@ pub fn only_relays() -> bool {
 /// everybody who has one.
 pub fn load_identity(cfg: &mut Config) -> (SecretKey, Vec<Friend>) {
     let stored = cfg.get("identity").and_then(|s| <[u8; 48]>::try_from(from_hex(s)?).ok());
-    let friends = friends::load(cfg).unwrap_or_else(|| {
-        // Up to version 0.3 the second part was the token for everybody. It stays
-        // valid until the user removes it from the list.
-        let shared = stored.map(|raw| Friend {
-            name: friends::SHARED.into(),
-            token: raw[32..].try_into().unwrap(),
-            watch: true,
-            first_only: false,
-            control: if cfg.get("remote_auto") == Some("1") { Policy::Accept } else { Policy::Ask },
-            ask: false,
-            devices: Vec::new(),
-            temporary: false,
-        });
-        let list = Vec::from_iter(shared);
-        friends::save(cfg, &list);
-        list
-    });
+    let friends = friends::load(cfg);
     let raw = stored.unwrap_or_else(|| {
         let raw = new_identity();
         cfg.set("identity", to_hex(&raw));
@@ -125,6 +108,8 @@ pub fn load_identity(cfg: &mut Config) -> (SecretKey, Vec<Friend>) {
     (SecretKey::from_bytes(raw[..32].try_into().unwrap()), friends)
 }
 
+/// Up to version 0.3 the last 16 bytes were a code for everybody. They are not used
+/// any more, but the length stays, so that identities stay valid.
 fn new_identity() -> [u8; 48] {
     let mut raw = [0; 48];
     raw[..32].copy_from_slice(&SecretKey::generate().to_bytes());
@@ -387,7 +372,7 @@ mod tests {
     use iroh::endpoint::ConnectionError;
 
     #[test]
-    fn the_code_from_older_versions_stays_valid() {
+    fn the_identity_stays_but_not_the_old_common_code() {
         let mut cfg = Config::in_memory();
         // A new user starts without anybody.
         let (secret, friends) = load_identity(&mut cfg);
@@ -395,25 +380,18 @@ mod tests {
         let (again, friends) = load_identity(&mut cfg);
         assert!(again.to_bytes() == secret.to_bytes() && friends.is_empty());
 
+        // From version 0.3, which had no list.
         let mut cfg = Config::in_memory();
         cfg.set("identity", to_hex(&[7; 48]));
-        cfg.set("remote_auto", 1);
         let (secret, friends) = load_identity(&mut cfg);
-        assert_eq!(secret.to_bytes(), [7; 32]);
-        let shared = Friend {
-            name: friends::SHARED.into(),
-            token: [7; 16],
-            watch: true,
-            first_only: false,
-            control: Policy::Accept,
-            ask: false,
-            devices: vec![],
-            temporary: false,
-        };
-        assert_eq!(friends, [shared]);
-        // Once it is removed, it does not come back.
-        friends::save(&mut cfg, &[]);
-        assert!(load_identity(&mut cfg).1.is_empty());
+        assert!(secret.to_bytes() == [7; 32] && friends.is_empty());
+
+        // Later ones had it in the list.
+        let anna = Friend::new("Anna".into());
+        let old = Friend { token: [7; 16], ..Friend::new("Alter gemeinsamer Code".into()) };
+        friends::save(&mut cfg, &[old, anna.clone()]);
+        let (secret, friends) = load_identity(&mut cfg);
+        assert!(secret.to_bytes() == [7; 32] && friends == [anna]);
     }
 
     #[test]

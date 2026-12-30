@@ -58,7 +58,7 @@ Jeder Freund hat seinen eigenen Code und eigene Rechte. Änderungen gelten sofor
 
 **Code bis zum Neustart kopieren** ist für mehrere Leute auf einmal, zum Beispiel in einem Call: Alle bekommen denselben Code. Er steht als „Gäste“ in der Liste und verschwindet, sobald du nativecast beendest, auch bei einem Update.
 
-Bis Version 0.3 hatten alle denselben Code. Nach dem Update steht er als „Alter gemeinsamer Code“ in der Liste und gilt weiter, bis du ihn entfernst.
+Bis Version 0.3 hatten alle denselben Code. Er gilt nicht mehr und verschwindet beim Update aus der Liste. Wer ihn noch benutzt, braucht einen eigenen.
 
 ### Links, die nativecast öffnen
 
