@@ -62,8 +62,17 @@ impl std::str::FromStr for ShareCode {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
+        let lower = s.to_ascii_lowercase();
+        // A link contains more than the code. It ends with the next separator,
+        // and some programs add a slash.
+        let s = match lower.contains(':') {
+            true => {
+                lower.split(['/', '#', '?', '&', ':']).find(|p| p.starts_with(PREFIX)).context("Ungültiger Link")?
+            }
+            false => &lower,
+        };
         // Tolerate whitespace, quotes and backticks from chat messages.
-        let s: String = s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+        let s: String = s.chars().filter(char::is_ascii_alphanumeric).collect();
         let raw = s.strip_prefix(PREFIX).and_then(unbase32).context("Ungültiger Code")?;
         ensure!(raw.len() == 48, "Code unvollständig");
         let id = EndpointId::from_bytes(raw[..32].try_into().unwrap()).ok().context("Ungültiger Code")?;
@@ -322,6 +331,15 @@ mod tests {
         let code = ShareCode { id: iroh::SecretKey::from_bytes(&[7; 32]).public(), token: [0xa5; 16] };
         let text = format!(" `{}`\n", code.to_string().to_uppercase());
         assert_eq!(text.parse::<ShareCode>().unwrap(), code);
+        let links = [
+            "nativecast://watch/{}",
+            "nativecast://{}/",
+            "https://cast.example.com/t/{}?public",
+            "<http://a:8080/t/#{}>",
+        ];
+        for link in links {
+            assert_eq!(link.replace("{}", &code.to_string()).parse::<ShareCode>().unwrap(), code, "{link}");
+        }
     }
 
     #[test]
@@ -361,6 +379,7 @@ mod tests {
         let code = ShareCode { id: iroh::SecretKey::from_bytes(&[7; 32]).public(), token: [1; 16] }.to_string();
         assert!(code[..code.len() - 4].parse::<ShareCode>().is_err());
         assert!("hallo".parse::<ShareCode>().is_err());
+        assert!("nativecast://watch/".parse::<ShareCode>().is_err());
         assert!("".parse::<ShareCode>().is_err());
     }
 }

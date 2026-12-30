@@ -28,6 +28,7 @@
     <p id="text"></p>
     <p id="hint"></p>
     <button class="primary" id="retry" hidden>Erneut versuchen</button>
+    <button class="primary" id="stay" hidden>Hier im Browser zuschauen</button>
   </div>
   <p id="notice" role="status" hidden><span id="notice-text"></span> <button id="dismiss">Verstanden</button></p>
   <div id="bottom">
@@ -39,6 +40,8 @@
       <span id="stats"></span>
       <div id="choice" role="group" aria-label="Bild auswählen" hidden></div>
       <label id="sound">Ton <input id="volume" type="range" min="0" max="100" value="100"></label>
+      <label id="always" title="Gilt nur für diesen Browser"><input id="app-first" type="checkbox"> Links immer in der App öffnen</label>
+      <button id="app" title="nativecast muss dafür installiert sein">In der App öffnen</button>
       <button id="fullscreen">Vollbild</button>
     </div>
   </div>

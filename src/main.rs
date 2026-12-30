@@ -32,7 +32,7 @@ const HELP: &str = "\
 nativecast – Desktop-Streaming in nativer Auflösung
 
   nativecast                       Fenster öffnen, oder das schon offene nach vorne holen
-  nativecast CODE                  Fenster öffnen und gleich zuschauen
+  nativecast CODE                  Fenster öffnen und gleich zuschauen, auch mit einem Link
   nativecast sources               Bild- und Tonquellen anzeigen
   nativecast friends               Freunde und ihre Codes anzeigen
   nativecast share [Optionen]      ohne Fenster streamen
@@ -125,8 +125,10 @@ fn main() -> Result<()> {
 fn run() -> Result<()> {
     let mut args = Args(std::env::args().skip(1).collect());
     let code = args.0.first().and_then(|a| a.parse::<proto::ShareCode>().ok());
-    if args.0.is_empty() || code.is_some() {
-        return ui::run(code).map_err(|e| anyhow::anyhow!("Fenster: {e}"));
+    // Links come from anywhere, so whatever else is in them is never a command.
+    let link = args.0.first().is_some_and(|a| a.to_ascii_lowercase().starts_with(web::APP_LINK));
+    if args.0.is_empty() || code.is_some() || link {
+        return ui::run(code, link && code.is_none()).map_err(|e| anyhow::anyhow!("Fenster: {e}"));
     }
     #[cfg(windows)]
     unsafe {
