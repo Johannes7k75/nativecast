@@ -53,13 +53,11 @@ nativecast – Desktop-Streaming in nativer Auflösung
   Beide:
       --seconds N   nach N Sekunden beenden
 
-Nur unter Windows:
-  nativecast install               in Startmenü und Liste der installierten Apps aufnehmen
+Als App einrichten, nur für dich und ohne Administratorrechte:
+  nativecast install               ins Startmenü aufnehmen, Links zu Streams öffnen sich dann hier
+                                   (unter Windows auch in die Liste der installierten Apps)
   nativecast uninstall [--quiet]   wieder entfernen, Einstellungen bleiben erhalten
-
-Nur unter Linux:
-  nativecast install-desktop-entry    Eintrag im Startmenü und Icon für dich anlegen
-  nativecast uninstall-desktop-entry  beides wieder entfernen
+      --quiet       ohne Rückfragen und Meldungen
 ";
 
 pub fn runtime() -> tokio::runtime::Runtime {
@@ -154,26 +152,20 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        #[cfg(target_os = "linux")]
-        "install-desktop-entry" => {
-            args.finish()?;
-            platform::install_desktop_entry()
-        }
-        #[cfg(target_os = "linux")]
-        "uninstall-desktop-entry" => {
-            args.finish()?;
-            platform::uninstall_desktop_entry()
-        }
         "share" => cli_share(args),
         "watch" => cli_watch(args),
-        #[cfg(windows)]
-        "install" => {
+        // The longer names are from version 0.5.0 for Linux.
+        "install" | "install-desktop-entry" => {
             args.finish()?;
-            println!("Installiert: {}", platform::install()?.display());
+            println!("Im Startmenü eingetragen: {}", platform::install()?.display());
+            #[cfg(target_os = "linux")]
+            println!(
+                "Liegt das Programm später woanders, den Befehl dort noch einmal ausführen.\n\
+                 Ein offenes Fenster zeigt das Icon erst nach einem Neustart von nativecast."
+            );
             Ok(())
         }
-        #[cfg(windows)]
-        "uninstall" => {
+        "uninstall" | "uninstall-desktop-entry" => {
             let quiet = args.flag("--quiet");
             args.finish()?;
             platform::uninstall(quiet)
