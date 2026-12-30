@@ -29,7 +29,7 @@ Die Streams laufen zwischen zwei Instanzen auf diesem Rechner, mit Testbild, Tes
 | `stream` | `e2e-linux.sh` | Bild und 50 fps oder mehr. Musik kommt an, Discord und ausgelassene Programme nicht, auch hinter virtuellen Kanälen. Eigener Ton nur auf Wunsch. Änderungen im laufenden Stream, mehrere Bilder, Auflösung bei mehreren Zuschauern, Vorschau |
 | `portal` | `portal-linux.sh` | Bildschirmauswahl mit einem nachgebauten Portal: starten, beenden, zwei Bilder, Namen der Quellen, Größe ohne Pause ändern |
 | `links` | `links-linux.sh` | Eintrag im Startmenü, `nativecast://` mit und ohne offenes Fenster, kaputte Links |
-| `relay` | `web-linux.sh` | Eigenes Relay mit und ohne Schlüssel und mit falschem. Ein nachträglich eingetragener Schlüssel sperrt es. App und Browser darüber, Browser direkt, jeweils Bild und Weg, im Browser auch Ton. Übersicht: aus, gesperrt, offen, Zahlen |
+| `relay` | `web-linux.sh` | Eigenes Relay mit und ohne Schlüssel und mit falschem. Ein nachträglich eingetragener Schlüssel sperrt es. App und Browser darüber, Browser direkt, jeweils Bild und Weg, im Browser auch Ton. Übersicht: aus, gesperrt, offen, Zahlen. Mit Rückfrage bei neuen Geräten: App und Browser warten und fragen nur einmal, auch beim Wechsel zum Relay |
 | `gpu` | `gpu-linux.sh` | Das Testbild mit der echten Grafikkarte |
 | `clipboard` | `clipboard-linux.sh` | Einfügen und Kopieren unter Wayland |
 | `remote` | `remote-linux.sh` | Fernsteuerung: Maus, Tastatur, Zwischenablage, zweiter Monitor |
@@ -51,6 +51,7 @@ Das kann kein Skript hier:
 - [ ] Den echten Bildschirm und ein einzelnes Fenster teilen. In der Vorschau ist das Bild zu sehen, nicht schwarz.
 - [ ] Der Name des Monitors stimmt, unter KDE auch der des Fensters.
 - [ ] Ein Freund an einem anderen Anschluss schaut zu, in der App und im Browser.
+- [ ] **Bei neuen Geräten fragen**: Die Frage erscheint im Fenster, ist es verdeckt, auch als Benachrichtigung.
 - [ ] Ein Link aus Discord öffnet die App.
 - [ ] Windows: streamen, zuschauen, Fernsteuerung. Einen Teil davon prüft GitHub.
 - [ ] Andere Oberflächen, zum Beispiel GNOME.

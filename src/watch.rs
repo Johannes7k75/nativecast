@@ -5,7 +5,7 @@ use crate::{
     media::{AudioPacket, Frame, VideoPacket},
     net::{self, CLOSE_DENIED, CLOSE_OFFLINE, CLOSE_PAUSED, Node, OwnRelay},
     platform::{self, Decoder, Limit},
-    proto::{self, ALPN, ALPN_1, ShareCode, Wish},
+    proto::{self, ALPN, ALPN_1, ShareCode, Token, Wish},
     remote::Controller,
     share::CLOSE_ENDED,
     sync::{AudioRing, PlayClock},
@@ -28,6 +28,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// Hosts answer sooner than that, unless they have to ask somebody.
+const ANSWER_TIME: Duration = Duration::from_millis(1500);
+
 /// How long before presentation a packet is decoded. Holding back compressed
 /// packets instead of decoded pictures keeps memory use small.
 const DECODE_LEAD_US: u64 = 40_000;
@@ -42,6 +45,8 @@ const RETRY_RELAY: Duration = Duration::from_secs(60);
 #[derive(Clone, PartialEq, Debug)]
 pub enum WatchStatus {
     Connecting,
+    /// The host has to agree first.
+    Asking,
     /// Not playing; reconnects automatically.
     Waiting(String),
     Playing,
@@ -302,18 +307,28 @@ async fn session(watch: &Arc<Watch>, node: &Node) -> Result<std::convert::Infall
         .await
         .context("Host nicht erreichbar")?
         .map_err(|_| anyhow!("Host nicht erreichbar"))?;
-    let mut conn = conn;
+    // The second part proves that we may watch.
+    let (mut conn, mut token) = (conn, watch.code.token);
     loop {
         // Closes the connection on every exit path, including cancellation.
         let _guard = CloseGuard(conn.clone());
-        conn = play(watch, node, &conn).await.map_err(|e| explain(&conn, e))?;
+        (conn, token) = play(watch, node, &conn, &token).await.map_err(|e| {
+            let e = explain(&conn, e);
+            // A pass is only good for this stream. The code may still be.
+            if token != watch.code.token && e.is::<Denied>() { anyhow!("Verbindung verloren") } else { e }
+        })?;
     }
 }
 
 /// Finishes with a better connection to the same host, if there is no direct
 /// way and it has a relay of its own.
-async fn change_way(watch: &Watch, node: &Node, conn: &Connection, relay: oneshot::Receiver<OwnRelay>) -> Connection {
-    let Ok(relay) = relay.await else { return std::future::pending().await };
+async fn change_way(
+    watch: &Watch,
+    node: &Node,
+    conn: &Connection,
+    relay: oneshot::Receiver<(OwnRelay, Token)>,
+) -> (Connection, Token) {
+    let Ok((relay, pass)) = relay.await else { return std::future::pending().await };
     let mut pause = FIND_DIRECT;
     loop {
         sleep(pause).await;
@@ -321,7 +336,7 @@ async fn change_way(watch: &Watch, node: &Node, conn: &Connection, relay: onesho
             continue;
         }
         match timeout(CALL_RELAY, node.call_through(&relay, watch.code.id)).await {
-            Ok(Ok(better)) => return better,
+            Ok(Ok(better)) => return (better, pass),
             Ok(Err(e)) => eprintln!("Relay des Hosts: {e:#}"),
             Err(_) => eprintln!("Relay des Hosts: keine Antwort"),
         }
@@ -338,16 +353,27 @@ impl Drop for CloseGuard {
 }
 
 /// Returns a better connection once there is one.
-async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection) -> Result<Connection> {
+async fn play(watch: &Arc<Watch>, node: &Node, conn: &Connection, token: &Token) -> Result<(Connection, Token)> {
     let numbered = conn.alpn() == ALPN;
     let (mut control, mut recv) = conn.open_bi().await?;
     let own_name = node.name.lock().unwrap().clone();
-    proto::write_hello(&mut control, &watch.code.token, &own_name).await?;
+    proto::write_hello(&mut control, token, &own_name).await?;
     // Right away, so that the first pictures already have the right size.
     let limit = *watch.limit.lock().unwrap();
     let mut told = HashMap::from([(0, Some(limit))]);
     control.write_all(&Wish::Size(0, Some(limit)).message(numbered)).await?;
-    *watch.host_name.lock().unwrap() = proto::read_name(&mut recv).await?;
+    let host_name = {
+        let mut welcome = std::pin::pin!(proto::read_name(&mut recv));
+        tokio::select! {
+            name = &mut welcome => name?,
+            // Whoever has a pass was let in before.
+            _ = sleep(ANSWER_TIME), if *token == watch.code.token => {
+                watch.set_status(WatchStatus::Asking);
+                welcome.await?
+            }
+        }
+    };
+    *watch.host_name.lock().unwrap() = host_name;
     watch.set_status(WatchStatus::Playing);
 
     let clock = Arc::new(PlayClock::new(MIN_DELAY_US));

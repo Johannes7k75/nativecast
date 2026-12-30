@@ -8,7 +8,7 @@ use crate::{
     proto::Token,
     remote::{Asker, Policy},
 };
-use iroh::{SecretKey, endpoint::VarInt};
+use iroh::{EndpointId, SecretKey, endpoint::VarInt};
 use std::sync::{Arc, Mutex};
 
 /// The code that everybody had in common up to version 0.3.
@@ -25,11 +25,23 @@ pub struct Friend {
     pub first_only: bool,
     /// What happens when they ask for control.
     pub control: Policy,
+    /// Asks the host before a new device may watch with this code.
+    pub ask: bool,
+    /// Those that may always watch.
+    pub devices: Vec<EndpointId>,
 }
 
 impl Friend {
     pub fn new(name: String) -> Self {
-        Self { name, token: new_token(), watch: true, first_only: false, control: Policy::Ask }
+        Self {
+            name,
+            token: new_token(),
+            watch: true,
+            first_only: false,
+            control: Policy::Ask,
+            ask: false,
+            devices: Vec::new(),
+        }
     }
 
     /// Makes the code that is known so far worthless.
@@ -60,6 +72,8 @@ pub fn load(cfg: &Config) -> Option<Vec<Friend>> {
                 Some("never") => Policy::Refuse,
                 _ => Policy::Ask,
             },
+            ask: get("ask") == Some("1"),
+            devices: get("devices").unwrap_or_default().split(' ').filter_map(|id| id.parse().ok()).collect(),
         })
     };
     Some((0..cfg.get_num(COUNT)?.min(1000)).filter_map(read).collect())
@@ -78,6 +92,8 @@ pub fn save(cfg: &mut Config, friends: &[Friend]) {
             ("watch", (f.watch as u8).to_string()),
             ("pictures", if f.first_only { "first" } else { "all" }.to_owned()),
             ("control", control.to_owned()),
+            ("ask", (f.ask as u8).to_string()),
+            ("devices", f.devices.iter().map(EndpointId::to_string).collect::<Vec<_>>().join(" ")),
         ]
         .map(|(field, value)| (format!("{PREFIX}{i}.{field}"), value))
     });
@@ -142,6 +158,11 @@ impl Guest {
         }
     }
 
+    /// Whether the host wants to be asked about this device.
+    pub fn is_new(&self, device: EndpointId) -> bool {
+        self.friends.find(&self.token).is_none_or(|f| f.ask && !f.devices.contains(&device))
+    }
+
     /// Whether they get only the first one of several pictures.
     pub fn first_only(&self) -> bool {
         self.friends.find(&self.token).is_none_or(|f| f.first_only)
@@ -179,6 +200,7 @@ mod tests {
 
         let mut all = vec![Friend::new("Anna".into()), Friend::new("Ben = 2".into())];
         (all[1].watch, all[1].control) = (false, Policy::Accept);
+        (all[1].ask, all[1].devices) = (true, vec![SecretKey::generate().public(), SecretKey::generate().public()]);
         save(&mut cfg, &all);
         assert_eq!(load(&cfg).unwrap(), all);
         assert_ne!(all[0].token, all[1].token);

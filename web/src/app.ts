@@ -23,6 +23,8 @@ function $(id: string): HTMLElement {
 const RETRY = 3000;
 const OWN_RELAY_TIMEOUT = 4000;
 const PING_TIMEOUT = 3000;
+/** Hosts answer sooner than that, unless they have to ask somebody. */
+const ANSWER_TIME = 1500;
 /** Skip ahead if the stream lags by more than this (ms) for no reason … */
 const MAX_LAG = 500;
 /** … which is the case after so many seconds without late packets, at first. */
@@ -243,28 +245,60 @@ const clients: { own?: Client; public?: Client } = {};
 let relayKey: string | undefined;
 /** There is no direct way, so do not look for it once more. */
 let skipDirect = false;
+/** Lets us in once with a new connection, without the host being asked again. */
+let pass: string | undefined;
 
 /** Reaches the host over the relay next to this page (true), or else over a public one. */
 async function connect(code: string): Promise<[Session, ownRelay: boolean]> {
+  let asking: ReturnType<typeof setTimeout> | undefined;
+  const wait = () => {
+    asking = setTimeout(() => say("Der Streamer wird gefragt, ob du zuschauen darfst…", "", { busy: true }), ANSWER_TIME);
+    return true;
+  };
+  try {
+    return await reach(code, wait);
+  } finally {
+    clearTimeout(asking);
+  }
+}
+
+/** `reached` is called once the host is there, but has not let us in yet. */
+async function reach(code: string, reached: () => boolean): Promise<[Session, ownRelay: boolean]> {
+  const usedPass = pass;
+  pass = undefined;
   const own = await fetch("/ping", { cache: "no-store", signal: AbortSignal.timeout(PING_TIMEOUT) }).then(
     (r) => r.ok && (relayKey !== undefined || r.headers.get("X-Relay-Locked") !== "yes"),
     () => false,
   );
   if (own && !new URLSearchParams(location.search).has("public")) {
     clients.own ??= await Client.start(location.origin, relayKey);
-    const attempt = clients.own.connect(code, viewer);
-    const late = new Promise<never>((_, reject) => setTimeout(reject, OWN_RELAY_TIMEOUT, "unreachable"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let late = false;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        late = true;
+        reject("unreachable");
+      }, OWN_RELAY_TIMEOUT);
+    });
+    // Too late means that we are calling through a public relay already.
+    const attempt = clients.own.connect(code, viewer, usedPass, () => {
+      clearTimeout(timer);
+      return !late && reached();
+    });
     try {
-      return [await Promise.race([attempt, late]), true];
+      return [await Promise.race([attempt, timeout]), true];
     } catch (e) {
-      attempt.then((session) => session.close(), () => {});
+      attempt.catch(() => {});
+      clearTimeout(timer);
+      // Passes end with the stream. The code may still be good.
+      if (e === "denied" && usedPass) throw "lost";
       // Hosts without the address of this page in their settings are not there.
       if (e !== "unreachable") throw e;
       skipDirect = false;
     }
   }
   clients.public ??= await Client.start();
-  return [await clients.public.connect(code, viewer), false];
+  return [await clients.public.connect(code, viewer, undefined, reached), false];
 }
 
 /** Plays until the connection ends and returns the reason. */
@@ -298,6 +332,7 @@ async function play(code: string, speaker: Speaker): Promise<string> {
       // Only once, because it may not work.
       if (ownRelay || !offer.key || offer.key === relayKey || new URL(offer.url).origin !== location.origin) return false;
       relayKey = offer.key;
+      pass = offer.pass || undefined;
       clients.own = undefined;
       return (skipDirect = true);
     },

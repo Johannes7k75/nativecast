@@ -89,9 +89,20 @@ impl Client {
         Ok(Self { ep, relay })
     }
 
-    /// Calls the host and introduces itself.
-    pub async fn connect(&self, code: &str, name: &str) -> Result<Session, JsValue> {
-        let code: proto::ShareCode = code.parse().map_err(|_| "invalid")?;
+    /// Calls the host and introduces itself. A pass from an earlier connection
+    /// replaces the secret in the code. `reached()` tells whether to go on, before
+    /// the host hears who is there. Its answer can take a while, if it asks somebody.
+    pub async fn connect(
+        &self,
+        code: &str,
+        name: &str,
+        pass: Option<String>,
+        reached: Function,
+    ) -> Result<Session, JsValue> {
+        let mut code: proto::ShareCode = code.parse().map_err(|_| "invalid")?;
+        if let Some(pass) = pass {
+            code.token = parse_pass(&pass).ok_or("denied")?;
+        }
         let mut address = EndpointAddr::new(code.id);
         if let Some(relay) = &self.relay {
             address = address.with_relay_url(relay.clone());
@@ -103,6 +114,10 @@ impl Client {
         let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_1.to_vec()]);
         let connecting = self.ep.connect_with_opts(address, ALPN, options).await.map_err(|e| explain(&e))?;
         let conn = connecting.await.map_err(|e| explain(&e))?;
+        if !reached.call0(&JsValue::NULL)?.is_truthy() {
+            conn.close(0u32.into(), b"");
+            return Err("unreachable".into());
+        }
         let hello = async {
             let (mut send, mut recv) = conn.open_bi().await?;
             proto::write_hello(&mut send, &code.token, name).await?;
@@ -116,6 +131,12 @@ impl Client {
             Err(_) => Err(reason(&conn).into()),
         }
     }
+}
+
+/// Reads a pass as the host writes it, see [`proto::OWN_RELAY`].
+fn parse_pass(hex: &str) -> Option<proto::Token> {
+    let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok());
+    bytes.collect::<Option<Vec<_>>>()?.try_into().ok()
 }
 
 /// A connection to one host, always through a relay.

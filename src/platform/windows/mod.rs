@@ -95,6 +95,9 @@ pub fn keep_awake(_rt: &tokio::runtime::Handle, on: bool) {
     unsafe { SetThreadExecutionState(flags) };
 }
 
+/// The window already flashes in the taskbar.
+pub fn notify(_rt: &tokio::runtime::Handle, _title: String, _text: &'static str) {}
+
 /// Only the picker of the Linux desktops needs to know our window.
 pub fn set_parent_window<T>(_rt: &tokio::runtime::Handle, _window: &T) {}
 

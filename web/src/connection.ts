@@ -26,10 +26,11 @@ export interface Picture {
   name: string;
 }
 
-/** Address and key of the host's own relay. */
+/** Address and key of the host's own relay, and what to call with there instead of the code. */
 export interface Offer {
   url: string;
   key: string;
+  pass: string;
 }
 
 export type Path = "direct" | "own-relay" | "relay";
@@ -96,8 +97,8 @@ export class Connection {
     this.session.listen((kind: string, body: string) => {
       if (kind === "P") this.onPictures(parsePictures(body));
       else if (kind === "Y") {
-        const [url = "", key = ""] = body.split("\n");
-        this.onOffer({ url, key });
+        const [url = "", key = "", pass = ""] = body.split("\n");
+        this.onOffer({ url, key, pass });
       }
       else this.onAnswer(kind, body);
     });
